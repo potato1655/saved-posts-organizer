@@ -1,0 +1,186 @@
+"""Post capture, listing, updating, and re-analysis endpoints."""
+
+from __future__ import annotations
+
+from typing import Any
+from fastapi import APIRouter, HTTPException, Query, Request
+
+from app.logging_setup import get_stage_logger
+from app.models import (
+    PostCaptureRequest,
+    PostResponse,
+    PostUpdateRequest,
+)
+
+router = APIRouter(prefix="/posts", tags=["posts"])
+
+
+def _to_post_response(post: dict[str, Any]) -> PostResponse:
+    return PostResponse(
+        id=post["id"],
+        url=post["url"],
+        platform=post["platform"],
+        shortcode=post.get("shortcode"),
+        author=post.get("author"),
+        caption=post.get("caption"),
+        hashtags=post.get("hashtags", []),
+        posted_at=post.get("posted_at"),
+        top_comments=post.get("top_comments", []),
+        media_urls=post.get("media_urls", []),
+        media_type=post.get("media_type", "unknown"),
+        media_paths=post.get("media_paths", []),
+        extracted_text=post.get("extracted_text"),
+        ocr_text=post.get("ocr_text"),
+        transcript=post.get("transcript"),
+        audio_classification=post.get("audio_classification"),
+        visual_descriptions=post.get("visual_descriptions", []),
+        ai_summary=post.get("ai_summary"),
+        about=post.get("about"),
+        tags=post.get("tags", []),
+        content_type=post.get("content_type"),
+        why_saved=post.get("why_saved"),
+        claims=post.get("claims", []),
+        fact_check_results=post.get("fact_check_results", []),
+        fact_check_status=post.get("fact_check_status", "not_applicable"),
+        signals_mismatch=bool(post.get("signals_mismatch", False)),
+        signals_mismatch_reason=post.get("signals_mismatch_reason"),
+        confidence=post.get("confidence"),
+        suggested_collection=post.get("suggested_collection"),
+        user_note=post.get("user_note"),
+        user_reason=post.get("user_reason"),
+        user_tags=post.get("user_tags", []),
+        final_collection=post.get("final_collection"),
+        move_confirmed=bool(post.get("move_confirmed", False)),
+        moved_at=post.get("moved_at"),
+        status=post.get("status", "pending_analysis"),
+        last_error=post.get("last_error"),
+        created_at=post["created_at"],
+        updated_at=post["updated_at"],
+        analyzed_at=post.get("analyzed_at"),
+        correction_history=post.get("correction_history", []),
+    )
+
+
+@router.post("/capture", response_model=PostResponse, status_code=201)
+def capture_post(payload: PostCaptureRequest, request: Request) -> PostResponse:
+    """Stores raw post immediately before any analysis, then enqueues analysis job."""
+    db = request.app.state.db
+    settings = request.app.state.settings
+    post, is_new = db.upsert_captured_post(payload)
+    log = get_stage_logger("capture", post_id=post["id"])
+    log.info(
+        "Captured raw post",
+        extra={"url": post["url"], "is_new": is_new, "source": payload.source, "media_type": post["media_type"]},
+    )
+
+    if is_new or post["status"] in ("pending_analysis", "failed"):
+        db.enqueue_job(post["id"], job_type="full_analysis", max_attempts=settings.queue_max_retries)
+
+    refreshed = db.get_post(post["id"]) or post
+    return _to_post_response(refreshed)
+
+
+@router.get("", response_model=list[PostResponse])
+def list_posts(
+    request: Request,
+    status: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> list[PostResponse]:
+    db = request.app.state.db
+    posts = db.list_posts(status=status, limit=limit, offset=offset)
+    return [_to_post_response(p) for p in posts]
+
+
+@router.get("/by-url", response_model=PostResponse)
+def get_post_by_url(request: Request, url: str = Query(..., min_length=1)) -> PostResponse:
+    db = request.app.state.db
+    post = db.get_post_by_url(url)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return _to_post_response(post)
+
+
+@router.get("/{post_id}", response_model=PostResponse)
+def get_post(post_id: str, request: Request) -> PostResponse:
+    db = request.app.state.db
+    post = db.get_post(post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return _to_post_response(post)
+
+
+@router.patch("/{post_id}", response_model=PostResponse)
+def update_post(post_id: str, payload: PostUpdateRequest, request: Request) -> PostResponse:
+    """Saves user note, reason, tags, and final collection, recording versioned correction history."""
+    db = request.app.state.db
+    settings = request.app.state.settings
+    existing = db.get_post(post_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    previous_snapshot = {
+        "user_note": existing.get("user_note"),
+        "user_reason": existing.get("user_reason"),
+        "user_tags": existing.get("user_tags", []),
+        "final_collection": existing.get("final_collection"),
+        "suggested_collection": existing.get("suggested_collection"),
+        "why_saved": existing.get("why_saved"),
+        "tags": existing.get("tags", []),
+    }
+
+    updates: dict[str, Any] = {}
+    if payload.user_note is not None:
+        updates["user_note"] = payload.user_note
+    if payload.user_reason is not None:
+        updates["user_reason"] = payload.user_reason
+    if payload.user_tags is not None:
+        updates["user_tags"] = payload.user_tags
+    if payload.final_collection is not None:
+        clean_col = payload.final_collection.strip()
+        updates["final_collection"] = clean_col or None
+        if clean_col:
+            db.ensure_collection(clean_col, is_existing_instagram=False)
+
+    updated_post = db.update_post_fields(post_id, updates) or existing
+
+    if updates:
+        updated_snapshot = {
+            "user_note": updated_post.get("user_note"),
+            "user_reason": updated_post.get("user_reason"),
+            "user_tags": updated_post.get("user_tags", []),
+            "final_collection": updated_post.get("final_collection"),
+            "suggested_collection": updated_post.get("suggested_collection"),
+            "why_saved": updated_post.get("why_saved"),
+            "tags": updated_post.get("tags", []),
+        }
+        db.add_correction_history(
+            post_id=post_id,
+            previous=previous_snapshot,
+            updated=updated_snapshot,
+            user_note=updated_post.get("user_note"),
+            user_reason=updated_post.get("user_reason"),
+            user_tags=updated_post.get("user_tags", []),
+            final_collection=updated_post.get("final_collection"),
+        )
+
+    if payload.reanalyze:
+        db.update_post_fields(post_id, {"status": "pending_analysis"})
+        db.enqueue_job(post_id, job_type="reanalyze", max_attempts=settings.queue_max_retries)
+
+    refreshed = db.get_post(post_id) or updated_post
+    return _to_post_response(refreshed)
+
+
+@router.post("/{post_id}/reanalyze", response_model=PostResponse)
+def reanalyze_post(post_id: str, request: Request) -> PostResponse:
+    db = request.app.state.db
+    settings = request.app.state.settings
+    existing = db.get_post(post_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    db.update_post_fields(post_id, {"status": "pending_analysis", "last_error": None})
+    db.enqueue_job(post_id, job_type="reanalyze", max_attempts=settings.queue_max_retries)
+    refreshed = db.get_post(post_id) or existing
+    return _to_post_response(refreshed)

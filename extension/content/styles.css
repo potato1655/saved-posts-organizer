@@ -1,0 +1,161 @@
+.spo-overlay {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: #14161f;
+  color: #f3f4f6;
+  border: 1px solid #2b3042;
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin: 10px 0;
+  font-size: 13px;
+  line-height: 1.45;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  max-width: 480px;
+  z-index: 9999;
+  position: relative;
+}
+
+.spo-overlay.spo-floating {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  width: 380px;
+  max-height: 82vh;
+  overflow-y: auto;
+}
+
+.spo-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid #24293a;
+  padding-bottom: 6px;
+}
+
+.spo-title {
+  font-weight: 700;
+  font-size: 13px;
+  color: #c7d2fe;
+}
+
+.spo-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.spo-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #23283b;
+  color: #cbd5e1;
+}
+
+.spo-badge-analyzed { background: #14532d; color: #bbf7d0; }
+.spo-badge-pending { background: #3b2f13; color: #fde68a; }
+.spo-badge-review { background: #5b21b6; color: #ede9fe; }
+.spo-badge-mismatch { background: #7f1d1d; color: #fecaca; }
+.spo-badge-supported { background: #14532d; color: #bbf7d0; }
+.spo-badge-disputed { background: #7f1d1d; color: #fecaca; }
+.spo-badge-unverifiable { background: #4b5563; color: #e5e7eb; }
+
+.spo-section {
+  margin-bottom: 8px;
+}
+
+.spo-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #9ca3af;
+  margin-bottom: 2px;
+}
+
+.spo-mismatch-box {
+  background: rgba(127, 29, 29, 0.35);
+  border: 1px solid #991b1b;
+  border-radius: 8px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  color: #fecaca;
+  font-size: 12px;
+}
+
+.spo-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.spo-tag {
+  background: #1f2436;
+  border: 1px solid #323952;
+  color: #e2e8f0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+.spo-input,
+.spo-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  background: #0d0f17;
+  color: #f9fafb;
+  border: 1px solid #30364d;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.spo-textarea {
+  min-height: 46px;
+  resize: vertical;
+}
+
+.spo-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.spo-btn {
+  border: none;
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.spo-btn-primary { background: #6366f1; color: #fff; }
+.spo-btn-secondary { background: #262b3d; color: #e2e8f0; }
+.spo-btn-confirm { background: #059669; color: #fff; }
+.spo-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+.spo-fact-item {
+  background: #0f121b;
+  border: 1px solid #252b3d;
+  border-radius: 6px;
+  padding: 6px 8px;
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+.spo-fact-item a {
+  color: #93c5fd;
+  text-decoration: underline;
+}
+
+.spo-status-msg {
+  font-size: 11px;
+  color: #9ca3af;
+  margin-top: 6px;
+}

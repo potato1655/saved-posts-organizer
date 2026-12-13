@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Saved Posts Organizer</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #14161f;
+      color: #f3f4f6;
+      margin: 0;
+      padding: 14px;
+      width: 300px;
+      font-size: 13px;
+    }
+    h1 { font-size: 15px; margin: 0 0 10px; color: #c7d2fe; }
+    .row { margin-bottom: 10px; }
+    label { display: block; font-size: 11px; color: #9ca3af; margin-bottom: 4px; }
+    input[type="text"], input[type="number"] {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #30364d;
+      background: #0d0f17;
+      color: #f9fafb;
+    }
+    .checkbox-row { display: flex; align-items: center; gap: 8px; }
+    button {
+      width: 100%;
+      padding: 8px;
+      border: none;
+      border-radius: 6px;
+      background: #6366f1;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .status {
+      margin-top: 10px;
+      padding: 8px;
+      border-radius: 6px;
+      background: #0d0f17;
+      border: 1px solid #262b3d;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <h1>Saved Posts Organizer</h1>
+  <div class="row">
+    <label for="backendUrl">Backend URL</label>
+    <input id="backendUrl" type="text" placeholder="http://127.0.0.1:8765" />
+  </div>
+  <div class="row">
+    <label for="dailyMoveCap">Daily Move Cap</label>
+    <input id="dailyMoveCap" type="number" min="1" max="200" />
+  </div>
+  <div class="row checkbox-row">
+    <input id="overlayEnabled" type="checkbox" />
+    <label for="overlayEnabled" style="margin:0;">Show overlay on Instagram</label>
+  </div>
+  <div class="row checkbox-row">
+    <input id="showFakePreview" type="checkbox" />
+    <label for="showFakePreview" style="margin:0;">Show preview while pending analysis</label>
+  </div>
+  <button id="saveBtn" type="button">Save Settings</button>
+
+  <div class="status" id="statusBox">Checking backend...</div>
+  <script src="popup.js"></script>
+</body>
+</html>
