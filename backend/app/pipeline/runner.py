@@ -54,6 +54,41 @@ def run_post_analysis(
     db.update_post_fields(post_id, {"status": "analyzing", "last_error": None})
     log.info("Starting analysis pipeline", extra={"media_type": post.get("media_type"), "url": post.get("url")})
 
+    try:
+        return _run_pipeline_stages(
+            db,
+            settings,
+            router,
+            post,
+            ocr_fn=ocr_fn,
+            transcribe_fn=transcribe_fn,
+            similar_posts_fn=similar_posts_fn,
+            collection_suggester_fn=collection_suggester_fn,
+            fact_checker_fn=fact_checker_fn,
+            embedding_updater_fn=embedding_updater_fn,
+            log=log,
+        )
+    except Exception as exc:
+        db.update_post_fields(post_id, {"status": "failed", "last_error": f"{type(exc).__name__}: {exc}"})
+        raise
+
+
+def _run_pipeline_stages(
+    db: Database,
+    settings: Settings,
+    router: ProviderRouter,
+    post: dict[str, Any],
+    *,
+    ocr_fn: Callable[[Path], str] | None = None,
+    transcribe_fn: Callable[[Path], str] | None = None,
+    similar_posts_fn: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+    collection_suggester_fn: Callable[..., tuple[str | None, bool]] | None = None,
+    fact_checker_fn: Callable[[dict[str, Any], list[str]], tuple[list[dict[str, Any]], str]] | None = None,
+    embedding_updater_fn: Callable[[dict[str, Any]], None] | None = None,
+    log: Any = None,
+) -> dict[str, Any]:
+    post_id = post["id"]
+
     # 1. Media download/cache + frame sampling + audio extraction
     media_res = prepare_post_media(
         post,

@@ -1,0 +1,68 @@
+[
+  {
+    "url": "https://www.instagram.com/p/FIXTURE_RECIPE_1/",
+    "platform": "instagram",
+    "shortcode": "FIXTURE_RECIPE_1",
+    "author": "artisan_baker",
+    "caption": "Easy overnight sourdough recipe: 500g bread flour, 375g water, 100g starter, 10g salt. Bake at 245C in Dutch oven. #sourdough #recipe #baking",
+    "hashtags": ["sourdough", "recipe", "baking"],
+    "posted_at": "2026-10-12T09:30:00Z",
+    "top_comments": [
+      {"author": "homecook22", "text": "Tried 75% hydration last night and the crumb was awesome!", "likes": 18}
+    ],
+    "media_urls": [],
+    "media_type": "image",
+    "existing_collections": ["Recipes", "Fitness", "Tech & AI", "News & Claims"],
+    "source": "fixture",
+    "raw_captured": {"fixture_name": "sourdough_recipe"}
+  },
+  {
+    "url": "https://www.instagram.com/reel/FIXTURE_MISMATCH_2/",
+    "platform": "instagram",
+    "shortcode": "FIXTURE_MISMATCH_2",
+    "author": "viral_news_hub",
+    "caption": "BREAKING TODAY: Massive solar flare knocked out 60 percent of regional grids! #breaking #news #solar",
+    "hashtags": ["breaking", "news", "solar"],
+    "posted_at": "2026-11-05T18:10:00Z",
+    "top_comments": [
+      {"author": "astro_fact", "text": "Old footage from 2017 power plant test, completely fake headline.", "likes": 142}
+    ],
+    "media_urls": [],
+    "media_type": "reel",
+    "existing_collections": ["Recipes", "Fitness", "Tech & AI", "News & Claims"],
+    "source": "fixture",
+    "raw_captured": {"fixture_name": "news_mismatch_clip", "audio_classification": "background_music", "is_trending_audio": true}
+  },
+  {
+    "url": "https://www.instagram.com/p/FIXTURE_FITNESS_3/",
+    "platform": "instagram",
+    "shortcode": "FIXTURE_FITNESS_3",
+    "author": "mobility_lab",
+    "caption": "5-minute hip and ankle mobility routine before squats. Save for leg day! #fitness #mobility #tutorial",
+    "hashtags": ["fitness", "mobility", "tutorial"],
+    "posted_at": "2026-11-18T07:00:00Z",
+    "top_comments": [
+      {"author": "runner_sam", "text": "Cossack squats helped my knees a lot.", "likes": 9}
+    ],
+    "media_urls": [],
+    "media_type": "carousel",
+    "existing_collections": ["Recipes", "Fitness", "Tech & AI", "News & Claims"],
+    "source": "fixture",
+    "raw_captured": {"fixture_name": "mobility_carousel"}
+  },
+  {
+    "url": "https://www.instagram.com/p/FIXTURE_AMBIGUOUS_4/",
+    "platform": "instagram",
+    "shortcode": "FIXTURE_AMBIGUOUS_4",
+    "author": "vibes_only",
+    "caption": "Ambiguous aesthetic clip",
+    "hashtags": [],
+    "posted_at": "2026-12-01T21:00:00Z",
+    "top_comments": [],
+    "media_urls": [],
+    "media_type": "text",
+    "existing_collections": ["Recipes", "Fitness", "Tech & AI", "News & Claims"],
+    "source": "fixture",
+    "raw_captured": {"fixture_name": "ambiguous_needs_review", "is_trending_audio": true}
+  }
+]

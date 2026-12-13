@@ -1,0 +1,59 @@
+# Architecture (`saved-posts-organizer`)
+
+## 1. Design Principles
+
+1. **Capture first, analyze lazily:** Raw posts sent to `POST /posts/capture` are persisted immediately in SQLite with `status="pending_analysis"` before any network/AI work begins.
+2. **Swappable & resilient providers:** `LLMProvider` abstracts text and multimodal vision calls across `GeminiProvider`, `OllamaProvider`, and `MockProvider`. `ProviderRouter` enforces monthly budget caps and transparently falls back from Gemini to local Ollama on HTTP `429` or unavailability.
+3. **Layer isolation & reconciliation:** Caption/comments, OCR, visual frame descriptions, and speech/music classification are extracted independently and then reconciled by a single structured LLM call. Low confidence (`< CONFIDENCE_THRESHOLD`) routes the post to `needs_review`.
+4. **Fact-check independence:** Factual claims are evaluated in a separate pass with web search (`ddgs`), deliberately excluding `user_note` and `user_reason` so user opinions never bias verification.
+5. **Semi-automatic safety:** The extension never auto-scrolls, never bulk-clicks, enforces human-like delays (`400–1100ms`), and only moves a post after an explicit click on **Confirm Move**, bounded by `DAILY_MOVE_CAP`.
+6. **Selector isolation:** Every Instagram DOM selector lives exclusively in `extension/config/selectors.js`.
+
+---
+
+## 2. Data Model (SQLite)
+
+Defined in `backend/app/db.py`:
+
+- **`posts`**:
+  - Identity & capture: `id`, `url` (unique), `platform`, `shortcode`, `author`, `caption`, `hashtags_json`, `posted_at`, `top_comments_json`, `media_urls_json`, `media_type`, `raw_captured_json`
+  - Extracted signals: `media_paths_json`, `extracted_text`, `ocr_text`, `transcript`, `audio_classification`, `visual_descriptions_json`
+  - Reconciled AI output: `ai_summary`, `about`, `tags_json`, `content_type`, `why_saved`, `claims_json`, `fact_check_json`, `fact_check_status`, `signals_mismatch`, `signals_mismatch_reason`, `confidence`, `suggested_collection`
+  - User edits & move state: `user_note`, `user_reason`, `user_tags_json`, `final_collection`, `move_confirmed`, `moved_at`
+  - Lifecycle & vectors: `status` (`pending_analysis`, `analyzing`, `analyzed`, `needs_review`, `failed`), `last_error`, `embedding_json`, `created_at`, `updated_at`, `analyzed_at`
+- **`correction_history`**: Versioned (`version`) snapshots of `previous_json` and `updated_json`, plus `user_note`, `user_reason`, `user_tags_json`, `final_collection`, `created_at`.
+- **`collections`**: Known Instagram and user-created collections (`name`, `is_existing_instagram`).
+- **`analysis_jobs`**: Persistent job queue (`post_id`, `job_type`, `status`, `attempts`, `max_attempts`, `next_run_at`, `last_error`).
+- **`usage_ledger`**: Tracks monthly LLM `requests_count` & `tokens_used` and daily `move_post` counts.
+- **`post_vectors`** (optional virtual table): `sqlite-vec` `vec0` index synced whenever post embeddings are updated.
+
+---
+
+## 3. Pipeline Stages
+
+1. **Media Caching & Decoding (`backend/app/pipeline/media.py`)**
+   - Downloads remote images/videos (or copies local fixture media) to `MEDIA_CACHE_DIR/{post_id}/`.
+   - For videos/Reels, uses PyAV (`av`) to sample `FRAME_SAMPLE_MIN..FRAME_SAMPLE_MAX` frames scaled by duration and extract a 16kHz mono WAV track.
+   - For carousels, includes every slide image.
+2. **On-Screen Text OCR (`backend/app/pipeline/ocr.py`)**
+   - Runs `rapidocr-onnxruntime` (or Tesseract if configured/available) across all images/slides/frames and deduplicates repeated lines across frames.
+3. **Audio Classification & Gated STT (`backend/app/pipeline/audio.py`)**
+   - Checks metadata cues (e.g., trending song markers) and waveform envelope/speech-band characteristics (`classify_audio_waveform`).
+   - Tags music-only tracks as `background_music` and skips transcription so lyrics are never treated as post content.
+   - Transcribes via `faster-whisper` only when `speech` or `mixed` is detected.
+4. **Visual Description & Reconciliation (`backend/app/pipeline/reconcile.py`)**
+   - Vision model describes images/slides/frames in batches of up to 4.
+   - Retrieves top 3–5 similar past posts and their corrections (`backend/app/pipeline/embeddings.py`).
+   - Single LLM reconciliation call outputs structured JSON (`about`, `content_type`, `summary`, `tags`, `claims`, `why_saved`, `suggested_collection`, `confidence`, `signals_mismatch`, `signals_mismatch_reason`).
+5. **Collection Selection (`backend/app/pipeline/collections.py`)**
+   - Matches existing collections first (exact match -> similar-post majority vote -> token overlap) and proposes a new collection only when nothing fits.
+6. **Fact-Checking (`backend/app/pipeline/factcheck.py`)**
+   - Filters out opinions; queries `ddgs` for each checkable claim; evaluates sources with the LLM without passing user notes; outputs `supported` / `disputed` / `unverifiable` with source links.
+
+---
+
+## 4. Debuggability
+
+- Structured single-line JSON logs with `stage` and `post_id` fields (`backend/app/logging_setup.py`).
+- `DEBUG_MODE=true` persists per-post artifacts (`frames.json`, `ocr.txt`, `ocr_per_image.json`, `audio.json`, `transcript.txt`, `visual_descriptions.json`, `reconcile_raw.json`, `pipeline_trace.json`) under `DEBUG_OUTPUT_DIR/{post_id}/`.
+- Inspect any post via `GET /debug/post/{id}`, replay via `POST /debug/replay/{id}`, or run `python backend/scripts/replay_post.py --post-id <id>`.

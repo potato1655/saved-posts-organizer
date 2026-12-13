@@ -1,0 +1,61 @@
+# Testing & Milestone Verification Guide
+
+## Automated Backend Suite
+
+Run all backend tests (24 tests across all 8 milestones):
+
+```powershell
+cd backend
+..\.venv\Scripts\python.exe -m pytest -v
+```
+
+---
+
+## Milestone-by-Milestone Verification
+
+### Milestone 1: Repo, Backend Skeleton, SQLite Schema, Health
+- Start server: `uvicorn app.main:app --host 127.0.0.1 --port 8765`
+- Check `GET http://127.0.0.1:8765/health` -> returns `{"status": "ok", "db_ok": true, ...}`.
+- Automated: `backend/tests/test_health_and_db.py`.
+
+### Milestone 2: Extension Overlay & Capture
+- Syntax-check extension files: `node --check extension/config/selectors.js` (and `background/`, `content/`, `popup/`).
+- Load `extension/` via `chrome://extensions/` -> **Load unpacked**.
+- Open `https://www.instagram.com/<your-user>/saved/` or click **Save** on a post.
+- Verify the **Saved Posts Organizer** overlay renders on the post and `GET /posts` lists the newly captured post immediately with `status: "pending_analysis"`.
+- Automated: `backend/tests/test_posts_api.py`.
+
+### Milestone 3: Real Text & Image Analysis (Gemini + Ollama Fallback)
+- Set `GEMINI_API_KEY` in `.env` and `LLM_PROVIDER=auto`, or run Ollama locally (`ollama pull qwen2.5vl:7b`).
+- Verify `GeminiProvider` handles multimodal inline images and `429` triggers `OllamaProvider` fallback.
+- Automated: `backend/tests/test_providers.py`.
+
+### Milestone 4: Video & Reels Pipeline (Frames, OCR, Whisper, Audio Classification, Reconciliation)
+- Tested with synthetic MP4 video + AAC audio (`PyAV`), text-rendered PNGs (`RapidOCR`), steady music vs. modulated speech WAVs, and mismatch/low-confidence reconciliation.
+- Verify `DEBUG_OUTPUT_DIR/{post_id}/` contains `frames.json`, `ocr.txt`, `transcript.txt`, and `reconcile_raw.json`.
+- Automated: `backend/tests/test_pipeline_media_ocr_audio.py`.
+
+### Milestone 5: Correction Loop with Embeddings & Similar-Post Examples
+- Edit a post's note/reason/collection via `PATCH /posts/{id}` or the overlay's **Save Edits** / **Re-analyze** buttons.
+- Verify `correction_history` increments `version` and `find_similar_posts` retrieves top similar posts into the reconciliation prompt.
+- Automated: `backend/tests/test_embeddings_corrections.py`.
+
+### Milestone 6: Collection Suggestion & Confirm-to-Move Flow
+- Verify existing collections are preferred over proposing new ones.
+- Click **Confirm Move** in the overlay (or `POST /posts/{id}/confirm-move` with `confirmed_by_user: true`).
+- Verify `confirmed_by_user: false` returns `400` and exceeding `DAILY_MOVE_CAP` returns `429`.
+- Automated: `backend/tests/test_collections_and_move.py`.
+
+### Milestone 7: Fact-Check Pass
+- Capture or load a post with a checkable factual claim (e.g., `FIXTURE_MISMATCH_2` in `backend/fixtures/sample_posts.json`).
+- Verify opinions return `not_applicable`, checkable claims return `supported`/`disputed`/`unverifiable` with source URLs, and personal `user_note` never overrides the verdict.
+- Automated: `backend/tests/test_factcheck.py`.
+
+### Milestone 8: Budget Cap, Retry Queue, Logging, Replay & Fixtures
+- Load and analyze fixture posts without Instagram:
+  ```powershell
+  cd backend
+  ..\.venv\Scripts\python.exe scripts\replay_post.py --load-fixtures --analyze-all --provider mock
+  ```
+- Inspect `/stats` and `/debug/post/{id}` on the running server.
+- Automated: `backend/tests/test_budget_and_queue.py`.

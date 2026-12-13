@@ -9,7 +9,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import Settings, get_settings
 from app.db import Database
 from app.logging_setup import get_stage_logger, setup_logging
-from app.routes import collections, health, posts
+from app.providers.router import ProviderRouter
+from app.queue import QueueWorker
+from app.routes import collections, debug, health, posts, stats
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -18,12 +20,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     db = Database(cfg.resolve_path(cfg.db_path))
     db.init_schema()
+    router = ProviderRouter(settings=cfg, db=db)
+    worker = QueueWorker(db=db, settings=cfg, router=router)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         log = get_stage_logger("startup")
         log.info("Backend starting", extra={"db_path": str(db.db_path), "provider_mode": cfg.llm_provider})
+        if cfg.enable_background_worker:
+            worker.start()
         yield
+        worker.stop()
         log.info("Backend shutting down")
 
     app = FastAPI(
@@ -34,6 +41,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = cfg
     app.state.db = db
+    app.state.worker = worker
 
     app.add_middleware(
         CORSMiddleware,
@@ -46,6 +54,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(posts.router)
     app.include_router(collections.router)
+    app.include_router(stats.router)
+    app.include_router(debug.router)
     return app
 
 

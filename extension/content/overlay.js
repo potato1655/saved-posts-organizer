@@ -54,10 +54,18 @@
       container.appendChild(panel);
     }
 
+    const preview = buildPreviewFallback(postData);
     const display =
       postData.ai_summary || !settingsCache.showFakePreviewWhenPending
         ? postData
-        : { ...buildPreviewFallback(postData), ...postData, ai_summary: postData.ai_summary || buildPreviewFallback(postData).ai_summary };
+        : {
+            ...preview,
+            ...postData,
+            ai_summary: postData.ai_summary || preview.ai_summary,
+            why_saved: postData.why_saved || preview.why_saved,
+            suggested_collection: postData.suggested_collection || preview.suggested_collection,
+            tags: postData.tags && postData.tags.length ? postData.tags : preview.tags
+          };
 
     const tags = (display.user_tags && display.user_tags.length ? display.user_tags : display.tags) || [];
     const suggestedCol = display.final_collection || display.suggested_collection || '';
@@ -261,13 +269,24 @@
   function scanVisiblePosts() {
     const isSavedPage = window.location.pathname.includes('/saved');
     const articles = document.querySelectorAll(S().postArticle);
-    articles.forEach((article) => {
-      if (!isSavedPage && !article.querySelector('.spo-overlay')) {
-        // Only auto-capture in Saved tab; elsewhere we capture on Save click
+    articles.forEach(async (article) => {
+      const captured = window.SPOExtractor.extractFromArticle(article, isSavedPage ? 'saved_tab' : 'modal_view');
+      if (!captured.url) return;
+
+      if (!isSavedPage) {
+        // Outside /saved/, attach overlay if this post was already captured/saved (e.g., modal opened from /saved/)
+        if (article.querySelector('.spo-overlay')) return;
+        const knownResp = capturedUrls.has(captured.url)
+          ? await chrome.runtime.sendMessage({ type: 'GET_POST_BY_URL', url: captured.url })
+          : null;
+        if (!knownResp?.ok && !capturedUrls.has(captured.url)) {
+          return;
+        }
+        captureAndRender(captured, article, article);
         return;
       }
-      const captured = window.SPOExtractor.extractFromArticle(article, 'saved_tab');
-      if (!captured.url || capturedUrls.has(captured.url)) return;
+
+      if (capturedUrls.has(captured.url)) return;
       capturedUrls.add(captured.url);
       captureAndRender(captured, article, article);
     });

@@ -78,6 +78,8 @@ def capture_post(payload: PostCaptureRequest, request: Request) -> PostResponse:
 
     if is_new or post["status"] in ("pending_analysis", "failed"):
         db.enqueue_job(post["id"], job_type="full_analysis", max_attempts=settings.queue_max_retries)
+    elif payload.caption and not post.get("ai_summary"):
+        db.enqueue_job(post["id"], job_type="full_analysis", max_attempts=settings.queue_max_retries)
 
     refreshed = db.get_post(post["id"]) or post
     return _to_post_response(refreshed)
