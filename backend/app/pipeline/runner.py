@@ -10,6 +10,7 @@ from app.config import Settings
 from app.db import Database, utc_now_iso
 from app.logging_setup import get_stage_logger
 from app.pipeline.audio import analyze_post_audio
+from app.pipeline.embeddings import find_similar_posts, update_post_embedding
 from app.pipeline.media import prepare_post_media
 from app.pipeline.ocr import extract_ocr_from_images
 from app.pipeline.reconcile import describe_visuals, reconcile_post_signals
@@ -84,8 +85,12 @@ def run_post_analysis(
         media_type=post.get("media_type", "unknown"),
     )
 
-    # 5. Similar past posts & user corrections (if embeddings module wired)
-    similar_posts = similar_posts_fn(post) if similar_posts_fn else []
+    # 5. Similar past posts & user corrections
+    similar_posts = (
+        similar_posts_fn(post)
+        if similar_posts_fn is not None
+        else find_similar_posts(db, settings, post, top_k=settings.max_similar_posts)
+    )
     existing_collections = [c["name"] for c in db.list_collections()]
 
     # 6. Reconciliation LLM call across all signals
@@ -161,8 +166,11 @@ def run_post_analysis(
         },
     )
 
-    if updated and embedding_updater_fn is not None:
-        embedding_updater_fn(updated)
+    if updated:
+        if embedding_updater_fn is not None:
+            embedding_updater_fn(updated)
+        else:
+            update_post_embedding(db, settings, updated)
         updated = db.get_post(post_id) or updated
 
     _write_debug_artifacts(

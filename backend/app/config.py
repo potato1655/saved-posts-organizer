@@ -38,6 +38,8 @@ class Settings(BaseSettings):
 
     confidence_threshold: float = 0.55
     max_similar_posts: int = 5
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_backend: str = "auto"  # auto | sentence_transformers | hash
     monthly_token_budget: int = 1_000_000
     monthly_request_budget: int = 1500
     daily_move_cap: int = 25
