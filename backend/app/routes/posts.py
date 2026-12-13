@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.budget import get_budget_status
@@ -67,6 +68,15 @@ def _to_post_response(post: dict[str, Any]) -> PostResponse:
 @router.post("/capture", response_model=PostResponse, status_code=201)
 def capture_post(payload: PostCaptureRequest, request: Request) -> PostResponse:
     """Stores raw post immediately before any analysis, then enqueues analysis job."""
+    for item in payload.media_urls:
+        raw_u = item if isinstance(item, str) else item.url if hasattr(item, "url") else str(item.get("url") or "")
+        scheme = urlsplit(raw_u.strip()).scheme.lower()
+        if scheme not in ("http", "https"):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Only http/https media URLs are accepted via API (rejected scheme: {scheme or 'local_path'}).",
+            )
+
     db = request.app.state.db
     settings = request.app.state.settings
     post, is_new = db.upsert_captured_post(payload)

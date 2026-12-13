@@ -1,6 +1,8 @@
 # Environment & secrets
 .env
 *.env.local
+.api_token
+**/.api_token
 
 # Python
 __pycache__/

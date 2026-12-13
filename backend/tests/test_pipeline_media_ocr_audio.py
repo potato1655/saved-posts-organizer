@@ -143,6 +143,7 @@ def test_full_pipeline_mismatch_and_debug_artifacts(tmp_path: Path):
         db_path=str(tmp_path / "test.db"),
         media_cache_dir=str(tmp_path / "media_cache"),
         debug_output_dir=str(tmp_path / "debug_output"),
+        trusted_local_media_roots=[str(tmp_path)],
         llm_provider="mock",
         debug_mode=True,
     )

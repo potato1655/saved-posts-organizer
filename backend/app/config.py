@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,11 +21,20 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8765
     log_level: str = "INFO"
-    debug_mode: bool = True
+    debug_mode: bool = False
+    local_only_mode: bool = False
+
+    api_token: str = ""
+    allowed_origins: list[str] = Field(default_factory=list)
 
     db_path: str = str(BACKEND_DIR / "data" / "saved_posts.db")
     media_cache_dir: str = str(BACKEND_DIR / "data" / "media_cache")
     debug_output_dir: str = str(BACKEND_DIR / "data" / "debug_output")
+    trusted_local_media_roots: list[str] = Field(default_factory=lambda: [str(BACKEND_DIR / "fixtures")])
+
+    media_download_timeout_seconds: float = 20.0
+    media_max_download_bytes: int = 50 * 1024 * 1024  # 50 MB
+    media_max_redirects: int = 5
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"

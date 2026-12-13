@@ -1,14 +1,17 @@
-"""Media caching, carousel slide collection, video frame sampling, and audio extraction."""
+"""Media caching, SSRF/signature validation, carousel slides, video frame sampling, and audio extraction."""
 
 from __future__ import annotations
 
+import io
+import ipaddress
 import math
 import shutil
+import socket
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse
+from typing import Any, Callable, Sequence
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 import numpy as np
@@ -17,7 +20,13 @@ from PIL import Image
 from app.logging_setup import get_stage_logger
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
+ALLOWED_SCHEMES = {"http", "https"}
+BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
+
+
+class MediaSecurityError(ValueError):
+    """Raised when a media URL, local path, redirect, size, or file signature fails security checks."""
 
 
 @dataclass
@@ -34,13 +43,226 @@ def compute_frame_sample_count(duration_seconds: float, min_frames: int = 3, max
     """Samples more frames for longer videos/Reels, clamped to [min_frames, max_frames]."""
     if duration_seconds <= 0:
         return min_frames
-    # Roughly 1 frame every 5 seconds, scaled cleanly
     estimated = int(math.ceil(duration_seconds / 5.0))
     return max(min_frames, min(max_frames, estimated))
 
 
+def is_public_ip(ip_str: str) -> bool:
+    """Returns True only for globally routable public IPv4/IPv6 addresses."""
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    except ValueError:
+        return False
+
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+        ip_obj = ip_obj.ipv4_mapped
+
+    return bool(
+        ip_obj.is_global
+        and not (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
+    )
+
+
+def default_dns_resolver(hostname: str, port: int) -> list[str]:
+    infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    return list({info[4][0] for info in infos if info and len(info) >= 5 and info[4]})
+
+
+def validate_media_url(
+    url: str,
+    *,
+    resolve_dns: Callable[[str, int], list[str]] | None = None,
+) -> str:
+    """Validates scheme, hostname, and DNS-resolved IP addresses to prevent SSRF."""
+    raw = (url or "").strip()
+    if not raw:
+        raise MediaSecurityError("Empty media URL")
+
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme not in ALLOWED_SCHEMES:
+        raise MediaSecurityError(f"Unsupported or unsafe URL scheme: {scheme or 'none'}")
+
+    if parts.username or parts.password:
+        raise MediaSecurityError("Credentials in media URL are not allowed")
+
+    hostname = (parts.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise MediaSecurityError("Missing hostname in media URL")
+
+    if hostname in BLOCKED_HOSTNAMES or hostname.endswith(".local") or hostname.endswith(".internal"):
+        raise MediaSecurityError(f"Blocked internal hostname: {hostname}")
+
+    port = parts.port or (443 if scheme == "https" else 80)
+
+    # Reject literal non-public IP addresses immediately
+    try:
+        ipaddress.ip_address(hostname)
+        if not is_public_ip(hostname):
+            raise MediaSecurityError(f"Blocked non-public IP address: {hostname}")
+        return raw
+    except ValueError:
+        pass
+
+    resolver = resolve_dns or default_dns_resolver
+    try:
+        ips = resolver(hostname, port)
+    except OSError as exc:
+        raise MediaSecurityError(f"DNS resolution failed for {hostname}: {exc}") from exc
+
+    if not ips:
+        raise MediaSecurityError(f"DNS resolution returned no addresses for {hostname}")
+
+    for ip in ips:
+        if not is_public_ip(ip):
+            raise MediaSecurityError(f"Hostname {hostname} resolved to blocked non-public IP: {ip}")
+
+    return raw
+
+
+def detect_media_signature(data: bytes) -> tuple[str, str] | None:
+    """Inspects file magic bytes and returns (kind, canonical_ext) or None if invalid."""
+    if len(data) < 12:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return "image", ".jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image", ".png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image", ".webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image", ".gif"
+    if data[:2] == b"BM":
+        return "image", ".bmp"
+    if data[4:8] == b"ftyp":
+        return "video", ".mp4"
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return "video", ".webm"
+    if data[:4] == b"RIFF" and data[8:12] == b"AVI ":
+        return "video", ".avi"
+    return None
+
+
+def validate_downloaded_media(data: bytes, content_type: str, declared_kind: str = "unknown") -> tuple[str, str]:
+    """Validates HTTP Content-Type and binary file signature (plus Pillow decode check for images)."""
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if not (ct.startswith("image/") or ct.startswith("video/")):
+        raise MediaSecurityError(f"Rejected non-media Content-Type: {ct or 'missing'}")
+
+    sig = detect_media_signature(data)
+    if sig is None:
+        raise MediaSecurityError("Unrecognized or unsafe media file signature")
+
+    sig_kind, ext = sig
+    if ct.startswith("image/") and sig_kind != "image":
+        raise MediaSecurityError(f"Content-Type {ct} does not match binary signature ({sig_kind})")
+    if ct.startswith("video/") and sig_kind != "video":
+        raise MediaSecurityError(f"Content-Type {ct} does not match binary signature ({sig_kind})")
+
+    if sig_kind == "image":
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                img.verify()
+        except Exception as exc:
+            raise MediaSecurityError(f"Invalid or corrupted image payload: {exc}") from exc
+
+    return sig_kind, ext
+
+
+def download_media_safely(
+    url: str,
+    *,
+    timeout_seconds: float = 20.0,
+    max_bytes: int = 50 * 1024 * 1024,
+    max_redirects: int = 5,
+    declared_kind: str = "unknown",
+    resolve_dns: Callable[[str, int], list[str]] | None = None,
+    client: httpx.Client | None = None,
+) -> tuple[bytes, str, str]:
+    """
+    Streams media over HTTP(S) with:
+    - SSRF validation on initial URL and every redirect Location
+    - strict byte size limit
+    - Content-Type + magic-byte signature validation
+    """
+    current_url = validate_media_url(url, resolve_dns=resolve_dns)
+
+    def _run_with_client(http_client: httpx.Client) -> tuple[bytes, str, str]:
+        nonlocal current_url
+        for _hop in range(max_redirects + 1):
+            validate_media_url(current_url, resolve_dns=resolve_dns)
+            with http_client.stream("GET", current_url) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise MediaSecurityError("Redirect response missing Location header")
+                    current_url = urljoin(current_url, location)
+                    continue
+
+                resp.raise_for_status()
+                cl_header = resp.headers.get("content-length")
+                if cl_header:
+                    try:
+                        if int(cl_header) > max_bytes:
+                            raise MediaSecurityError(f"Media Content-Length {cl_header} exceeds limit {max_bytes}")
+                    except ValueError:
+                        pass
+
+                content_type = resp.headers.get("content-type", "")
+                ct_base = content_type.split(";", 1)[0].strip().lower()
+                if not (ct_base.startswith("image/") or ct_base.startswith("video/")):
+                    raise MediaSecurityError(f"Rejected non-media Content-Type: {ct_base or 'missing'}")
+
+                buf = bytearray()
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise MediaSecurityError(f"Downloaded media exceeded max size limit ({max_bytes} bytes)")
+
+                data = bytes(buf)
+                kind, ext = validate_downloaded_media(data, content_type, declared_kind=declared_kind)
+                return data, kind, ext
+
+        raise MediaSecurityError(f"Exceeded max redirects ({max_redirects})")
+
+    if client is not None:
+        return _run_with_client(client)
+
+    with httpx.Client(timeout=timeout_seconds, follow_redirects=False) as own_client:
+        return _run_with_client(own_client)
+
+
+def _is_trusted_local_file(raw_path: str, trusted_roots: Sequence[Path]) -> Path | None:
+    if not trusted_roots or not raw_path:
+        return None
+    # Reject explicit URL schemes like file://
+    if "://" in raw_path:
+        return None
+    try:
+        candidate = Path(raw_path).resolve(strict=True)
+    except OSError:
+        return None
+    if not candidate.is_file():
+        return None
+    for root in trusted_roots:
+        try:
+            resolved_root = Path(root).resolve()
+            if candidate.is_relative_to(resolved_root):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
 def _guess_extension(url: str, kind: str, content_type: str = "") -> str:
-    parsed = urlparse(url)
+    parsed = urlsplit(url)
     ext = Path(parsed.path).suffix.lower()
     if ext in VIDEO_EXTENSIONS or ext in IMAGE_EXTENSIONS:
         return ext
@@ -58,20 +280,31 @@ def cache_media_items(
     post_id: str,
     media_urls: list[Any],
     cache_root: Path,
+    *,
     timeout_seconds: float = 20.0,
+    max_download_bytes: int = 50 * 1024 * 1024,
+    max_redirects: int = 5,
+    trusted_local_roots: Sequence[Path] | None = None,
+    local_only_mode: bool = False,
+    resolve_dns: Callable[[str, int], list[str]] | None = None,
+    http_client: httpx.Client | None = None,
 ) -> list[tuple[Path, str]]:
-    """Downloads remote media or copies local fixture media into cache_root/{post_id}/."""
+    """
+    Downloads validated remote media or copies explicitly trusted local fixture media
+    into cache_root/{post_id}/. Arbitrary local paths and unsafe/internal URLs are rejected.
+    """
     log = get_stage_logger("media_cache", post_id=post_id)
     post_dir = cache_root / post_id
     post_dir.mkdir(parents=True, exist_ok=True)
     cached: list[tuple[Path, str]] = []
+    roots = list(trusted_local_roots or [])
 
     for idx, item in enumerate(media_urls):
         if isinstance(item, str):
-            url = item
+            url = item.strip()
             kind = "unknown"
         elif isinstance(item, dict):
-            url = str(item.get("url") or "")
+            url = str(item.get("url") or "").strip()
             kind = str(item.get("kind") or "unknown")
         else:
             continue
@@ -79,32 +312,39 @@ def cache_media_items(
         if not url:
             continue
 
-        # Local file path support for fixtures and offline testing
-        local_candidate = Path(url)
-        if local_candidate.exists() and local_candidate.is_file():
-            ext = local_candidate.suffix.lower() or _guess_extension(url, kind)
-            dest = post_dir / f"item_{idx}{ext}"
-            if local_candidate.resolve() != dest.resolve():
-                shutil.copy2(local_candidate, dest)
-            inferred_kind = "video" if ext in VIDEO_EXTENSIONS else "image"
-            cached.append((dest, inferred_kind))
+        parts = urlsplit(url)
+        if parts.scheme.lower() not in ALLOWED_SCHEMES:
+            trusted_file = _is_trusted_local_file(url, roots)
+            if trusted_file is not None:
+                ext = trusted_file.suffix.lower() or _guess_extension(url, kind)
+                dest = post_dir / f"item_{idx}{ext}"
+                if trusted_file.resolve() != dest.resolve():
+                    shutil.copy2(trusted_file, dest)
+                inferred_kind = "video" if ext in VIDEO_EXTENSIONS else "image"
+                cached.append((dest, inferred_kind))
+            else:
+                log.warning("Rejected untrusted local path or unsupported media scheme", extra={"url": url[:200]})
             continue
 
-        if not (url.startswith("http://") or url.startswith("https://")):
-            log.warning("Skipping unsupported media URL", extra={"url": url})
+        if local_only_mode:
+            log.info("LOCAL_ONLY_MODE enabled; skipping remote media download", extra={"url": url[:200]})
             continue
 
         try:
-            with httpx.Client(timeout=timeout_seconds, follow_redirects=True) as client:
-                resp = client.get(url)
-                resp.raise_for_status()
-                ext = _guess_extension(url, kind, resp.headers.get("content-type", ""))
-                dest = post_dir / f"item_{idx}{ext}"
-                dest.write_bytes(resp.content)
-                inferred_kind = "video" if (ext in VIDEO_EXTENSIONS or kind == "video") else "image"
-                cached.append((dest, inferred_kind))
+            data, inferred_kind, ext = download_media_safely(
+                url,
+                timeout_seconds=timeout_seconds,
+                max_bytes=max_download_bytes,
+                max_redirects=max_redirects,
+                declared_kind=kind,
+                resolve_dns=resolve_dns,
+                client=http_client,
+            )
+            dest = post_dir / f"item_{idx}{ext}"
+            dest.write_bytes(data)
+            cached.append((dest, inferred_kind))
         except Exception as exc:
-            log.warning("Failed to download media item", extra={"url": url, "error": str(exc)})
+            log.warning("Blocked or failed media download", extra={"url": url[:200], "error": str(exc)})
 
     return cached
 
@@ -172,7 +412,6 @@ def extract_video_frames_and_audio(
                         frame_paths.append(out_img)
                         timestamps.append(round(ts, 2))
 
-        # Re-open cleanly for audio extraction to 16kHz mono WAV
         with av.open(str(video_path)) as container:
             audio_stream = next((s for s in container.streams if s.type == "audio"), None)
             if audio_stream is not None:
@@ -203,10 +442,24 @@ def prepare_post_media(
     *,
     min_frames: int = 3,
     max_frames: int = 10,
+    timeout_seconds: float = 20.0,
+    max_download_bytes: int = 50 * 1024 * 1024,
+    max_redirects: int = 5,
+    trusted_local_roots: Sequence[Path] | None = None,
+    local_only_mode: bool = False,
 ) -> MediaExtractionResult:
     """Caches all images, carousel slides, and sampled video frames + audio for a post."""
     post_id = post["id"]
-    cached = cache_media_items(post_id, post.get("media_urls", []), cache_root)
+    cached = cache_media_items(
+        post_id,
+        post.get("media_urls", []),
+        cache_root,
+        timeout_seconds=timeout_seconds,
+        max_download_bytes=max_download_bytes,
+        max_redirects=max_redirects,
+        trusted_local_roots=trusted_local_roots,
+        local_only_mode=local_only_mode,
+    )
     result = MediaExtractionResult()
     post_dir = cache_root / post_id
 
