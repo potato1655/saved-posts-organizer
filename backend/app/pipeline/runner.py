@@ -102,6 +102,7 @@ def _run_pipeline_stages(
         max_download_bytes=settings.media_max_download_bytes,
         max_redirects=settings.media_max_redirects,
         trusted_local_roots=trusted_roots,
+        allowed_host_suffixes=settings.media_allowed_host_suffixes,
         local_only_mode=settings.local_only_mode,
     )
 
@@ -120,6 +121,7 @@ def _run_pipeline_stages(
         whisper_model=settings.whisper_model,
         whisper_device=settings.whisper_device,
         local_only_mode=settings.local_only_mode,
+        media_unavailable=("audio_classification" in media_res.unavailable_layers),
         transcribe_fn=transcribe_fn,
     )
 
@@ -177,9 +179,20 @@ def _run_pipeline_stages(
             f"Caption: {post.get('caption') or ''}",
             f"OCR: {ocr_res.combined_text}" if ocr_res.combined_text else "",
             f"Transcript ({audio_res.classification}): {audio_res.transcript}" if audio_res.transcript else "",
+            (
+                f"Unavailable analysis layers (media missing/invalid): {', '.join(media_res.unavailable_layers)}"
+                if media_res.unavailable_layers
+                else ""
+            ),
         ]
         if part
     )
+
+    summary_text = reconciled.summary
+    if media_res.unavailable_layers:
+        notice = f"[Incomplete analysis — unavailable layers: {', '.join(media_res.unavailable_layers)}]"
+        if not summary_text.startswith(notice):
+            summary_text = f"{notice} {summary_text}".strip()
 
     # 8. Separate fact-check pass (only when checkable factual claims exist)
     fact_check_results: list[dict[str, Any]] = []
@@ -205,7 +218,7 @@ def _run_pipeline_stages(
             "transcript": audio_res.transcript,
             "audio_classification": audio_res.classification,
             "visual_descriptions": visual_descriptions,
-            "ai_summary": reconciled.summary,
+            "ai_summary": summary_text,
             "about": reconciled.about,
             "tags": reconciled.tags,
             "content_type": reconciled.content_type,
@@ -218,6 +231,7 @@ def _run_pipeline_stages(
             "confidence": reconciled.confidence,
             "suggested_collection": suggested_collection,
             "status": final_status,
+            "unavailable_layers": media_res.unavailable_layers,
             "analyzed_at": now,
             "last_error": None,
         },
@@ -240,6 +254,7 @@ def _run_pipeline_stages(
                 "video_duration_seconds": media_res.video_duration_seconds,
                 "frame_timestamps": media_res.frame_timestamps,
                 "audio_path": str(media_res.audio_path) if media_res.audio_path else None,
+                "unavailable_layers": media_res.unavailable_layers,
             },
             "ocr.txt": ocr_res.combined_text,
             "ocr_per_image.json": ocr_res.per_image,
@@ -259,6 +274,7 @@ def _run_pipeline_stages(
                 "signals_mismatch": reconciled.signals_mismatch,
                 "suggested_collection": suggested_collection,
                 "fact_check_status": fact_check_status,
+                "unavailable_layers": media_res.unavailable_layers,
                 "analyzed_at": now,
             },
         },

@@ -99,6 +99,7 @@
         <div class="spo-badges">
           <span class="spo-badge ${statusBadgeClass(display.status)}">${escapeHtml(display.status || 'pending_analysis')}</span>
           <span class="spo-badge">Fact-check: ${escapeHtml(factStatus)}</span>
+          ${display.unavailable_layers && display.unavailable_layers.length ? `<span class="spo-badge spo-badge-pending">Incomplete media</span>` : ''}
           ${display.signals_mismatch ? '<span class="spo-badge spo-badge-mismatch">Signals mismatch</span>' : ''}
         </div>
       </div>

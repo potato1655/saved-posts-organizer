@@ -16,7 +16,7 @@ from app.providers.base import (
 )
 from app.providers.gemini import GeminiProvider
 from app.providers.mock import MockProvider
-from app.providers.ollama import OllamaProvider
+from app.providers.ollama import OllamaProvider, validate_local_ollama_url
 
 
 class ProviderRouter:
@@ -39,6 +39,7 @@ class ProviderRouter:
             base_url=settings.ollama_base_url,
             vision_model=settings.ollama_model,
             text_model=settings.ollama_text_model,
+            local_only_mode=settings.local_only_mode,
         )
         self.mock = mock or MockProvider()
 
@@ -72,6 +73,8 @@ class ProviderRouter:
             return resp
 
         if mode == "ollama":
+            if self.settings.local_only_mode:
+                validate_local_ollama_url(getattr(self.ollama, "base_url", self.settings.ollama_base_url))
             resp = self.ollama.generate(
                 prompt,
                 system_prompt=system_prompt,
@@ -118,6 +121,8 @@ class ProviderRouter:
             log.info("No GEMINI_API_KEY configured; using Ollama fallback")
 
         try:
+            if self.settings.local_only_mode:
+                validate_local_ollama_url(getattr(self.ollama, "base_url", self.settings.ollama_base_url))
             resp = self.ollama.generate(
                 prompt,
                 system_prompt=system_prompt,

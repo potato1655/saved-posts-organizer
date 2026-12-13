@@ -32,9 +32,10 @@ Defined in `backend/app/db.py`:
 ## 3. Pipeline Stages
 
 1. **Media Caching & Decoding (`backend/app/pipeline/media.py`)**
-   - Downloads remote images/videos (or copies local fixture media) to `MEDIA_CACHE_DIR/{post_id}/`.
+   - Reuses validated existing cached files in `MEDIA_CACHE_DIR/{post_id}/` when present; in `LOCAL_ONLY_MODE=true`, never performs outbound HTTP downloads and records missing/invalid layers in `unavailable_layers`.
+   - When downloading remote media, enforces `MEDIA_ALLOWED_HOST_SUFFIXES`, public-IP DNS validation, `PinnedPublicIPBackend` connection-level IP pinning (preventing DNS rebinding TOCTOU while keeping TLS SNI/Host verification), per-redirect validation, byte size caps, and `Content-Type` + magic-byte signature validation.
    - For videos/Reels, uses PyAV (`av`) to sample `FRAME_SAMPLE_MIN..FRAME_SAMPLE_MAX` frames scaled by duration and extract a 16kHz mono WAV track.
-   - For carousels, includes every slide image.
+   - For carousels, includes every captured slide image.
 2. **On-Screen Text OCR (`backend/app/pipeline/ocr.py`)**
    - Runs `rapidocr-onnxruntime` (or Tesseract if configured/available) across all images/slides/frames and deduplicates repeated lines across frames.
 3. **Audio Classification & Gated STT (`backend/app/pipeline/audio.py`)**

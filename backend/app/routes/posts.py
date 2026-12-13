@@ -58,6 +58,7 @@ def _to_post_response(post: dict[str, Any]) -> PostResponse:
         moved_at=post.get("moved_at"),
         status=post.get("status", "pending_analysis"),
         last_error=post.get("last_error"),
+        unavailable_layers=post.get("unavailable_layers", []),
         created_at=post["created_at"],
         updated_at=post["updated_at"],
         analyzed_at=post.get("analyzed_at"),

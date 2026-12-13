@@ -161,6 +161,11 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_usage_day ON usage_ledger(day_key, action_type);
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(posts)").fetchall()}
+            if "unavailable_layers_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE posts ADD COLUMN unavailable_layers_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
     def ping(self) -> bool:
         try:
@@ -215,6 +220,7 @@ class Database:
             "moved_at": row["moved_at"],
             "status": row["status"],
             "last_error": row["last_error"],
+            "unavailable_layers": _json_loads(row["unavailable_layers_json"], []),
             "embedding": _json_loads(row["embedding_json"], None),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -347,6 +353,7 @@ class Database:
             "claims": "claims_json",
             "fact_check_results": "fact_check_json",
             "user_tags": "user_tags_json",
+            "unavailable_layers": "unavailable_layers_json",
             "embedding": "embedding_json",
         }
         assignments: list[str] = []

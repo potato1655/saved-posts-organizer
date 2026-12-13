@@ -35,6 +35,13 @@ class Settings(BaseSettings):
     media_download_timeout_seconds: float = 20.0
     media_max_download_bytes: int = 50 * 1024 * 1024  # 50 MB
     media_max_redirects: int = 5
+    media_allowed_host_suffixes: list[str] = Field(
+        default_factory=lambda: [
+            "cdninstagram.com",
+            "fbcdn.net",
+            "instagram.com",
+        ]
+    )
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"

@@ -115,6 +115,7 @@ def analyze_post_audio(
     whisper_model: str = "tiny",
     whisper_device: str = "cpu",
     local_only_mode: bool = False,
+    media_unavailable: bool = False,
     transcribe_fn: Callable[[Path], str] | None = None,
 ) -> AudioAnalysisResult:
     """
@@ -145,6 +146,12 @@ def analyze_post_audio(
                 classification="background_music",
                 transcript="",
                 reason="No local audio stream; metadata indicates background_music.",
+            )
+        if media_unavailable:
+            return AudioAnalysisResult(
+                classification="unavailable",
+                transcript="",
+                reason="Video/audio media missing or invalid; audio classification and transcription unavailable.",
             )
         return AudioAnalysisResult(classification="none", transcript="", reason="No audio stream present")
 

@@ -129,6 +129,7 @@ class PostResponse(BaseModel):
     moved_at: str | None = None
     status: str = "pending_analysis"
     last_error: str | None = None
+    unavailable_layers: list[str] = Field(default_factory=list)
     created_at: str
     updated_at: str
     analyzed_at: str | None = None

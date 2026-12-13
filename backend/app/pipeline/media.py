@@ -1,10 +1,11 @@
-"""Media caching, SSRF/signature validation, carousel slides, video frame sampling, and audio extraction."""
+"""Media caching, SSRF/IP-pinning/signature validation, carousel slides, video frame sampling, and audio extraction."""
 
 from __future__ import annotations
 
 import io
 import ipaddress
 import math
+import re
 import shutil
 import socket
 import wave
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 from urllib.parse import urljoin, urlsplit
 
+import httpcore
 import httpx
 import numpy as np
 from PIL import Image
@@ -23,6 +25,8 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
 ALLOWED_SCHEMES = {"http", "https"}
 BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
+DEFAULT_MEDIA_HOST_SUFFIXES = ("cdninstagram.com", "fbcdn.net", "instagram.com")
+CACHED_ITEM_RE = re.compile(r"^item_(\d+)\.[a-z0-9]+$", re.IGNORECASE)
 
 
 class MediaSecurityError(ValueError):
@@ -37,6 +41,9 @@ class MediaExtractionResult:
     audio_path: Path | None = None
     video_duration_seconds: float = 0.0
     frame_timestamps: list[float] = field(default_factory=list)
+    unavailable_layers: list[str] = field(default_factory=list)
+    missing_media_count: int = 0
+    invalid_media_count: int = 0
 
 
 def compute_frame_sample_count(duration_seconds: float, min_frames: int = 3, max_frames: int = 10) -> int:
@@ -70,6 +77,22 @@ def is_public_ip(ip_str: str) -> bool:
     )
 
 
+def is_allowed_media_host(hostname: str, allowed_host_suffixes: Sequence[str]) -> bool:
+    """Matches hostname against configured domain suffixes on exact DNS label boundaries."""
+    if not allowed_host_suffixes:
+        return True
+    host = hostname.strip().lower().rstrip(".")
+    if not host:
+        return False
+    for raw_suffix in allowed_host_suffixes:
+        suffix = raw_suffix.strip().lower().lstrip(".").rstrip(".")
+        if not suffix:
+            continue
+        if host == suffix or host.endswith(f".{suffix}"):
+            return True
+    return False
+
+
 def default_dns_resolver(hostname: str, port: int) -> list[str]:
     infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     return list({info[4][0] for info in infos if info and len(info) >= 5 and info[4]})
@@ -78,9 +101,13 @@ def default_dns_resolver(hostname: str, port: int) -> list[str]:
 def validate_media_url(
     url: str,
     *,
+    allowed_host_suffixes: Sequence[str] | None = DEFAULT_MEDIA_HOST_SUFFIXES,
     resolve_dns: Callable[[str, int], list[str]] | None = None,
-) -> str:
-    """Validates scheme, hostname, and DNS-resolved IP addresses to prevent SSRF."""
+) -> tuple[str, list[str]]:
+    """
+    Validates scheme, hostname allowlist, and DNS-resolved public IP addresses.
+    Returns (normalized_url, validated_public_ips).
+    """
     raw = (url or "").strip()
     if not raw:
         raise MediaSecurityError("Empty media URL")
@@ -102,14 +129,23 @@ def validate_media_url(
 
     port = parts.port or (443 if scheme == "https" else 80)
 
-    # Reject literal non-public IP addresses immediately
+    # Reject literal IPs if non-public or when hostname suffix allowlist is enforced
+    is_ip_literal = False
     try:
-        ipaddress.ip_address(hostname)
-        if not is_public_ip(hostname):
-            raise MediaSecurityError(f"Blocked non-public IP address: {hostname}")
-        return raw
+        ipaddress.ip_address(hostname.split("%", 1)[0])
+        is_ip_literal = True
     except ValueError:
         pass
+
+    if is_ip_literal:
+        if not is_public_ip(hostname):
+            raise MediaSecurityError(f"Blocked non-public IP address: {hostname}")
+        if allowed_host_suffixes:
+            raise MediaSecurityError(f"IP literal media host '{hostname}' is not in allowed CDN suffixes")
+        return raw, [hostname]
+
+    if allowed_host_suffixes and not is_allowed_media_host(hostname, allowed_host_suffixes):
+        raise MediaSecurityError(f"Media host '{hostname}' is outside allowed CDN suffixes")
 
     resolver = resolve_dns or default_dns_resolver
     try:
@@ -124,7 +160,78 @@ def validate_media_url(
         if not is_public_ip(ip):
             raise MediaSecurityError(f"Hostname {hostname} resolved to blocked non-public IP: {ip}")
 
-    return raw
+    return raw, ips
+
+
+class PinnedPublicIPBackend(httpcore.SyncBackend):
+    """
+    httpcore network backend that pins TCP connections directly to DNS-validated public IPs
+    to prevent DNS rebinding TOCTOU while preserving TLS SNI/certificate verification
+    and the original HTTP Host header.
+    """
+
+    def __init__(self, resolve_dns: Callable[[str, int], list[str]] | None = None) -> None:
+        self._resolve_dns = resolve_dns or default_dns_resolver
+        self.connected_ips: list[str] = []
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.NetworkStream:
+        host_str = host.decode("ascii") if isinstance(host, bytes) else str(host)
+        clean_host = host_str.strip().lower().rstrip(".")
+
+        try:
+            ipaddress.ip_address(clean_host.split("%", 1)[0])
+            ips = [clean_host]
+        except ValueError:
+            try:
+                ips = self._resolve_dns(clean_host, port)
+            except OSError as exc:
+                raise MediaSecurityError(f"DNS resolution failed for {clean_host}: {exc}") from exc
+
+        if not ips:
+            raise MediaSecurityError(f"DNS resolution returned no addresses for {clean_host}")
+
+        for ip in ips:
+            if not is_public_ip(ip):
+                raise MediaSecurityError(f"Blocked non-public IP '{ip}' during TCP connect for '{clean_host}'")
+
+        last_exc: Exception | None = None
+        for pinned_ip in ips:
+            try:
+                self.connected_ips.append(pinned_ip)
+                return super().connect_tcp(
+                    pinned_ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+
+        raise last_exc or MediaSecurityError(f"Failed TCP connection to validated IPs for {clean_host}")
+
+
+def build_pinned_http_client(
+    *,
+    timeout_seconds: float = 20.0,
+    resolve_dns: Callable[[str, int], list[str]] | None = None,
+) -> httpx.Client:
+    """Constructs an httpx.Client with TLS verification enabled, env proxies disabled, and IP pinning."""
+    transport = httpx.HTTPTransport(verify=True, trust_env=False, retries=0)
+    transport._pool._network_backend = PinnedPublicIPBackend(resolve_dns=resolve_dns)
+    return httpx.Client(
+        transport=transport,
+        timeout=timeout_seconds,
+        follow_redirects=False,
+        trust_env=False,
+    )
 
 
 def detect_media_signature(data: bytes) -> tuple[str, str] | None:
@@ -176,6 +283,46 @@ def validate_downloaded_media(data: bytes, content_type: str, declared_kind: str
     return sig_kind, ext
 
 
+def validate_cached_media_file(path: Path, *, max_bytes: int = 50 * 1024 * 1024) -> tuple[str, str]:
+    """Validates an already-cached local media file (no symlinks, size limit, magic bytes, image/video integrity)."""
+    if path.is_symlink() or not path.is_file():
+        raise MediaSecurityError(f"Invalid cached media path: {path.name}")
+
+    size = path.stat().st_size
+    if size <= 0 or size > max_bytes:
+        raise MediaSecurityError(f"Cached media size out of bounds ({size} bytes): {path.name}")
+
+    with path.open("rb") as fh:
+        header = fh.read(32)
+
+    sig = detect_media_signature(header)
+    if sig is None:
+        raise MediaSecurityError(f"Unrecognized cached media signature: {path.name}")
+
+    sig_kind, ext = sig
+    if sig_kind == "image":
+        try:
+            with Image.open(path) as img:
+                img.verify()
+        except Exception as exc:
+            raise MediaSecurityError(f"Corrupted cached image {path.name}: {exc}") from exc
+    elif sig_kind == "video":
+        try:
+            import av  # type: ignore
+
+            with av.open(str(path)) as container:
+                if not any(s.type in ("video", "audio") for s in container.streams):
+                    raise MediaSecurityError(f"Cached video has no media streams: {path.name}")
+        except ImportError:
+            pass
+        except MediaSecurityError:
+            raise
+        except Exception as exc:
+            raise MediaSecurityError(f"Corrupted cached video {path.name}: {exc}") from exc
+
+    return sig_kind, ext
+
+
 def download_media_safely(
     url: str,
     *,
@@ -183,21 +330,31 @@ def download_media_safely(
     max_bytes: int = 50 * 1024 * 1024,
     max_redirects: int = 5,
     declared_kind: str = "unknown",
+    allowed_host_suffixes: Sequence[str] | None = DEFAULT_MEDIA_HOST_SUFFIXES,
     resolve_dns: Callable[[str, int], list[str]] | None = None,
     client: httpx.Client | None = None,
 ) -> tuple[bytes, str, str]:
     """
     Streams media over HTTP(S) with:
-    - SSRF validation on initial URL and every redirect Location
+    - hostname suffix allowlist + SSRF IP validation on initial URL and every redirect Location
+    - connection-level IP pinning with TLS SNI verification when using internal transport
     - strict byte size limit
     - Content-Type + magic-byte signature validation
     """
-    current_url = validate_media_url(url, resolve_dns=resolve_dns)
+    current_url, _ = validate_media_url(
+        url,
+        allowed_host_suffixes=allowed_host_suffixes,
+        resolve_dns=resolve_dns,
+    )
 
     def _run_with_client(http_client: httpx.Client) -> tuple[bytes, str, str]:
         nonlocal current_url
         for _hop in range(max_redirects + 1):
-            validate_media_url(current_url, resolve_dns=resolve_dns)
+            validate_media_url(
+                current_url,
+                allowed_host_suffixes=allowed_host_suffixes,
+                resolve_dns=resolve_dns,
+            )
             with http_client.stream("GET", current_url) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308):
                     location = resp.headers.get("location")
@@ -235,21 +392,20 @@ def download_media_safely(
     if client is not None:
         return _run_with_client(client)
 
-    with httpx.Client(timeout=timeout_seconds, follow_redirects=False) as own_client:
+    with build_pinned_http_client(timeout_seconds=timeout_seconds, resolve_dns=resolve_dns) as own_client:
         return _run_with_client(own_client)
 
 
 def _is_trusted_local_file(raw_path: str, trusted_roots: Sequence[Path]) -> Path | None:
     if not trusted_roots or not raw_path:
         return None
-    # Reject explicit URL schemes like file://
     if "://" in raw_path:
         return None
     try:
         candidate = Path(raw_path).resolve(strict=True)
     except OSError:
         return None
-    if not candidate.is_file():
+    if not candidate.is_file() or candidate.is_symlink():
         return None
     for root in trusted_roots:
         try:
@@ -259,6 +415,50 @@ def _is_trusted_local_file(raw_path: str, trusted_roots: Sequence[Path]) -> Path
         except OSError:
             continue
     return None
+
+
+def _safe_post_cache_dir(cache_root: Path, post_id: str) -> Path:
+    resolved_root = cache_root.resolve()
+    safe_name = Path(post_id).name
+    if not safe_name or safe_name != post_id or safe_name in (".", ".."):
+        raise MediaSecurityError(f"Invalid post_id for cache directory: {post_id!r}")
+    post_dir = (resolved_root / safe_name).resolve()
+    if not post_dir.is_relative_to(resolved_root):
+        raise MediaSecurityError(f"Post cache directory escapes cache root: {post_id!r}")
+    return post_dir
+
+
+def _find_cached_item_for_index(post_dir: Path, idx: int) -> Path | None:
+    if not post_dir.exists():
+        return None
+    resolved_post_dir = post_dir.resolve()
+    for cand in sorted(post_dir.glob(f"item_{idx}.*")):
+        try:
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            if cand.resolve().is_relative_to(resolved_post_dir):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _list_all_cached_items(post_dir: Path) -> list[Path]:
+    if not post_dir.exists():
+        return []
+    resolved_post_dir = post_dir.resolve()
+    matched: list[tuple[int, Path]] = []
+    for cand in post_dir.iterdir():
+        m = CACHED_ITEM_RE.match(cand.name)
+        if not m or cand.is_symlink() or not cand.is_file():
+            continue
+        try:
+            if cand.resolve().is_relative_to(resolved_post_dir):
+                matched.append((int(m.group(1)), cand))
+        except OSError:
+            continue
+    matched.sort(key=lambda pair: pair[0])
+    return [p for _idx, p in matched]
 
 
 def _guess_extension(url: str, kind: str, content_type: str = "") -> str:
@@ -285,19 +485,36 @@ def cache_media_items(
     max_download_bytes: int = 50 * 1024 * 1024,
     max_redirects: int = 5,
     trusted_local_roots: Sequence[Path] | None = None,
+    allowed_host_suffixes: Sequence[str] | None = DEFAULT_MEDIA_HOST_SUFFIXES,
     local_only_mode: bool = False,
     resolve_dns: Callable[[str, int], list[str]] | None = None,
     http_client: httpx.Client | None = None,
+    status_out: dict[str, int] | None = None,
 ) -> list[tuple[Path, str]]:
     """
-    Downloads validated remote media or copies explicitly trusted local fixture media
-    into cache_root/{post_id}/. Arbitrary local paths and unsafe/internal URLs are rejected.
+    Reuses validated cached files in cache_root/{post_id}/ (especially in local_only_mode),
+    copies explicitly trusted local fixture media when permitted, or downloads validated
+    remote media when not in local_only_mode. Arbitrary paths and unsafe URLs are rejected.
     """
     log = get_stage_logger("media_cache", post_id=post_id)
-    post_dir = cache_root / post_id
+    post_dir = _safe_post_cache_dir(cache_root, post_id)
     post_dir.mkdir(parents=True, exist_ok=True)
     cached: list[tuple[Path, str]] = []
     roots = list(trusted_local_roots or [])
+    counts = {"missing": 0, "invalid": 0}
+
+    if not media_urls and local_only_mode:
+        # Reuse any validated cached item_* files already in this post's cache directory
+        for cand in _list_all_cached_items(post_dir):
+            try:
+                sig_kind, _ext = validate_cached_media_file(cand, max_bytes=max_download_bytes)
+                cached.append((cand, sig_kind))
+            except MediaSecurityError as exc:
+                counts["invalid"] += 1
+                log.warning("Rejected invalid cached media file", extra={"file": cand.name, "error": str(exc)})
+        if status_out is not None:
+            status_out.update(counts)
+        return cached
 
     for idx, item in enumerate(media_urls):
         if isinstance(item, str):
@@ -316,18 +533,40 @@ def cache_media_items(
         if parts.scheme.lower() not in ALLOWED_SCHEMES:
             trusted_file = _is_trusted_local_file(url, roots)
             if trusted_file is not None:
-                ext = trusted_file.suffix.lower() or _guess_extension(url, kind)
-                dest = post_dir / f"item_{idx}{ext}"
-                if trusted_file.resolve() != dest.resolve():
-                    shutil.copy2(trusted_file, dest)
-                inferred_kind = "video" if ext in VIDEO_EXTENSIONS else "image"
-                cached.append((dest, inferred_kind))
+                try:
+                    sig_kind, sig_ext = validate_cached_media_file(trusted_file, max_bytes=max_download_bytes)
+                    dest = post_dir / f"item_{idx}{trusted_file.suffix.lower() or sig_ext}"
+                    if trusted_file.resolve() != dest.resolve():
+                        shutil.copy2(trusted_file, dest)
+                    cached.append((dest, sig_kind))
+                except MediaSecurityError as exc:
+                    counts["invalid"] += 1
+                    log.warning("Rejected invalid trusted fixture media", extra={"url": url[:200], "error": str(exc)})
             else:
+                counts["invalid"] += 1
                 log.warning("Rejected untrusted local path or unsupported media scheme", extra={"url": url[:200]})
             continue
 
+        # Check existing cached media for this post item first (required for offline reuse)
+        existing_cached = _find_cached_item_for_index(post_dir, idx)
+        if existing_cached is not None:
+            try:
+                sig_kind, _ext = validate_cached_media_file(existing_cached, max_bytes=max_download_bytes)
+                log.info("Reused existing cached media", extra={"file": existing_cached.name, "kind": sig_kind})
+                cached.append((existing_cached, sig_kind))
+                continue
+            except MediaSecurityError as exc:
+                counts["invalid"] += 1
+                log.warning(
+                    "Rejected invalid cached media file",
+                    extra={"file": existing_cached.name, "error": str(exc)},
+                )
+                if local_only_mode:
+                    continue
+
         if local_only_mode:
-            log.info("LOCAL_ONLY_MODE enabled; skipping remote media download", extra={"url": url[:200]})
+            counts["missing"] += 1
+            log.info("LOCAL_ONLY_MODE enabled and no valid cached media found; skipping remote URL", extra={"url": url[:200]})
             continue
 
         try:
@@ -337,6 +576,7 @@ def cache_media_items(
                 max_bytes=max_download_bytes,
                 max_redirects=max_redirects,
                 declared_kind=kind,
+                allowed_host_suffixes=allowed_host_suffixes,
                 resolve_dns=resolve_dns,
                 client=http_client,
             )
@@ -344,8 +584,11 @@ def cache_media_items(
             dest.write_bytes(data)
             cached.append((dest, inferred_kind))
         except Exception as exc:
+            counts["missing"] += 1
             log.warning("Blocked or failed media download", extra={"url": url[:200], "error": str(exc)})
 
+    if status_out is not None:
+        status_out.update(counts)
     return cached
 
 
@@ -446,22 +689,39 @@ def prepare_post_media(
     max_download_bytes: int = 50 * 1024 * 1024,
     max_redirects: int = 5,
     trusted_local_roots: Sequence[Path] | None = None,
+    allowed_host_suffixes: Sequence[str] | None = DEFAULT_MEDIA_HOST_SUFFIXES,
     local_only_mode: bool = False,
+    resolve_dns: Callable[[str, int], list[str]] | None = None,
+    http_client: httpx.Client | None = None,
 ) -> MediaExtractionResult:
-    """Caches all images, carousel slides, and sampled video frames + audio for a post."""
+    """
+    Caches/reuses images, carousel slides, and sampled video frames + audio for a post,
+    and records unavailable analysis layers when expected media is missing or invalid.
+    """
     post_id = post["id"]
+    media_urls = post.get("media_urls") or []
+    media_type = str(post.get("media_type") or "unknown").lower()
+    counts: dict[str, int] = {"missing": 0, "invalid": 0}
+
     cached = cache_media_items(
         post_id,
-        post.get("media_urls", []),
+        media_urls,
         cache_root,
         timeout_seconds=timeout_seconds,
         max_download_bytes=max_download_bytes,
         max_redirects=max_redirects,
         trusted_local_roots=trusted_local_roots,
+        allowed_host_suffixes=allowed_host_suffixes,
         local_only_mode=local_only_mode,
+        resolve_dns=resolve_dns,
+        http_client=http_client,
+        status_out=counts,
     )
-    result = MediaExtractionResult()
-    post_dir = cache_root / post_id
+    result = MediaExtractionResult(
+        missing_media_count=counts["missing"],
+        invalid_media_count=counts["invalid"],
+    )
+    post_dir = _safe_post_cache_dir(cache_root, post_id)
 
     for path, kind in cached:
         result.media_paths.append(path)
@@ -482,4 +742,23 @@ def prepare_post_media(
         else:
             result.image_paths.append(path)
 
+    unavailable: list[str] = []
+    expects_video = media_type in ("video", "reel") or any(
+        isinstance(m, dict) and str(m.get("kind") or "").lower() == "video" for m in media_urls
+    )
+    expects_any_media = bool(media_urls) or media_type in ("image", "carousel", "video", "reel")
+
+    if expects_any_media and not result.image_paths:
+        unavailable.extend(["visual_analysis", "ocr"])
+        if expects_video:
+            unavailable.extend(["video_frames", "audio_classification", "audio_transcription"])
+    elif counts["missing"] > 0 or counts["invalid"] > 0:
+        unavailable.append("partial_media_extraction")
+        if expects_video and not result.video_paths:
+            unavailable.extend(["video_frames", "audio_classification", "audio_transcription"])
+    elif result.video_paths and result.audio_path is None and expects_video:
+        # Video file had no decoded audio stream
+        pass
+
+    result.unavailable_layers = list(dict.fromkeys(unavailable))
     return result

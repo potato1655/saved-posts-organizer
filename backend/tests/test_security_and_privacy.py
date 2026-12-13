@@ -23,13 +23,16 @@ from app.pipeline.embeddings import compute_embedding
 from app.pipeline.factcheck import run_fact_check_pass
 from app.pipeline.media import (
     MediaSecurityError,
+    PinnedPublicIPBackend,
     cache_media_items,
     download_media_safely,
+    prepare_post_media,
     validate_media_url,
 )
+from app.pipeline.runner import run_post_analysis
 from app.providers.base import ProviderUnavailableError
 from app.providers.gemini import GeminiProvider
-from app.providers.ollama import OllamaProvider
+from app.providers.ollama import OllamaProvider, validate_local_ollama_url
 from app.providers.router import ProviderRouter
 from app.queue import process_one_job
 
@@ -102,21 +105,89 @@ def test_validate_media_url_blocks_loopback_private_link_local(bad_url: str):
 
 def test_validate_media_url_blocks_dns_rebinding_to_private_ip():
     with pytest.raises(MediaSecurityError):
-        validate_media_url("https://cdn.example.com/photo.jpg", resolve_dns=lambda _h, _p: ["10.1.2.3"])
+        validate_media_url(
+            "https://scontent.cdninstagram.com/photo.jpg",
+            resolve_dns=lambda _h, _p: ["10.1.2.3"],
+        )
 
 
-def test_download_media_blocks_redirect_to_private_ip():
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "cdn.example.com":
+def test_validate_media_url_enforces_instagram_cdn_suffix_allowlist():
+    for allowed in (
+        "https://scontent-iad3-1.cdninstagram.com/v/t51/pic.jpg",
+        "https://video.xx.fbcdn.net/v/t42/clip.mp4",
+        "https://www.instagram.com/media/pic.jpg",
+    ):
+        normalized, ips = validate_media_url(allowed, resolve_dns=lambda _h, _p: ["93.184.216.34"])
+        assert normalized == allowed
+        assert ips == ["93.184.216.34"]
+
+    for blocked in (
+        "https://evil.example.com/pic.jpg",
+        "https://evilcdninstagram.com/pic.jpg",
+        "https://cdninstagram.com.attacker.tld/pic.jpg",
+        "https://93.184.216.34/pic.jpg",
+    ):
+        with pytest.raises(MediaSecurityError):
+            validate_media_url(blocked, resolve_dns=lambda _h, _p: ["93.184.216.34"])
+
+
+def test_pinned_public_ip_backend_blocks_rebinding_and_pins_ip(monkeypatch):
+    # First call (validate_media_url) sees public IP, second call (connect_tcp) simulates DNS rebinding to 127.0.0.1
+    call_count = {"n": 0}
+
+    def rebinding_dns(_h: str, _p: int) -> list[str]:
+        call_count["n"] += 1
+        return ["93.184.216.34"] if call_count["n"] == 1 else ["127.0.0.1"]
+
+    backend = PinnedPublicIPBackend(resolve_dns=rebinding_dns)
+    # Initial validation succeeds
+    validate_media_url("https://scontent.cdninstagram.com/pic.jpg", resolve_dns=rebinding_dns)
+    # Connection-time resolution catches rebinding to 127.0.0.1 before opening socket
+    with pytest.raises(MediaSecurityError, match="non-public IP"):
+        backend.connect_tcp("scontent.cdninstagram.com", 443)
+
+    # Verify when public IP is returned, connect_tcp connects directly to the pinned IP (not hostname)
+    connect_targets: list[str] = []
+
+    def fake_super_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+        connect_targets.append(host)
+        return "FAKE_STREAM"
+
+    import httpcore
+
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", fake_super_connect)
+    pin_backend = PinnedPublicIPBackend(resolve_dns=lambda _h, _p: ["93.184.216.34"])
+    stream = pin_backend.connect_tcp("scontent.cdninstagram.com", 443)
+    assert stream == "FAKE_STREAM"
+    assert connect_targets == ["93.184.216.34"]
+    assert pin_backend.connected_ips == ["93.184.216.34"]
+
+
+def test_download_media_blocks_redirect_to_private_ip_and_disallowed_host():
+    def handler_private(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "scontent.cdninstagram.com":
             return httpx.Response(302, headers={"Location": "http://127.0.0.1:8765/health"})
         raise AssertionError("Should not follow redirect to 127.0.0.1")
 
-    client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
+    client = httpx.Client(transport=httpx.MockTransport(handler_private), follow_redirects=False)
     with pytest.raises(MediaSecurityError):
         download_media_safely(
-            "https://cdn.example.com/pic.jpg",
-            resolve_dns=lambda host, _p: ["93.184.216.34"] if host == "cdn.example.com" else ["127.0.0.1"],
+            "https://scontent.cdninstagram.com/pic.jpg",
+            resolve_dns=lambda host, _p: ["93.184.216.34"] if "cdninstagram" in host else ["127.0.0.1"],
             client=client,
+        )
+
+    def handler_external(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "scontent.cdninstagram.com":
+            return httpx.Response(302, headers={"Location": "https://attacker.example.com/pic.jpg"})
+        raise AssertionError("Should not follow redirect to unapproved host")
+
+    client_ext = httpx.Client(transport=httpx.MockTransport(handler_external), follow_redirects=False)
+    with pytest.raises(MediaSecurityError, match="allowed CDN suffixes"):
+        download_media_safely(
+            "https://scontent.cdninstagram.com/pic.jpg",
+            resolve_dns=lambda _h, _p: ["93.184.216.34"],
+            client=client_ext,
         )
 
 
@@ -124,13 +195,13 @@ def test_download_media_allows_safe_redirect_and_checks_signature():
     jpeg = _make_jpeg_bytes()
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "cdn.example.com":
-            return httpx.Response(302, headers={"Location": "https://img.example.org/final.jpg"})
+        if request.url.host == "scontent.cdninstagram.com":
+            return httpx.Response(302, headers={"Location": "https://video.xx.fbcdn.net/final.jpg"})
         return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, content=jpeg)
 
     client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
     data, kind, ext = download_media_safely(
-        "https://cdn.example.com/pic.jpg",
+        "https://scontent.cdninstagram.com/pic.jpg",
         resolve_dns=lambda _h, _p: ["93.184.216.34"],
         client=client,
     )
@@ -146,7 +217,7 @@ def test_download_media_blocks_oversized_and_disguised_html():
     client_big = httpx.Client(transport=httpx.MockTransport(oversized_handler))
     with pytest.raises(MediaSecurityError, match="exceeded max size"):
         download_media_safely(
-            "https://cdn.example.com/big.jpg",
+            "https://scontent.cdninstagram.com/big.jpg",
             max_bytes=100,
             resolve_dns=lambda _h, _p: ["93.184.216.34"],
             client=client_big,
@@ -158,7 +229,7 @@ def test_download_media_blocks_oversized_and_disguised_html():
     client_html = httpx.Client(transport=httpx.MockTransport(html_handler))
     with pytest.raises(MediaSecurityError, match="signature"):
         download_media_safely(
-            "https://cdn.example.com/login.jpg",
+            "https://scontent.cdninstagram.com/login.jpg",
             resolve_dns=lambda _h, _p: ["93.184.216.34"],
             client=client_html,
         )
@@ -433,3 +504,185 @@ def test_local_only_mode_blocks_cloud_llm_web_search_remote_media_and_hf_downloa
     )
     assert audio_res.transcript == "hello"
     assert whisper_calls[0]["local_files_only"] is True
+
+
+# --- Phase 1.1: Loopback-only Ollama & cached media reuse in LOCAL_ONLY_MODE ---
+
+
+@pytest.mark.parametrize(
+    "remote_url",
+    [
+        "http://192.168.1.50:11434",
+        "http://10.0.0.12:11434",
+        "http://8.8.8.8:11434",
+        "https://ollama.remote.example.com",
+        "http://user:pass@127.0.0.1:11434",
+        "file:///127.0.0.1/ollama",
+    ],
+)
+def test_local_only_mode_rejects_remote_ollama_urls(tmp_path: Path, remote_url: str):
+    with pytest.raises(ProviderUnavailableError):
+        validate_local_ollama_url(remote_url)
+
+    db = Database(tmp_path / "ol_sec.db")
+    db.init_schema()
+    settings = Settings(
+        db_path=str(tmp_path / "ol_sec.db"),
+        llm_provider="ollama",
+        ollama_base_url=remote_url,
+        local_only_mode=True,
+    )
+    called = {"http": False}
+
+    def fail_if_called(_req: httpx.Request) -> httpx.Response:
+        called["http"] = True
+        raise AssertionError("Remote Ollama URL must never be contacted in LOCAL_ONLY_MODE")
+
+    ollama = OllamaProvider(
+        base_url=remote_url,
+        local_only_mode=True,
+        client=httpx.Client(transport=httpx.MockTransport(fail_if_called)),
+    )
+    router = ProviderRouter(settings=settings, db=db, ollama=ollama)
+    with pytest.raises(ProviderUnavailableError):
+        router.generate("Hello")
+    assert called["http"] is False
+
+
+def test_local_only_mode_allows_loopback_ollama_and_blocks_localhost_hijack():
+    assert validate_local_ollama_url("http://127.0.0.1:11434") == "http://127.0.0.1:11434"
+    assert validate_local_ollama_url("http://[::1]:11434") == "http://[::1]:11434"
+    assert validate_local_ollama_url("http://localhost:11434", resolve_dns=lambda _h, _p: ["127.0.0.1"]) == "http://localhost:11434"
+    with pytest.raises(ProviderUnavailableError):
+        validate_local_ollama_url("http://localhost:11434", resolve_dns=lambda _h, _p: ["203.0.113.5"])
+
+
+def test_local_only_mode_reuses_cached_image_and_video_without_network(tmp_path: Path, monkeypatch):
+    import av
+
+    def forbid_network(*_args, **_kwargs):
+        raise AssertionError("LOCAL_ONLY_MODE must make zero outbound media requests")
+
+    monkeypatch.setattr("app.pipeline.media.download_media_safely", forbid_network)
+
+    db = Database(tmp_path / "cached.db")
+    db.init_schema()
+    cache_dir = tmp_path / "media_cache"
+    settings = Settings(
+        db_path=str(tmp_path / "cached.db"),
+        media_cache_dir=str(cache_dir),
+        debug_output_dir=str(tmp_path / "dbg"),
+        llm_provider="mock",
+        embedding_backend="hash",
+        local_only_mode=True,
+    )
+    router = ProviderRouter(settings=settings, db=db)
+
+    # 1. Existing cached image analyzed offline
+    p_img, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/p/CACHED_IMG/",
+            caption="Sourdough bread crumb check",
+            media_urls=[{"url": "https://scontent.cdninstagram.com/v/img.jpg", "kind": "image", "index": 0}],
+            media_type="image",
+        )
+    )
+    img_cache_dir = cache_dir / p_img["id"]
+    img_cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_jpg = img_cache_dir / "item_0.jpg"
+    cached_jpg.write_bytes(_make_jpeg_bytes())
+
+    analyzed_img = run_post_analysis(db, settings, router, p_img["id"], ocr_fn=lambda _p: "CRUMB 75%")
+    assert analyzed_img["media_paths"] == [str(cached_jpg)]
+    assert len(analyzed_img["visual_descriptions"]) >= 1
+    assert analyzed_img["ocr_text"] == "CRUMB 75%"
+    assert analyzed_img["unavailable_layers"] == []
+
+    # 2. Existing cached video processed offline
+    p_vid, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/reel/CACHED_VID/",
+            caption="Quick cooking clip",
+            media_urls=[{"url": "https://video.xx.fbcdn.net/v/reel.mp4", "kind": "video", "index": 0}],
+            media_type="reel",
+        )
+    )
+    vid_cache_dir = cache_dir / p_vid["id"]
+    vid_cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_mp4 = vid_cache_dir / "item_0.mp4"
+    with av.open(str(cached_mp4), mode="w") as container:
+        vstream = container.add_stream("mpeg4", rate=5)
+        vstream.width = 64
+        vstream.height = 64
+        vstream.pix_fmt = "yuv420p"
+        for i in range(5):
+            frame = av.VideoFrame.from_image(Image.new("RGB", (64, 64), color=(i * 40, 100, 150)))
+            for pkt in vstream.encode(frame):
+                container.mux(pkt)
+        for pkt in vstream.encode():
+            container.mux(pkt)
+
+    analyzed_vid = run_post_analysis(db, settings, router, p_vid["id"], ocr_fn=lambda _p: "")
+    assert analyzed_vid["media_paths"] == [str(cached_mp4)]
+    assert len(analyzed_vid["visual_descriptions"]) >= 1
+    assert analyzed_vid["unavailable_layers"] == []
+
+
+def test_local_only_mode_missing_and_invalid_cache_records_unavailable_layers(tmp_path: Path, monkeypatch):
+    def forbid_network(*_args, **_kwargs):
+        raise AssertionError("Missing cached media must never trigger HTTP requests in LOCAL_ONLY_MODE")
+
+    monkeypatch.setattr("app.pipeline.media.download_media_safely", forbid_network)
+
+    db = Database(tmp_path / "missing.db")
+    db.init_schema()
+    cache_dir = tmp_path / "media_cache"
+    settings = Settings(
+        db_path=str(tmp_path / "missing.db"),
+        media_cache_dir=str(cache_dir),
+        debug_output_dir=str(tmp_path / "dbg"),
+        llm_provider="mock",
+        embedding_backend="hash",
+        local_only_mode=True,
+    )
+    router = ProviderRouter(settings=settings, db=db)
+
+    # 3. Missing cached media for Reel records specific unavailable layers and marks incomplete
+    p_missing, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/reel/MISSING_MEDIA/",
+            caption="Breaking transit ridership rose 40 percent in 2025.",
+            media_urls=[{"url": "https://video.xx.fbcdn.net/v/missing.mp4", "kind": "video", "index": 0}],
+            media_type="reel",
+        )
+    )
+    analyzed_missing = run_post_analysis(db, settings, router, p_missing["id"])
+    assert analyzed_missing["media_paths"] == []
+    assert analyzed_missing["audio_classification"] == "unavailable"
+    assert set(analyzed_missing["unavailable_layers"]) == {
+        "visual_analysis",
+        "ocr",
+        "video_frames",
+        "audio_classification",
+        "audio_transcription",
+    }
+    assert "Incomplete analysis" in analyzed_missing["ai_summary"]
+    assert "unavailable analysis layers" in analyzed_missing["extracted_text"].lower()
+
+    # 4. Invalid cached file (HTML disguised as item_0.jpg) is rejected
+    p_bad, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/p/INVALID_CACHE/",
+            caption="Recipe card photo",
+            media_urls=[{"url": "https://scontent.cdninstagram.com/v/bad.jpg", "kind": "image", "index": 0}],
+            media_type="image",
+        )
+    )
+    bad_dir = cache_dir / p_bad["id"]
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    (bad_dir / "item_0.jpg").write_text("<html>not an image</html>", encoding="utf-8")
+
+    media_res = prepare_post_media(p_bad, cache_dir, local_only_mode=True)
+    assert media_res.media_paths == []
+    assert media_res.invalid_media_count == 1
+    assert set(media_res.unavailable_layers) == {"visual_analysis", "ocr"}
