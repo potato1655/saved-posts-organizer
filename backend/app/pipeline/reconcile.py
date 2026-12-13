@@ -1,0 +1,226 @@
+"""Visual description & final LLM reconciliation step."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from app.config import Settings
+from app.logging_setup import get_stage_logger
+from app.providers.base import extract_json_from_text
+from app.providers.router import ProviderRouter
+
+
+@dataclass
+class ReconciledAnalysis:
+    about: str
+    content_type: str
+    summary: str
+    tags: list[str] = field(default_factory=list)
+    claims: list[str] = field(default_factory=list)
+    why_saved: str = ""
+    suggested_collection: str | None = None
+    propose_new_collection: bool = False
+    confidence: float = 0.0
+    signals_mismatch: bool = False
+    signals_mismatch_reason: str | None = None
+    raw_json: dict[str, Any] = field(default_factory=dict)
+
+
+def describe_visuals(
+    router: ProviderRouter,
+    image_paths: list[Path],
+    *,
+    post_id: str,
+    media_type: str,
+) -> list[str]:
+    """Describes images, carousel slides, or sampled video frames with the vision model."""
+    log = get_stage_logger("vision", post_id=post_id)
+    if not image_paths:
+        return []
+
+    descriptions: list[str] = []
+    # Batch up to 4 frames/slides per call to keep Gemini free-tier requests economical
+    batch_size = 4
+    for i in range(0, len(image_paths), batch_size):
+        batch = image_paths[i : i + batch_size]
+        label = "carousel slides" if media_type == "carousel" else "video frames" if media_type in ("video", "reel") else "image"
+        prompt = (
+            f"Describe what is visually happening in these {len(batch)} {label} (in order). "
+            "Include objects, people, actions, visual tone (satire/meme/news clip/tutorial), and any visible context. "
+            "Be concise and factual."
+        )
+        resp = router.generate(prompt, post_id=post_id, image_paths=batch, expect_json=False)
+        if resp.text.strip():
+            descriptions.append(resp.text.strip())
+    log.info("Vision description complete", extra={"images_count": len(image_paths), "batches": len(descriptions)})
+    return descriptions
+
+
+def build_reconciliation_prompt(
+    post: dict[str, Any],
+    *,
+    ocr_text: str,
+    transcript: str,
+    audio_classification: str,
+    visual_descriptions: list[str],
+    existing_collections: list[str],
+    similar_posts: list[dict[str, Any]] | None = None,
+) -> str:
+    comments = post.get("top_comments") or []
+    comment_lines = []
+    for c in comments[:5]:
+        if isinstance(c, dict):
+            comment_lines.append(f"- @{c.get('author', 'user')}: {c.get('text', '')}")
+        else:
+            comment_lines.append(f"- {c}")
+
+    similar_section = "None yet."
+    if similar_posts:
+        sim_lines = []
+        for sp in similar_posts:
+            sim_lines.append(
+                f"- Past post ({sp.get('content_type', 'unknown')}): summary={sp.get('ai_summary', '')} | "
+                f"final_collection={sp.get('final_collection') or sp.get('suggested_collection')} | "
+                f"user_reason={sp.get('user_reason') or sp.get('why_saved')} | user_note={sp.get('user_note') or ''}"
+            )
+        similar_section = "\n".join(sim_lines)
+
+    audio_note = (
+        "BACKGROUND MUSIC (trending song — DO NOT treat song lyrics as the post's content)"
+        if audio_classification == "background_music"
+        else f"{audio_classification} | transcript: {transcript or '(none)'}"
+    )
+
+    user_context = ""
+    if post.get("user_note") or post.get("user_reason") or post.get("user_tags"):
+        user_context = (
+            f"\nUser's own edits/notes (use as extra context for why saved & grouping, NOT for overriding facts):\n"
+            f"- User reason: {post.get('user_reason') or ''}\n"
+            f"- User note: {post.get('user_note') or ''}\n"
+            f"- User tags: {', '.join(post.get('user_tags') or [])}\n"
+        )
+
+    cols_str = ", ".join(existing_collections) if existing_collections else "None"
+
+    return f"""Analyze all signals from this saved Instagram post and reconcile them into a single JSON object.
+
+Post metadata:
+- URL: {post.get('url')}
+- Author: @{post.get('author') or 'unknown'}
+- Media type: {post.get('media_type', 'unknown')}
+- Posted at: {post.get('posted_at') or 'unknown'}
+- Caption: {post.get('caption') or '(none)'}
+- Hashtags: {', '.join(post.get('hashtags') or []) or '(none)'}
+
+Top comments (watch for warnings like "old footage", "fake", "satire"):
+{chr(10).join(comment_lines) if comment_lines else '(none)'}
+
+On-screen OCR text:
+{ocr_text or '(none)'}
+
+Visual descriptions (frames/slides):
+{chr(10).join(f'- {d}' for d in visual_descriptions) if visual_descriptions else '(none)'}
+
+Audio / Speech:
+{audio_note}
+{user_context}
+Existing collections: {cols_str}
+
+Similar past posts & user corrections (few-shot examples):
+{similar_section}
+
+Return STRICT JSON with exactly these keys:
+{{
+  "about": "what the post is actually about (1-2 sentences)",
+  "content_type": "one of: news, opinion, meme, recipe, satire, tutorial, fitness, reference, entertainment, general",
+  "summary": "concise 2-3 sentence summary",
+  "tags": ["3-6 lowercase topic tags"],
+  "claims": ["checkable factual claims made by the post; empty list [] if none or purely opinion/joke"],
+  "why_saved": "likely reason the user saved this post",
+  "suggested_collection": "pick from Existing collections if one fits; only propose a new collection name if nothing fits",
+  "propose_new_collection": false,
+  "confidence": 0.0 to 1.0,
+  "signals_mismatch": true or false,
+  "signals_mismatch_reason": "explanation if caption, visuals, speech, OCR, or comments disagree, else null"
+}}
+"""
+
+
+def reconcile_post_signals(
+    router: ProviderRouter,
+    settings: Settings,
+    post: dict[str, Any],
+    *,
+    ocr_text: str,
+    transcript: str,
+    audio_classification: str,
+    visual_descriptions: list[str],
+    existing_collections: list[str],
+    similar_posts: list[dict[str, Any]] | None = None,
+) -> ReconciledAnalysis:
+    post_id = post["id"]
+    log = get_stage_logger("reconcile", post_id=post_id)
+
+    prompt = build_reconciliation_prompt(
+        post,
+        ocr_text=ocr_text,
+        transcript=transcript,
+        audio_classification=audio_classification,
+        visual_descriptions=visual_descriptions,
+        existing_collections=existing_collections,
+        similar_posts=similar_posts,
+    )
+    system_prompt = (
+        "You are an objective post-analysis assistant. Reconcile caption, comments, OCR, visuals, and speech. "
+        "If confidence is low or signals are ambiguous, report low confidence (<0.55) instead of guessing. "
+        "Always output valid JSON."
+    )
+
+    resp = router.generate(
+        prompt,
+        post_id=post_id,
+        system_prompt=system_prompt,
+        expect_json=True,
+        temperature=0.1,
+    )
+
+    parsed = resp.parsed_json if isinstance(resp.parsed_json, dict) else extract_json_from_text(resp.text)
+    if not isinstance(parsed, dict):
+        log.warning("Reconciliation did not return valid JSON; marking low confidence")
+        return ReconciledAnalysis(
+            about="Could not parse structured reconciliation output.",
+            content_type="general",
+            summary=resp.text[:400] or "Analysis output unparseable.",
+            tags=["needs-review"],
+            claims=[],
+            why_saved="Unclear — manual review needed.",
+            suggested_collection=existing_collections[0] if existing_collections else None,
+            propose_new_collection=False,
+            confidence=0.25,
+            signals_mismatch=False,
+            signals_mismatch_reason=None,
+            raw_json={"raw_text": resp.text},
+        )
+
+    confidence = float(parsed.get("confidence") or 0.0)
+    confidence = max(0.0, min(1.0, confidence))
+    tags = [str(t).strip().lower() for t in (parsed.get("tags") or []) if str(t).strip()]
+    claims = [str(c).strip() for c in (parsed.get("claims") or []) if str(c).strip()]
+
+    return ReconciledAnalysis(
+        about=str(parsed.get("about") or ""),
+        content_type=str(parsed.get("content_type") or "general"),
+        summary=str(parsed.get("summary") or ""),
+        tags=tags,
+        claims=claims,
+        why_saved=str(parsed.get("why_saved") or ""),
+        suggested_collection=parsed.get("suggested_collection"),
+        propose_new_collection=bool(parsed.get("propose_new_collection", False)),
+        confidence=confidence,
+        signals_mismatch=bool(parsed.get("signals_mismatch", False)),
+        signals_mismatch_reason=parsed.get("signals_mismatch_reason"),
+        raw_json=parsed,
+    )

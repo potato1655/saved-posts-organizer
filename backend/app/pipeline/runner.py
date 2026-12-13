@@ -1,0 +1,211 @@
+"""End-to-end analysis pipeline runner with debug artifact saving."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+from app.config import Settings
+from app.db import Database, utc_now_iso
+from app.logging_setup import get_stage_logger
+from app.pipeline.audio import analyze_post_audio
+from app.pipeline.media import prepare_post_media
+from app.pipeline.ocr import extract_ocr_from_images
+from app.pipeline.reconcile import describe_visuals, reconcile_post_signals
+from app.providers.router import ProviderRouter
+
+
+def _write_debug_artifacts(settings: Settings, post_id: str, artifacts: dict[str, Any]) -> None:
+    if not settings.debug_mode:
+        return
+    out_dir = settings.resolve_path(settings.debug_output_dir) / post_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for filename, content in artifacts.items():
+        target = out_dir / filename
+        if isinstance(content, str):
+            target.write_text(content, encoding="utf-8")
+        else:
+            target.write_text(json.dumps(content, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+
+
+def run_post_analysis(
+    db: Database,
+    settings: Settings,
+    router: ProviderRouter,
+    post_id: str,
+    *,
+    ocr_fn: Callable[[Path], str] | None = None,
+    transcribe_fn: Callable[[Path], str] | None = None,
+    similar_posts_fn: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+    collection_suggester_fn: Callable[..., tuple[str | None, bool]] | None = None,
+    fact_checker_fn: Callable[[dict[str, Any], list[str]], tuple[list[dict[str, Any]], str]] | None = None,
+    embedding_updater_fn: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Executes all pipeline layers separately, then reconciles, groups, and fact-checks."""
+    log = get_stage_logger("pipeline", post_id=post_id)
+    post = db.get_post(post_id)
+    if not post:
+        raise ValueError(f"Post {post_id} not found")
+
+    db.update_post_fields(post_id, {"status": "analyzing", "last_error": None})
+    log.info("Starting analysis pipeline", extra={"media_type": post.get("media_type"), "url": post.get("url")})
+
+    # 1. Media download/cache + frame sampling + audio extraction
+    media_res = prepare_post_media(
+        post,
+        settings.resolve_path(settings.media_cache_dir),
+        min_frames=settings.frame_sample_min,
+        max_frames=settings.frame_sample_max,
+    )
+
+    # 2. On-screen text OCR
+    ocr_res = extract_ocr_from_images(
+        media_res.image_paths,
+        post_id=post_id,
+        preferred_engine=settings.ocr_engine,
+        ocr_fn=ocr_fn,
+    )
+
+    # 3. Audio classification + gated faster-whisper speech transcription
+    audio_res = analyze_post_audio(
+        post,
+        media_res.audio_path,
+        whisper_model=settings.whisper_model,
+        whisper_device=settings.whisper_device,
+        transcribe_fn=transcribe_fn,
+    )
+
+    # 4. Visual description (images, carousel slides, or sampled frames)
+    visual_descriptions = describe_visuals(
+        router,
+        media_res.image_paths,
+        post_id=post_id,
+        media_type=post.get("media_type", "unknown"),
+    )
+
+    # 5. Similar past posts & user corrections (if embeddings module wired)
+    similar_posts = similar_posts_fn(post) if similar_posts_fn else []
+    existing_collections = [c["name"] for c in db.list_collections()]
+
+    # 6. Reconciliation LLM call across all signals
+    reconciled = reconcile_post_signals(
+        router,
+        settings,
+        post,
+        ocr_text=ocr_res.combined_text,
+        transcript=audio_res.transcript,
+        audio_classification=audio_res.classification,
+        visual_descriptions=visual_descriptions,
+        existing_collections=existing_collections,
+        similar_posts=similar_posts,
+    )
+
+    # 7. Collection suggestion refinement (prefer existing collections first)
+    suggested_collection = reconciled.suggested_collection
+    if collection_suggester_fn is not None:
+        suggested_collection, _proposed_new = collection_suggester_fn(
+            post=post,
+            reconciled=reconciled,
+            existing_collections=existing_collections,
+            similar_posts=similar_posts,
+        )
+
+    # Low confidence -> needs_review
+    final_status = "needs_review" if reconciled.confidence < settings.confidence_threshold else "analyzed"
+
+    extracted_combined = "\n\n".join(
+        part
+        for part in [
+            f"Caption: {post.get('caption') or ''}",
+            f"OCR: {ocr_res.combined_text}" if ocr_res.combined_text else "",
+            f"Transcript ({audio_res.classification}): {audio_res.transcript}" if audio_res.transcript else "",
+        ]
+        if part
+    )
+
+    # 8. Separate fact-check pass (only when checkable factual claims exist)
+    fact_check_results: list[dict[str, Any]] = []
+    fact_check_status = "not_applicable"
+    if reconciled.claims:
+        if fact_checker_fn is not None:
+            fact_check_results, fact_check_status = fact_checker_fn(post, reconciled.claims)
+        else:
+            fact_check_status = "pending"
+
+    now = utc_now_iso()
+    updated = db.update_post_fields(
+        post_id,
+        {
+            "media_paths": [str(p) for p in media_res.media_paths],
+            "extracted_text": extracted_combined,
+            "ocr_text": ocr_res.combined_text,
+            "transcript": audio_res.transcript,
+            "audio_classification": audio_res.classification,
+            "visual_descriptions": visual_descriptions,
+            "ai_summary": reconciled.summary,
+            "about": reconciled.about,
+            "tags": reconciled.tags,
+            "content_type": reconciled.content_type,
+            "why_saved": reconciled.why_saved,
+            "claims": reconciled.claims,
+            "fact_check_results": fact_check_results,
+            "fact_check_status": fact_check_status,
+            "signals_mismatch": reconciled.signals_mismatch,
+            "signals_mismatch_reason": reconciled.signals_mismatch_reason,
+            "confidence": reconciled.confidence,
+            "suggested_collection": suggested_collection,
+            "status": final_status,
+            "analyzed_at": now,
+            "last_error": None,
+        },
+    )
+
+    if updated and embedding_updater_fn is not None:
+        embedding_updater_fn(updated)
+        updated = db.get_post(post_id) or updated
+
+    _write_debug_artifacts(
+        settings,
+        post_id,
+        {
+            "frames.json": {
+                "media_paths": [str(p) for p in media_res.media_paths],
+                "image_paths": [str(p) for p in media_res.image_paths],
+                "video_duration_seconds": media_res.video_duration_seconds,
+                "frame_timestamps": media_res.frame_timestamps,
+                "audio_path": str(media_res.audio_path) if media_res.audio_path else None,
+            },
+            "ocr.txt": ocr_res.combined_text,
+            "ocr_per_image.json": ocr_res.per_image,
+            "audio.json": {
+                "classification": audio_res.classification,
+                "speech_ratio": audio_res.speech_ratio,
+                "reason": audio_res.reason,
+                "transcript": audio_res.transcript,
+            },
+            "transcript.txt": audio_res.transcript,
+            "visual_descriptions.json": visual_descriptions,
+            "reconcile_raw.json": reconciled.raw_json,
+            "pipeline_trace.json": {
+                "post_id": post_id,
+                "status": final_status,
+                "confidence": reconciled.confidence,
+                "signals_mismatch": reconciled.signals_mismatch,
+                "suggested_collection": suggested_collection,
+                "fact_check_status": fact_check_status,
+                "analyzed_at": now,
+            },
+        },
+    )
+
+    log.info(
+        "Analysis pipeline completed",
+        extra={
+            "status": final_status,
+            "confidence": reconciled.confidence,
+            "signals_mismatch": reconciled.signals_mismatch,
+            "claims_count": len(reconciled.claims),
+        },
+    )
+    return updated or post
