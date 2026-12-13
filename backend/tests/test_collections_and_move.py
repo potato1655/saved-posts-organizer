@@ -70,9 +70,10 @@ def test_confirm_move_requires_confirmation_and_enforces_daily_cap(tmp_path):
         llm_provider="mock",
         daily_move_cap=1,
         enable_background_worker=False,
+        api_token="test-cap-token",
     )
     app = create_app(settings)
-    with TestClient(app) as client:
+    with TestClient(app, headers={"Authorization": "Bearer test-cap-token"}) as client:
         p1 = client.post("/posts/capture", json={"url": "https://www.instagram.com/p/M1/"}).json()
         p2 = client.post("/posts/capture", json={"url": "https://www.instagram.com/p/M2/"}).json()
 

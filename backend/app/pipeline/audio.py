@@ -80,16 +80,27 @@ def classify_audio_waveform(wav_path: Path) -> tuple[str, float, str]:
     return "mixed", round(speech_band_ratio, 3), f"Mixed audio characteristics (cv={cv:.2f})"
 
 
-_WHISPER_MODEL_CACHE: dict[tuple[str, str], Any] = {}
+_WHISPER_MODEL_CACHE: dict[tuple[str, str, bool], Any] = {}
 
 
-def transcribe_with_faster_whisper(wav_path: Path, model_size: str = "tiny", device: str = "cpu") -> str:
+def transcribe_with_faster_whisper(
+    wav_path: Path,
+    model_size: str = "tiny",
+    device: str = "cpu",
+    *,
+    local_files_only: bool = False,
+) -> str:
     from faster_whisper import WhisperModel  # type: ignore
 
-    key = (model_size, device)
+    key = (model_size, device, local_files_only)
     model = _WHISPER_MODEL_CACHE.get(key)
     if model is None:
-        model = WhisperModel(model_size, device=device, compute_type="int8")
+        model = WhisperModel(
+            model_size,
+            device=device,
+            compute_type="int8",
+            local_files_only=local_files_only,
+        )
         _WHISPER_MODEL_CACHE[key] = model
 
     segments, _info = model.transcribe(str(wav_path), vad_filter=True)
@@ -103,6 +114,7 @@ def analyze_post_audio(
     *,
     whisper_model: str = "tiny",
     whisper_device: str = "cpu",
+    local_only_mode: bool = False,
     transcribe_fn: Callable[[Path], str] | None = None,
 ) -> AudioAnalysisResult:
     """
@@ -153,7 +165,10 @@ def analyze_post_audio(
             transcript = transcribe_fn(audio_path).strip()
         else:
             transcript = transcribe_with_faster_whisper(
-                audio_path, model_size=whisper_model, device=whisper_device
+                audio_path,
+                model_size=whisper_model,
+                device=whisper_device,
+                local_files_only=local_only_mode,
             ).strip()
     except ImportError:
         log.warning("faster-whisper not installed; speech detected but transcription skipped")

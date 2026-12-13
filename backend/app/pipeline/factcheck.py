@@ -54,12 +54,14 @@ def run_fact_check_pass(
     post: dict[str, Any],
     claims: list[str],
     *,
+    local_only_mode: bool = False,
     search_fn: Callable[[str], list[dict[str, str]]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """
     Fact-checks extracted factual claims in a separate pass.
     - Ignores pure opinions.
     - NEVER includes user_note or user_reason so personal notes never override fact-checking.
+    - Skips outbound web search when local_only_mode=True.
     """
     post_id = post.get("id")
     log = get_stage_logger("factcheck", post_id=post_id)
@@ -67,6 +69,10 @@ def run_fact_check_pass(
     checkable = [c.strip() for c in claims if c and not is_opinion_not_claim(c)]
     if not checkable:
         return [], "not_applicable"
+
+    if local_only_mode and search_fn is None:
+        log.info("LOCAL_ONLY_MODE enabled; skipping external fact-check web search")
+        return [], "skipped_local_only"
 
     searcher = search_fn or search_web_ddgs
     results: list[dict[str, Any]] = []

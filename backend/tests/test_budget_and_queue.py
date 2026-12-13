@@ -86,11 +86,12 @@ def test_stats_and_debug_endpoints_and_fixtures(tmp_path):
         embedding_backend="hash",
         enable_background_worker=False,
         debug_mode=True,
+        api_token="test-debug-token",
     )
     from app.main import create_app
 
     app = create_app(settings)
-    with TestClient(app) as client:
+    with TestClient(app, headers={"Authorization": "Bearer test-debug-token"}) as client:
         loaded = client.post("/debug/fixtures/load", params={"analyze": True})
         assert loaded.status_code == 200
         body = loaded.json()

@@ -81,7 +81,7 @@
             : 'spo-badge-unverifiable';
         const links = (fc.sources || [])
           .slice(0, 3)
-          .map((src) => `<a href="${escapeHtml(src.url)}" target="_blank" rel="noopener">${escapeHtml(src.title || src.url)}</a>`)
+          .map((src) => window.SPOUrlUtils.renderFactCheckSourceHtml(src, escapeHtml))
           .join(' · ');
         return `
           <div class="spo-fact-item">

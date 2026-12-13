@@ -19,6 +19,7 @@ def test_settings(tmp_path: Path) -> Settings:
         llm_provider="mock",
         enable_background_worker=False,
         debug_mode=True,
+        api_token="test-local-token",
     )
 
 
@@ -29,5 +30,5 @@ def app(test_settings: Settings):
 
 @pytest.fixture()
 def client(app):
-    with TestClient(app) as c:
+    with TestClient(app, headers={"Authorization": "Bearer test-local-token"}) as c:
         yield c

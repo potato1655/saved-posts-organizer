@@ -3,7 +3,9 @@
 A local-first Chrome extension (Manifest V3) and Python/FastAPI backend that analyzes your saved Instagram posts across every layer (caption, comments, OCR, video frames/carousels, audio classification & speech), suggests collections, fact-checks checkable claims, and lets you add personal notes and corrections.
 
 > [!WARNING]
-> **Gemini Free Tier Privacy Notice:** If you use the Google Gemini API free tier as your primary provider, Google's terms state that prompts, media, and outputs submitted on the free tier may be used for product improvement and model training. Avoid sending sensitive/private content through the free tier, or set `LLM_PROVIDER=ollama` in `.env` to run 100% locally.
+> **Gemini Free Tier Privacy Notice:** If you use the Google Gemini API free tier as your primary provider, Google's terms state that prompts, media, and outputs submitted on the free tier may be used for product improvement and model training. Avoid sending sensitive/private content through the free tier.
+>
+> **Local LLM vs. Fully Offline (`LOCAL_ONLY_MODE`):** Setting `LLM_PROVIDER=ollama` keeps LLM inference on your machine, **but** by default the app can still query DuckDuckGo for fact-checking, download remote Instagram media URLs, and fetch initial model weights from HuggingFace (`faster-whisper`, `sentence-transformers`). To enforce **fully offline / zero outbound network operation** (using only pre-cached models or the hash-embedding fallback, and disabling Gemini, DuckDuckGo search, remote media downloads, and automatic model downloads), set **both** `LLM_PROVIDER=ollama` and `LOCAL_ONLY_MODE=true`.
 
 ---
 
@@ -71,11 +73,14 @@ Copy-Item .env.example .env
 ```
 
 Key `.env` options:
-- `GEMINI_API_KEY`: Your Gemini API key (free tier). Leave blank or set `LLM_PROVIDER=ollama` to run locally.
+- `API_TOKEN`: Local API authentication token required on all `/posts`, `/collections`, `/stats`, and `/debug` endpoints. If left blank, the backend auto-generates a random token into `backend/data/.api_token` on startup.
+- `ALLOWED_ORIGINS`: Optional JSON list of allowed `chrome-extension://<id>` origins (defaults to matching `chrome-extension://[a-p]{32}`).
+- `GEMINI_API_KEY`: Your Gemini API key (free tier), sent via the `x-goog-api-key` header. Leave blank or set `LLM_PROVIDER=ollama` to use local Ollama.
 - `LLM_PROVIDER`: `auto` (Gemini primary -> Ollama fallback), `gemini`, `ollama`, or `mock` (offline deterministic testing).
+- `LOCAL_ONLY_MODE`: `false` (default) or `true` to disable Gemini cloud calls, DuckDuckGo fact-check searches, remote media downloads, and automatic HuggingFace model downloads (requires local models to be pre-downloaded if using Ollama/Whisper/SentenceTransformers).
 - `MONTHLY_REQUEST_BUDGET` / `MONTHLY_TOKEN_BUDGET`: Monthly API usage caps.
 - `DAILY_MOVE_CAP`: Daily confirm-to-move limit (default `25`).
-- `DEBUG_MODE=true`: Saves intermediate frames, OCR text, transcript, and raw LLM JSON under `backend/data/debug_output/{post_id}/`.
+- `DEBUG_MODE`: `false` (default). Set to `true` only when troubleshooting to save intermediate frames, OCR text, transcript, and raw LLM JSON under `backend/data/debug_output/{post_id}/`.
 
 Run the local backend:
 
@@ -93,7 +98,7 @@ Verify health:
 2. Enable **Developer mode** (toggle in the top-right corner).
 3. Click **Load unpacked**.
 4. Select the `extension/` folder inside this repository.
-5. Pin **Saved Posts Organizer**, click its icon to verify `Backend: OK` and adjust your **Daily Move Cap** if desired.
+5. Pin **Saved Posts Organizer**, click its icon, paste the local API token from `.env` (or `backend/data/.api_token`) into **Local API Token**, click **Save Settings**, and verify `Backend: OK | Auth: Token set`.
 6. Visit `https://www.instagram.com/` (your **Saved** tab or click **Save** on any post) to see the overlay.
 
 ### 3. Testing Without Hitting Instagram (Fixtures & Replay)

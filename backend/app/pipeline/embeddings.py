@@ -15,7 +15,7 @@ from app.db import Database
 from app.logging_setup import get_stage_logger
 
 HASH_DIM = 384
-_ST_MODEL_CACHE: dict[str, Any] = {}
+_ST_MODEL_CACHE: dict[tuple[str, bool], Any] = {}
 
 
 def post_to_embedding_text(post: dict[str, Any]) -> str:
@@ -75,10 +75,14 @@ def compute_embedding(
         try:
             from sentence_transformers import SentenceTransformer  # type: ignore
 
-            model = _ST_MODEL_CACHE.get(settings.embedding_model)
+            cache_key = (settings.embedding_model, settings.local_only_mode)
+            model = _ST_MODEL_CACHE.get(cache_key)
             if model is None:
-                model = SentenceTransformer(settings.embedding_model)
-                _ST_MODEL_CACHE[settings.embedding_model] = model
+                model = SentenceTransformer(
+                    settings.embedding_model,
+                    local_files_only=settings.local_only_mode,
+                )
+                _ST_MODEL_CACHE[cache_key] = model
             vec = model.encode(text, normalize_embeddings=True)
             return [float(x) for x in vec]
         except Exception:

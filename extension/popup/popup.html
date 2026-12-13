@@ -16,7 +16,7 @@
     h1 { font-size: 15px; margin: 0 0 10px; color: #c7d2fe; }
     .row { margin-bottom: 10px; }
     label { display: block; font-size: 11px; color: #9ca3af; margin-bottom: 4px; }
-    input[type="text"], input[type="number"] {
+    input[type="text"], input[type="number"], input[type="password"] {
       width: 100%;
       box-sizing: border-box;
       padding: 6px 8px;
@@ -49,8 +49,12 @@
 <body>
   <h1>Saved Posts Organizer</h1>
   <div class="row">
-    <label for="backendUrl">Backend URL</label>
+    <label for="backendUrl">Backend URL (localhost / 127.0.0.1 only)</label>
     <input id="backendUrl" type="text" placeholder="http://127.0.0.1:8765" />
+  </div>
+  <div class="row">
+    <label for="apiToken">Local API Token (from .env or data/.api_token)</label>
+    <input id="apiToken" type="password" placeholder="Paste API token" />
   </div>
   <div class="row">
     <label for="dailyMoveCap">Daily Move Cap</label>

@@ -57,6 +57,9 @@ class ProviderRouter:
 
         ensure_llm_budget(self.db, self.settings)
 
+        if self.settings.local_only_mode and mode == "gemini":
+            raise ProviderUnavailableError("Cloud LLM provider 'gemini' is disabled when LOCAL_ONLY_MODE=true.")
+
         if mode == "mock":
             resp = self.mock.generate(
                 prompt,
@@ -90,9 +93,11 @@ class ProviderRouter:
             self.db.record_usage(resp.provider, resp.model, tokens_used=resp.tokens_used, post_id=post_id)
             return resp
 
-        # auto mode: Gemini primary -> Ollama fallback on 429 or unavailability
+        # auto mode: Gemini primary -> Ollama fallback (unless LOCAL_ONLY_MODE skips cloud LLMs)
         primary_err: Exception | None = None
-        if self.settings.gemini_api_key.strip():
+        if self.settings.local_only_mode:
+            log.info("LOCAL_ONLY_MODE enabled; skipping cloud Gemini and using local Ollama only")
+        elif self.settings.gemini_api_key.strip():
             try:
                 resp = self.gemini.generate(
                     prompt,

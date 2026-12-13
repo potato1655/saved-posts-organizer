@@ -34,6 +34,7 @@
       ],
       "js": [
         "config/selectors.js",
+        "content/url_utils.js",
         "content/mover.js",
         "content/extractor.js",
         "content/overlay.js"

@@ -1,5 +1,6 @@
 document.addEventListener('DOMContentLoaded', async () => {
   const backendUrlEl = document.getElementById('backendUrl');
+  const apiTokenEl = document.getElementById('apiToken');
   const dailyMoveCapEl = document.getElementById('dailyMoveCap');
   const overlayEnabledEl = document.getElementById('overlayEnabled');
   const showFakePreviewEl = document.getElementById('showFakePreview');
@@ -14,26 +15,35 @@ document.addEventListener('DOMContentLoaded', async () => {
       dailyMoveCapEl.value = s.dailyMoveCap;
       overlayEnabledEl.checked = Boolean(s.overlayEnabled);
       showFakePreviewEl.checked = Boolean(s.showFakePreviewWhenPending);
+      apiTokenEl.placeholder = s.hasApiToken ? 'Token saved (leave blank to keep)' : 'Paste API token';
 
       const healthResp = await chrome.runtime.sendMessage({ type: 'HEALTH_CHECK' });
+      const authLabel = s.hasApiToken ? 'Token set' : 'Token missing';
       if (healthResp?.ok) {
         const h = healthResp.data;
-        statusBox.textContent = `Backend: OK (${h.provider_mode}) | Queue: ${h.queue_depth} | Moves today: ${s.moveStats.count}/${s.dailyMoveCap}`;
+        const mode = h.local_only_mode ? `${h.provider_mode}/local-only` : h.provider_mode;
+        statusBox.textContent = `Backend: OK (${mode}) | Auth: ${authLabel} | Queue: ${h.queue_depth} | Moves today: ${s.moveStats.count}/${s.dailyMoveCap}`;
       } else {
-        statusBox.textContent = `Backend unreachable (${healthResp?.error || 'offline'}). Moves today: ${s.moveStats.count}/${s.dailyMoveCap}`;
+        statusBox.textContent = `Backend unreachable (${healthResp?.error || 'offline'}). Auth: ${authLabel} | Moves today: ${s.moveStats.count}/${s.dailyMoveCap}`;
       }
     }
   }
 
   saveBtn.addEventListener('click', async () => {
+    const payload = {
+      backendUrl: backendUrlEl.value.trim() || 'http://127.0.0.1:8765',
+      dailyMoveCap: Number(dailyMoveCapEl.value) || 25,
+      overlayEnabled: overlayEnabledEl.checked,
+      showFakePreviewWhenPending: showFakePreviewEl.checked
+    };
+    const tokenVal = apiTokenEl.value.trim();
+    if (tokenVal) {
+      payload.apiToken = tokenVal;
+      apiTokenEl.value = '';
+    }
     await chrome.runtime.sendMessage({
       type: 'SAVE_SETTINGS',
-      payload: {
-        backendUrl: backendUrlEl.value.trim() || 'http://127.0.0.1:8765',
-        dailyMoveCap: Number(dailyMoveCapEl.value) || 25,
-        overlayEnabled: overlayEnabledEl.checked,
-        showFakePreviewWhenPending: showFakePreviewEl.checked
-      }
+      payload
     });
     await refreshStatus();
   });

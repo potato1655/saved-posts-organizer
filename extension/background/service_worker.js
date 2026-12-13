@@ -14,40 +14,66 @@ function todayKey() {
   return new Date().toISOString().slice(0, 10);
 }
 
+function normalizeLocalBackendUrl(rawUrl) {
+  const fallback = DEFAULT_SETTINGS.backendUrl;
+  if (!rawUrl || typeof rawUrl !== 'string') return fallback;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+    ) {
+      return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+    }
+  } catch (_e) {
+    // ignore malformed URL
+  }
+  return fallback;
+}
+
 async function getSettings() {
   const stored = await chrome.storage.local.get([
     'backendUrl',
     'overlayEnabled',
     'dailyMoveCap',
     'showFakePreviewWhenPending',
-    'moveStats'
+    'moveStats',
+    'apiToken'
   ]);
   const moveStats = stored.moveStats || { date: todayKey(), count: 0 };
   if (moveStats.date !== todayKey()) {
     moveStats.date = todayKey();
     moveStats.count = 0;
   }
+  // Never return apiToken in public settings exposed to content scripts
   return {
-    backendUrl: (stored.backendUrl || DEFAULT_SETTINGS.backendUrl).replace(/\/+$/, ''),
+    backendUrl: normalizeLocalBackendUrl(stored.backendUrl || DEFAULT_SETTINGS.backendUrl),
     overlayEnabled: stored.overlayEnabled !== undefined ? stored.overlayEnabled : DEFAULT_SETTINGS.overlayEnabled,
     dailyMoveCap: Number(stored.dailyMoveCap || DEFAULT_SETTINGS.dailyMoveCap),
     showFakePreviewWhenPending:
       stored.showFakePreviewWhenPending !== undefined
         ? stored.showFakePreviewWhenPending
         : DEFAULT_SETTINGS.showFakePreviewWhenPending,
+    hasApiToken: Boolean((stored.apiToken || '').trim()),
     moveStats
   };
 }
 
-async function apiFetch(path, options = {}) {
+async function apiFetch(path, options = {}, requireAuth = true) {
   const settings = await getSettings();
+  const storedToken = await chrome.storage.local.get(['apiToken']);
+  const apiToken = (storedToken.apiToken || '').trim();
   const url = `${settings.backendUrl}${path}`;
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(options.headers || {})
+  };
+  if (requireAuth && apiToken) {
+    headers.Authorization = `Bearer ${apiToken}`;
+  }
   const resp = await fetch(url, {
     ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options.headers || {})
-    }
+    headers
   });
   if (!resp.ok) {
     const text = await resp.text().catch(() => '');
@@ -66,13 +92,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           break;
         }
         case 'SAVE_SETTINGS': {
-          await chrome.storage.local.set(message.payload || {});
+          const payload = { ...(message.payload || {}) };
+          if (payload.backendUrl !== undefined) {
+            payload.backendUrl = normalizeLocalBackendUrl(payload.backendUrl);
+          }
+          // Only allow saving apiToken from extension pages (popup), never from content scripts
+          if (payload.apiToken !== undefined && _sender?.tab) {
+            delete payload.apiToken;
+          }
+          await chrome.storage.local.set(payload);
           const settings = await getSettings();
           sendResponse({ ok: true, data: settings });
           break;
         }
         case 'HEALTH_CHECK': {
-          const data = await apiFetch('/health');
+          const data = await apiFetch('/health', {}, false);
           sendResponse({ ok: true, data });
           break;
         }
