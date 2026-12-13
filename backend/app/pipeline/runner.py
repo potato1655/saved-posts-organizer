@@ -12,6 +12,7 @@ from app.logging_setup import get_stage_logger
 from app.pipeline.audio import analyze_post_audio
 from app.pipeline.collections import choose_collection
 from app.pipeline.embeddings import find_similar_posts, update_post_embedding
+from app.pipeline.factcheck import run_fact_check_pass
 from app.pipeline.media import prepare_post_media
 from app.pipeline.ocr import extract_ocr_from_images
 from app.pipeline.reconcile import describe_visuals, reconcile_post_signals
@@ -143,7 +144,7 @@ def run_post_analysis(
         if fact_checker_fn is not None:
             fact_check_results, fact_check_status = fact_checker_fn(post, reconciled.claims)
         else:
-            fact_check_status = "pending"
+            fact_check_results, fact_check_status = run_fact_check_pass(router, post, reconciled.claims)
 
     now = utc_now_iso()
     updated = db.update_post_fields(

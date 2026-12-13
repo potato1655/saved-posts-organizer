@@ -120,7 +120,7 @@
         </div>
       </div>
 
-      ${factHtml ? `<div class="spo-section"><div class="spo-label">Fact-Check Results</div>${factHtml}</div>` : ''}
+      ${factHtml ? `<div class="spo-section"><div class="spo-label">Fact-Check Assistant (Sources — independent of your note)</div>${factHtml}</div>` : ''}
 
       <div class="spo-section">
         <div class="spo-label">Edit Reason</div>

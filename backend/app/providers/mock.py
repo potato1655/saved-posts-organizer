@@ -28,23 +28,21 @@ class MockProvider(LLMProvider):
             text = f"Visual summary of frame/image ({names}): clear foreground scene with readable overlay text."
             return LLMResponse(text=text, provider=self.name, model="mock-vision-1", tokens_used=45)
 
-        if "extract checkable factual claims" in lower or "fact-check" in lower:
-            # Fact-check evaluation or claim extraction mock
-            if "evaluate claim" in lower:
-                verdict = "disputed" if "old footage" in lower or "hoax" in lower or "debunk" in lower else "supported"
-                if "unknown" in lower or "no results" in lower:
-                    verdict = "unverifiable"
-                payload = {
-                    "verdict": verdict,
-                    "explanation": f"Mock assessment based on retrieved search snippets ({verdict}).",
-                }
-                return LLMResponse(
-                    text=json.dumps(payload),
-                    provider=self.name,
-                    model="mock-text-1",
-                    tokens_used=60,
-                    parsed_json=payload,
-                )
+        if "evaluate claim" in lower:
+            verdict = "disputed" if "old footage" in lower or "hoax" in lower or "debunk" in lower else "supported"
+            if "unknown" in lower or "no results" in lower:
+                verdict = "unverifiable"
+            payload = {
+                "verdict": verdict,
+                "explanation": f"Mock assessment based on retrieved search snippets ({verdict}).",
+            }
+            return LLMResponse(
+                text=json.dumps(payload),
+                provider=self.name,
+                model="mock-text-1",
+                tokens_used=60,
+                parsed_json=payload,
+            )
 
         if expect_json:
             # Reconciliation JSON output
