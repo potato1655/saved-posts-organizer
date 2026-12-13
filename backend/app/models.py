@@ -1,0 +1,157 @@
+"""Pydantic domain and API models."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+from pydantic import BaseModel, Field
+
+
+PostStatus = Literal[
+    "pending_analysis",
+    "analyzing",
+    "analyzed",
+    "needs_review",
+    "failed",
+]
+
+FactCheckStatus = Literal[
+    "not_applicable",
+    "pending",
+    "checked",
+    "error",
+]
+
+
+class CommentItem(BaseModel):
+    author: str = ""
+    text: str = ""
+    likes: int = 0
+
+
+class MediaItem(BaseModel):
+    url: str
+    kind: Literal["image", "video", "unknown"] = "unknown"
+    index: int = 0
+
+
+class PostCaptureRequest(BaseModel):
+    url: str = Field(..., min_length=1)
+    platform: str = "instagram"
+    shortcode: str | None = None
+    author: str | None = None
+    caption: str | None = None
+    hashtags: list[str] = Field(default_factory=list)
+    posted_at: str | None = None
+    top_comments: list[CommentItem | dict[str, Any] | str] = Field(default_factory=list)
+    media_urls: list[str | MediaItem | dict[str, Any]] = Field(default_factory=list)
+    media_type: str = "unknown"
+    existing_collections: list[str] = Field(default_factory=list)
+    source: str = "saved_tab"  # saved_tab | save_click | fixture | manual
+    raw_captured: dict[str, Any] = Field(default_factory=dict)
+
+
+class FactCheckSource(BaseModel):
+    title: str = ""
+    url: str = ""
+    snippet: str = ""
+
+
+class FactCheckClaimResult(BaseModel):
+    claim: str
+    verdict: Literal["supported", "disputed", "unverifiable"]
+    explanation: str = ""
+    sources: list[FactCheckSource] = Field(default_factory=list)
+    checked_at: str = ""
+
+
+class CorrectionRecord(BaseModel):
+    id: int
+    post_id: str
+    version: int
+    previous: dict[str, Any]
+    updated: dict[str, Any]
+    user_note: str | None = None
+    user_reason: str | None = None
+    user_tags: list[str] = Field(default_factory=list)
+    final_collection: str | None = None
+    created_at: str
+
+
+class PostUpdateRequest(BaseModel):
+    user_note: str | None = None
+    user_reason: str | None = None
+    user_tags: list[str] | None = None
+    final_collection: str | None = None
+    reanalyze: bool = False
+
+
+class ConfirmMoveRequest(BaseModel):
+    collection_name: str = Field(..., min_length=1)
+    confirmed_by_user: bool = False
+
+
+class PostResponse(BaseModel):
+    id: str
+    url: str
+    platform: str
+    shortcode: str | None = None
+    author: str | None = None
+    caption: str | None = None
+    hashtags: list[str] = Field(default_factory=list)
+    posted_at: str | None = None
+    top_comments: list[Any] = Field(default_factory=list)
+    media_urls: list[Any] = Field(default_factory=list)
+    media_type: str = "unknown"
+    media_paths: list[str] = Field(default_factory=list)
+    extracted_text: str | None = None
+    ocr_text: str | None = None
+    transcript: str | None = None
+    audio_classification: str | None = None
+    visual_descriptions: list[str] = Field(default_factory=list)
+    ai_summary: str | None = None
+    about: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    content_type: str | None = None
+    why_saved: str | None = None
+    claims: list[str] = Field(default_factory=list)
+    fact_check_results: list[FactCheckClaimResult] = Field(default_factory=list)
+    fact_check_status: str = "not_applicable"
+    signals_mismatch: bool = False
+    signals_mismatch_reason: str | None = None
+    confidence: float | None = None
+    suggested_collection: str | None = None
+    user_note: str | None = None
+    user_reason: str | None = None
+    user_tags: list[str] = Field(default_factory=list)
+    final_collection: str | None = None
+    move_confirmed: bool = False
+    moved_at: str | None = None
+    status: str = "pending_analysis"
+    last_error: str | None = None
+    created_at: str
+    updated_at: str
+    analyzed_at: str | None = None
+    correction_history: list[CorrectionRecord] = Field(default_factory=list)
+
+
+class CollectionCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    description: str | None = None
+    is_existing_instagram: bool = True
+
+
+class CollectionResponse(BaseModel):
+    id: int
+    name: str
+    description: str | None = None
+    is_existing_instagram: bool = True
+    post_count: int = 0
+    created_at: str
+
+
+class HealthResponse(BaseModel):
+    status: str
+    db_ok: bool
+    provider_mode: str
+    queue_depth: int
+    debug_mode: bool

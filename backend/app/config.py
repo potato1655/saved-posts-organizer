@@ -1,0 +1,64 @@
+"""Application configuration loaded from environment / .env."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = BACKEND_DIR.parent
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=(str(REPO_ROOT / ".env"), str(BACKEND_DIR / ".env")),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    host: str = "127.0.0.1"
+    port: int = 8765
+    log_level: str = "INFO"
+    debug_mode: bool = True
+
+    db_path: str = str(BACKEND_DIR / "data" / "saved_posts.db")
+    media_cache_dir: str = str(BACKEND_DIR / "data" / "media_cache")
+    debug_output_dir: str = str(BACKEND_DIR / "data" / "debug_output")
+
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "qwen2.5vl:7b"
+    ollama_text_model: str = "qwen2.5:7b"
+
+    # auto | gemini | ollama | mock
+    llm_provider: str = "auto"
+
+    confidence_threshold: float = 0.55
+    max_similar_posts: int = 5
+    monthly_token_budget: int = 1_000_000
+    monthly_request_budget: int = 1500
+    daily_move_cap: int = 25
+
+    ocr_engine: str = "auto"
+    whisper_model: str = "tiny"
+    whisper_device: str = "cpu"
+    frame_sample_min: int = 3
+    frame_sample_max: int = 10
+
+    queue_poll_interval_seconds: float = 2.0
+    queue_max_retries: int = 5
+    queue_base_backoff_seconds: float = 5.0
+    enable_background_worker: bool = True
+
+    def resolve_path(self, raw_path: str) -> Path:
+        p = Path(raw_path)
+        if not p.is_absolute():
+            p = (BACKEND_DIR / p).resolve()
+        return p
+
+
+def get_settings() -> Settings:
+    return Settings()

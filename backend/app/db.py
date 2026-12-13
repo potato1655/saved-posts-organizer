@@ -1,0 +1,615 @@
+"""SQLite database initialization, schema, and data-access helpers."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from app.models import PostCaptureRequest
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _json_loads(raw: str | None, default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return default
+
+
+class Database:
+    """Thin, explicit SQLite repository for posts, jobs, corrections, collections, and usage."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.sqlite_vec_enabled = False
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def init_schema(self) -> None:
+        with self.connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS posts (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL UNIQUE,
+                    platform TEXT NOT NULL DEFAULT 'instagram',
+                    shortcode TEXT,
+                    author TEXT,
+                    caption TEXT,
+                    hashtags_json TEXT NOT NULL DEFAULT '[]',
+                    posted_at TEXT,
+                    top_comments_json TEXT NOT NULL DEFAULT '[]',
+                    media_urls_json TEXT NOT NULL DEFAULT '[]',
+                    media_type TEXT NOT NULL DEFAULT 'unknown',
+                    raw_captured_json TEXT NOT NULL DEFAULT '{}',
+                    media_paths_json TEXT NOT NULL DEFAULT '[]',
+                    extracted_text TEXT,
+                    ocr_text TEXT,
+                    transcript TEXT,
+                    audio_classification TEXT,
+                    visual_descriptions_json TEXT NOT NULL DEFAULT '[]',
+                    ai_summary TEXT,
+                    about TEXT,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    content_type TEXT,
+                    why_saved TEXT,
+                    claims_json TEXT NOT NULL DEFAULT '[]',
+                    fact_check_json TEXT NOT NULL DEFAULT '[]',
+                    fact_check_status TEXT NOT NULL DEFAULT 'not_applicable',
+                    signals_mismatch INTEGER NOT NULL DEFAULT 0,
+                    signals_mismatch_reason TEXT,
+                    confidence REAL,
+                    suggested_collection TEXT,
+                    user_note TEXT,
+                    user_reason TEXT,
+                    user_tags_json TEXT NOT NULL DEFAULT '[]',
+                    final_collection TEXT,
+                    move_confirmed INTEGER NOT NULL DEFAULT 0,
+                    moved_at TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending_analysis',
+                    last_error TEXT,
+                    embedding_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    analyzed_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_posts_status ON posts(status);
+                CREATE INDEX IF NOT EXISTS idx_posts_url ON posts(url);
+
+                CREATE TABLE IF NOT EXISTS correction_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+                    version INTEGER NOT NULL,
+                    previous_json TEXT NOT NULL,
+                    updated_json TEXT NOT NULL,
+                    user_note TEXT,
+                    user_reason TEXT,
+                    user_tags_json TEXT NOT NULL DEFAULT '[]',
+                    final_collection TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_corrections_post_id ON correction_history(post_id);
+
+                CREATE TABLE IF NOT EXISTS collections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    description TEXT,
+                    is_existing_instagram INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS analysis_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+                    job_type TEXT NOT NULL DEFAULT 'full_analysis',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 5,
+                    next_run_at TEXT NOT NULL,
+                    last_error TEXT,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_jobs_status_next ON analysis_jobs(status, next_run_at);
+
+                CREATE TABLE IF NOT EXISTS usage_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    month_key TEXT NOT NULL,
+                    day_key TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    requests_count INTEGER NOT NULL DEFAULT 1,
+                    tokens_used INTEGER NOT NULL DEFAULT 0,
+                    action_type TEXT NOT NULL DEFAULT 'llm_call',
+                    post_id TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_usage_month ON usage_ledger(month_key, action_type);
+                CREATE INDEX IF NOT EXISTS idx_usage_day ON usage_ledger(day_key, action_type);
+                """
+            )
+
+    def ping(self) -> bool:
+        try:
+            with self.connect() as conn:
+                conn.execute("SELECT 1;").fetchone()
+            return True
+        except sqlite3.Error:
+            return False
+
+    def row_to_post_dict(self, row: sqlite3.Row, include_history: bool = True) -> dict[str, Any]:
+        post_id = row["id"]
+        history: list[dict[str, Any]] = []
+        if include_history:
+            history = self.get_correction_history(post_id)
+
+        return {
+            "id": post_id,
+            "url": row["url"],
+            "platform": row["platform"],
+            "shortcode": row["shortcode"],
+            "author": row["author"],
+            "caption": row["caption"],
+            "hashtags": _json_loads(row["hashtags_json"], []),
+            "posted_at": row["posted_at"],
+            "top_comments": _json_loads(row["top_comments_json"], []),
+            "media_urls": _json_loads(row["media_urls_json"], []),
+            "media_type": row["media_type"],
+            "raw_captured": _json_loads(row["raw_captured_json"], {}),
+            "media_paths": _json_loads(row["media_paths_json"], []),
+            "extracted_text": row["extracted_text"],
+            "ocr_text": row["ocr_text"],
+            "transcript": row["transcript"],
+            "audio_classification": row["audio_classification"],
+            "visual_descriptions": _json_loads(row["visual_descriptions_json"], []),
+            "ai_summary": row["ai_summary"],
+            "about": row["about"],
+            "tags": _json_loads(row["tags_json"], []),
+            "content_type": row["content_type"],
+            "why_saved": row["why_saved"],
+            "claims": _json_loads(row["claims_json"], []),
+            "fact_check_results": _json_loads(row["fact_check_json"], []),
+            "fact_check_status": row["fact_check_status"],
+            "signals_mismatch": bool(row["signals_mismatch"]),
+            "signals_mismatch_reason": row["signals_mismatch_reason"],
+            "confidence": row["confidence"],
+            "suggested_collection": row["suggested_collection"],
+            "user_note": row["user_note"],
+            "user_reason": row["user_reason"],
+            "user_tags": _json_loads(row["user_tags_json"], []),
+            "final_collection": row["final_collection"],
+            "move_confirmed": bool(row["move_confirmed"]),
+            "moved_at": row["moved_at"],
+            "status": row["status"],
+            "last_error": row["last_error"],
+            "embedding": _json_loads(row["embedding_json"], None),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "analyzed_at": row["analyzed_at"],
+            "correction_history": history,
+        }
+
+    def upsert_captured_post(self, payload: PostCaptureRequest) -> tuple[dict[str, Any], bool]:
+        """Stores raw post immediately before any analysis. Returns (post_dict, is_new)."""
+        now = utc_now_iso()
+        normalized_url = payload.url.strip().rstrip("/")
+        raw_dump = payload.model_dump()
+        with self.connect() as conn:
+            for col_name in payload.existing_collections:
+                clean = col_name.strip()
+                if clean:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO collections (name, is_existing_instagram, created_at)
+                        VALUES (?, 1, ?)
+                        """,
+                        (clean, now),
+                    )
+
+            existing = conn.execute("SELECT * FROM posts WHERE url = ?", (normalized_url,)).fetchone()
+            if existing is None:
+                post_id = str(uuid.uuid4())
+                conn.execute(
+                    """
+                    INSERT INTO posts (
+                        id, url, platform, shortcode, author, caption, hashtags_json,
+                        posted_at, top_comments_json, media_urls_json, media_type,
+                        raw_captured_json, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_analysis', ?, ?)
+                    """,
+                    (
+                        post_id,
+                        normalized_url,
+                        payload.platform,
+                        payload.shortcode,
+                        payload.author,
+                        payload.caption,
+                        _json_dumps(payload.hashtags),
+                        payload.posted_at,
+                        _json_dumps([c.model_dump() if hasattr(c, "model_dump") else c for c in payload.top_comments]),
+                        _json_dumps([m.model_dump() if hasattr(m, "model_dump") else m for m in payload.media_urls]),
+                        payload.media_type,
+                        _json_dumps(raw_dump),
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+                return self.row_to_post_dict(row), True
+
+            # Update raw captured metadata if new fields arrived, preserving user notes and analysis
+            post_id = existing["id"]
+            conn.execute(
+                """
+                UPDATE posts
+                SET shortcode = COALESCE(?, shortcode),
+                    author = COALESCE(?, author),
+                    caption = COALESCE(?, caption),
+                    hashtags_json = CASE WHEN ? != '[]' THEN ? ELSE hashtags_json END,
+                    posted_at = COALESCE(?, posted_at),
+                    top_comments_json = CASE WHEN ? != '[]' THEN ? ELSE top_comments_json END,
+                    media_urls_json = CASE WHEN ? != '[]' THEN ? ELSE media_urls_json END,
+                    media_type = CASE WHEN ? != 'unknown' THEN ? ELSE media_type END,
+                    raw_captured_json = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    payload.shortcode,
+                    payload.author,
+                    payload.caption,
+                    _json_dumps(payload.hashtags),
+                    _json_dumps(payload.hashtags),
+                    payload.posted_at,
+                    _json_dumps([c.model_dump() if hasattr(c, "model_dump") else c for c in payload.top_comments]),
+                    _json_dumps([c.model_dump() if hasattr(c, "model_dump") else c for c in payload.top_comments]),
+                    _json_dumps([m.model_dump() if hasattr(m, "model_dump") else m for m in payload.media_urls]),
+                    _json_dumps([m.model_dump() if hasattr(m, "model_dump") else m for m in payload.media_urls]),
+                    payload.media_type,
+                    payload.media_type,
+                    _json_dumps(raw_dump),
+                    now,
+                    post_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            return self.row_to_post_dict(row), False
+
+    def get_post(self, post_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            return self.row_to_post_dict(row) if row else None
+
+    def get_post_by_url(self, url: str) -> dict[str, Any] | None:
+        normalized_url = url.strip().rstrip("/")
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM posts WHERE url = ?", (normalized_url,)).fetchone()
+            return self.row_to_post_dict(row) if row else None
+
+    def list_posts(self, status: str | None = None, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM posts WHERE status = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    (status, limit, offset),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM posts ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    (limit, offset),
+                ).fetchall()
+            return [self.row_to_post_dict(r) for r in rows]
+
+    def update_post_fields(self, post_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        if not fields:
+            return self.get_post(post_id)
+        json_map = {
+            "hashtags": "hashtags_json",
+            "top_comments": "top_comments_json",
+            "media_urls": "media_urls_json",
+            "raw_captured": "raw_captured_json",
+            "media_paths": "media_paths_json",
+            "visual_descriptions": "visual_descriptions_json",
+            "tags": "tags_json",
+            "claims": "claims_json",
+            "fact_check_results": "fact_check_json",
+            "user_tags": "user_tags_json",
+            "embedding": "embedding_json",
+        }
+        assignments: list[str] = []
+        values: list[Any] = []
+        for k, v in fields.items():
+            if k in json_map:
+                assignments.append(f"{json_map[k]} = ?")
+                values.append(_json_dumps(v) if v is not None else None)
+            elif k == "signals_mismatch":
+                assignments.append("signals_mismatch = ?")
+                values.append(1 if v else 0)
+            elif k == "move_confirmed":
+                assignments.append("move_confirmed = ?")
+                values.append(1 if v else 0)
+            else:
+                assignments.append(f"{k} = ?")
+                values.append(v)
+
+        assignments.append("updated_at = ?")
+        values.append(utc_now_iso())
+        values.append(post_id)
+
+        sql = f"UPDATE posts SET {', '.join(assignments)} WHERE id = ?"
+        with self.connect() as conn:
+            conn.execute(sql, values)
+        return self.get_post(post_id)
+
+    def add_correction_history(
+        self,
+        post_id: str,
+        previous: dict[str, Any],
+        updated: dict[str, Any],
+        user_note: str | None,
+        user_reason: str | None,
+        user_tags: list[str],
+        final_collection: str | None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_ver FROM correction_history WHERE post_id = ?",
+                (post_id,),
+            ).fetchone()
+            next_version = int(row["max_ver"]) + 1
+            cur = conn.execute(
+                """
+                INSERT INTO correction_history (
+                    post_id, version, previous_json, updated_json,
+                    user_note, user_reason, user_tags_json, final_collection, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    post_id,
+                    next_version,
+                    _json_dumps(previous),
+                    _json_dumps(updated),
+                    user_note,
+                    user_reason,
+                    _json_dumps(user_tags),
+                    final_collection,
+                    now,
+                ),
+            )
+            inserted_id = cur.lastrowid
+            rec = conn.execute("SELECT * FROM correction_history WHERE id = ?", (inserted_id,)).fetchone()
+            return self._row_to_correction(rec)
+
+    def get_correction_history(self, post_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM correction_history WHERE post_id = ? ORDER BY version ASC",
+                (post_id,),
+            ).fetchall()
+            return [self._row_to_correction(r) for r in rows]
+
+    def _row_to_correction(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "post_id": row["post_id"],
+            "version": row["version"],
+            "previous": _json_loads(row["previous_json"], {}),
+            "updated": _json_loads(row["updated_json"], {}),
+            "user_note": row["user_note"],
+            "user_reason": row["user_reason"],
+            "user_tags": _json_loads(row["user_tags_json"], []),
+            "final_collection": row["final_collection"],
+            "created_at": row["created_at"],
+        }
+
+    # --- Collections ---
+    def ensure_collection(self, name: str, description: str | None = None, is_existing_instagram: bool = True) -> dict[str, Any]:
+        clean = name.strip()
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO collections (name, description, is_existing_instagram, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (clean, description, 1 if is_existing_instagram else 0, now),
+            )
+            row = conn.execute("SELECT * FROM collections WHERE name = ?", (clean,)).fetchone()
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM posts WHERE final_collection = ? OR suggested_collection = ?",
+                (clean, clean),
+            ).fetchone()
+            return {
+                "id": row["id"],
+                "name": row["name"],
+                "description": row["description"],
+                "is_existing_instagram": bool(row["is_existing_instagram"]),
+                "post_count": int(count_row["cnt"]),
+                "created_at": row["created_at"],
+            }
+
+    def list_collections(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM collections ORDER BY name ASC").fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                count_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM posts WHERE final_collection = ? OR suggested_collection = ?",
+                    (row["name"], row["name"]),
+                ).fetchone()
+                out.append(
+                    {
+                        "id": row["id"],
+                        "name": row["name"],
+                        "description": row["description"],
+                        "is_existing_instagram": bool(row["is_existing_instagram"]),
+                        "post_count": int(count_row["cnt"]),
+                        "created_at": row["created_at"],
+                    }
+                )
+            return out
+
+    # --- Job Queue ---
+    def enqueue_job(
+        self,
+        post_id: str,
+        job_type: str = "full_analysis",
+        max_attempts: int = 5,
+        payload: dict[str, Any] | None = None,
+    ) -> int:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            # Avoid duplicate queued/running jobs for the same post & type
+            existing = conn.execute(
+                """
+                SELECT id FROM analysis_jobs
+                WHERE post_id = ? AND job_type = ? AND status IN ('queued', 'retry_wait', 'running')
+                """,
+                (post_id, job_type),
+            ).fetchone()
+            if existing:
+                return int(existing["id"])
+            cur = conn.execute(
+                """
+                INSERT INTO analysis_jobs (
+                    post_id, job_type, status, attempts, max_attempts, next_run_at, payload_json, created_at, updated_at
+                ) VALUES (?, ?, 'queued', 0, ?, ?, ?, ?, ?)
+                """,
+                (post_id, job_type, max_attempts, now, _json_dumps(payload or {}), now, now),
+            )
+            return int(cur.lastrowid)
+
+    def fetch_due_job(self) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM analysis_jobs
+                WHERE status IN ('queued', 'retry_wait') AND next_run_at <= ?
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                (now,),
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute(
+                "UPDATE analysis_jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ?",
+                (now, row["id"]),
+            )
+            updated = conn.execute("SELECT * FROM analysis_jobs WHERE id = ?", (row["id"],)).fetchone()
+            return dict(updated)
+
+    def complete_job(self, job_id: int) -> None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE analysis_jobs SET status = 'completed', last_error = NULL, updated_at = ? WHERE id = ?",
+                (now, job_id),
+            )
+
+    def reschedule_job(self, job_id: int, next_run_at: str, error_msg: str, failed_permanently: bool = False) -> None:
+        now = utc_now_iso()
+        new_status = "failed" if failed_permanently else "retry_wait"
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE analysis_jobs SET status = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                (new_status, next_run_at, error_msg, now, job_id),
+            )
+
+    def queue_depth(self) -> int:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM analysis_jobs WHERE status IN ('queued', 'retry_wait', 'running')"
+            ).fetchone()
+            return int(row["cnt"])
+
+    def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM analysis_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Usage / Budget Ledger ---
+    def record_usage(
+        self,
+        provider: str,
+        model: str,
+        tokens_used: int = 0,
+        requests_count: int = 1,
+        action_type: str = "llm_call",
+        post_id: str | None = None,
+    ) -> None:
+        now_dt = datetime.now(timezone.utc)
+        month_key = now_dt.strftime("%Y-%m")
+        day_key = now_dt.strftime("%Y-%m-%d")
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO usage_ledger (
+                    month_key, day_key, provider, model, requests_count, tokens_used, action_type, post_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (month_key, day_key, provider, model, requests_count, tokens_used, action_type, post_id, now_dt.isoformat()),
+            )
+
+    def get_monthly_usage(self, month_key: str | None = None) -> dict[str, int]:
+        if month_key is None:
+            month_key = datetime.now(timezone.utc).strftime("%Y-%m")
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(requests_count), 0) AS reqs, COALESCE(SUM(tokens_used), 0) AS toks
+                FROM usage_ledger
+                WHERE month_key = ? AND action_type = 'llm_call'
+                """,
+                (month_key,),
+            ).fetchone()
+            return {"requests": int(row["reqs"]), "tokens": int(row["toks"])}
+
+    def get_daily_moves_count(self, day_key: str | None = None) -> int:
+        if day_key is None:
+            day_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(requests_count), 0) AS moves
+                FROM usage_ledger
+                WHERE day_key = ? AND action_type = 'move_post'
+                """,
+                (day_key,),
+            ).fetchone()
+            return int(row["moves"])
