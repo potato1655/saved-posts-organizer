@@ -5,8 +5,11 @@ from __future__ import annotations
 from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from app.budget import get_budget_status
+from app.db import utc_now_iso
 from app.logging_setup import get_stage_logger
 from app.models import (
+    ConfirmMoveRequest,
     PostCaptureRequest,
     PostResponse,
     PostUpdateRequest,
@@ -183,4 +186,60 @@ def reanalyze_post(post_id: str, request: Request) -> PostResponse:
     db.update_post_fields(post_id, {"status": "pending_analysis", "last_error": None})
     db.enqueue_job(post_id, job_type="reanalyze", max_attempts=settings.queue_max_retries)
     refreshed = db.get_post(post_id) or existing
+    return _to_post_response(refreshed)
+
+
+@router.post("/{post_id}/confirm-move", response_model=PostResponse)
+def confirm_move(post_id: str, payload: ConfirmMoveRequest, request: Request) -> PostResponse:
+    """
+    Confirms moving a post to a collection ONLY when explicitly confirmed by the user.
+    Enforces the daily move cap.
+    """
+    if not payload.confirmed_by_user:
+        raise HTTPException(status_code=400, detail="Explicit user confirmation (confirmed_by_user=true) is required.")
+
+    db = request.app.state.db
+    settings = request.app.state.settings
+    existing = db.get_post(post_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    budget = get_budget_status(db, settings)
+    if not budget.move_cap_remaining:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Daily move cap reached ({budget.daily_moves_used}/{budget.daily_move_cap}).",
+        )
+
+    clean_col = payload.collection_name.strip()
+    if not clean_col:
+        raise HTTPException(status_code=400, detail="Collection name cannot be empty.")
+
+    db.ensure_collection(clean_col, is_existing_instagram=False)
+    previous_col = existing.get("final_collection") or existing.get("suggested_collection")
+    now = utc_now_iso()
+    updated = db.update_post_fields(
+        post_id,
+        {
+            "final_collection": clean_col,
+            "move_confirmed": True,
+            "moved_at": now,
+        },
+    )
+    db.record_usage("extension", "confirm-move", tokens_used=0, requests_count=1, action_type="move_post", post_id=post_id)
+
+    if previous_col != clean_col:
+        db.add_correction_history(
+            post_id=post_id,
+            previous={"final_collection": existing.get("final_collection"), "suggested_collection": existing.get("suggested_collection")},
+            updated={"final_collection": clean_col, "move_confirmed": True},
+            user_note=existing.get("user_note"),
+            user_reason=existing.get("user_reason"),
+            user_tags=existing.get("user_tags", []),
+            final_collection=clean_col,
+        )
+
+    log = get_stage_logger("confirm_move", post_id=post_id)
+    log.info("Confirmed collection move", extra={"collection": clean_col, "daily_moves": budget.daily_moves_used + 1})
+    refreshed = db.get_post(post_id) or updated or existing
     return _to_post_response(refreshed)

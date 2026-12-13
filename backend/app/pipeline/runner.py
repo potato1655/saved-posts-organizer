@@ -10,6 +10,7 @@ from app.config import Settings
 from app.db import Database, utc_now_iso
 from app.logging_setup import get_stage_logger
 from app.pipeline.audio import analyze_post_audio
+from app.pipeline.collections import choose_collection
 from app.pipeline.embeddings import find_similar_posts, update_post_embedding
 from app.pipeline.media import prepare_post_media
 from app.pipeline.ocr import extract_ocr_from_images
@@ -107,9 +108,15 @@ def run_post_analysis(
     )
 
     # 7. Collection suggestion refinement (prefer existing collections first)
-    suggested_collection = reconciled.suggested_collection
     if collection_suggester_fn is not None:
         suggested_collection, _proposed_new = collection_suggester_fn(
+            post=post,
+            reconciled=reconciled,
+            existing_collections=existing_collections,
+            similar_posts=similar_posts,
+        )
+    else:
+        suggested_collection, _proposed_new = choose_collection(
             post=post,
             reconciled=reconciled,
             existing_collections=existing_collections,
