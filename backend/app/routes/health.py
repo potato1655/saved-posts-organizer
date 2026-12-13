@@ -19,4 +19,6 @@ def health(request: Request) -> HealthResponse:
         provider_mode=settings.llm_provider,
         queue_depth=db.queue_depth(),
         debug_mode=settings.debug_mode,
+        local_only_mode=settings.local_only_mode,
+        auth_required=True,
     )

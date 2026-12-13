@@ -7,7 +7,21 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
+
+
+def sanitize_error_message(message: str, secrets: Iterable[str] = ()) -> str:
+    """Redacts API keys, query keys, and bearer tokens before logging or persisting errors."""
+    cleaned = str(message or "")
+    for secret in secrets:
+        s = (secret or "").strip()
+        if len(s) >= 4:
+            cleaned = cleaned.replace(s, "[REDACTED]")
+    cleaned = re.sub(r"([?&]key=)[^&\s'\"\\]+", r"\1[REDACTED]", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(x-goog-api-key\s*[:=]\s*)\S+", r"\1[REDACTED]", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"AIza[0-9A-Za-z_-]{16,}", "[REDACTED]", cleaned)
+    return cleaned
 
 
 class ProviderError(Exception):

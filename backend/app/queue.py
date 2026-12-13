@@ -11,7 +11,7 @@ from app.config import Settings
 from app.db import Database
 from app.logging_setup import get_stage_logger
 from app.pipeline.runner import run_post_analysis
-from app.providers.base import BudgetExceededError, ProviderUnavailableError, RateLimitError
+from app.providers.base import BudgetExceededError, ProviderUnavailableError, RateLimitError, sanitize_error_message
 from app.providers.router import ProviderRouter
 
 
@@ -49,25 +49,26 @@ def process_one_job(
         return True
     except RateLimitError as exc:
         delay = compute_backoff_seconds(attempts, settings.queue_base_backoff_seconds, retry_after=exc.retry_after)
-        _handle_failure(db, post_id, job_id, attempts, max_attempts, delay, f"RateLimitError: {exc}", log)
+        _handle_failure(db, settings, post_id, job_id, attempts, max_attempts, delay, f"RateLimitError: {exc}", log)
         return True
     except BudgetExceededError as exc:
         # Monthly cap reached: defer job without marking post permanently failed unless max_attempts exceeded
         delay = max(300.0, compute_backoff_seconds(attempts, settings.queue_base_backoff_seconds))
-        _handle_failure(db, post_id, job_id, attempts, max_attempts, delay, f"BudgetExceededError: {exc}", log)
+        _handle_failure(db, settings, post_id, job_id, attempts, max_attempts, delay, f"BudgetExceededError: {exc}", log)
         return True
     except ProviderUnavailableError as exc:
         delay = compute_backoff_seconds(attempts, settings.queue_base_backoff_seconds)
-        _handle_failure(db, post_id, job_id, attempts, max_attempts, delay, f"ProviderUnavailableError: {exc}", log)
+        _handle_failure(db, settings, post_id, job_id, attempts, max_attempts, delay, f"ProviderUnavailableError: {exc}", log)
         return True
     except Exception as exc:
         delay = compute_backoff_seconds(attempts, settings.queue_base_backoff_seconds)
-        _handle_failure(db, post_id, job_id, attempts, max_attempts, delay, f"{type(exc).__name__}: {exc}", log)
+        _handle_failure(db, settings, post_id, job_id, attempts, max_attempts, delay, f"{type(exc).__name__}: {exc}", log)
         return True
 
 
 def _handle_failure(
     db: Database,
+    settings: Settings,
     post_id: str,
     job_id: int,
     attempts: int,
@@ -76,11 +77,12 @@ def _handle_failure(
     error_msg: str,
     log,
 ) -> None:
+    safe_error = sanitize_error_message(error_msg, [settings.gemini_api_key, settings.api_token])
     exhausted = attempts >= max_attempts
     next_run = (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)).isoformat()
-    db.reschedule_job(job_id, next_run, error_msg, failed_permanently=exhausted)
+    db.reschedule_job(job_id, next_run, safe_error, failed_permanently=exhausted)
     new_post_status = "failed" if exhausted else "pending_analysis"
-    db.update_post_fields(post_id, {"status": new_post_status, "last_error": error_msg})
+    db.update_post_fields(post_id, {"status": new_post_status, "last_error": safe_error})
     log.warning(
         "Job failed; rescheduled" if not exhausted else "Job permanently failed",
         extra={
@@ -88,7 +90,7 @@ def _handle_failure(
             "attempts": attempts,
             "max_attempts": max_attempts,
             "delay_seconds": delay_seconds,
-            "error": error_msg,
+            "error": safe_error,
         },
     )
 

@@ -15,6 +15,7 @@ from app.providers.base import (
     ProviderUnavailableError,
     RateLimitError,
     extract_json_from_text,
+    sanitize_error_message,
 )
 
 
@@ -60,8 +61,9 @@ class GeminiProvider(LLMProvider):
 
         endpoint = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
+            f"{self.model}:generateContent"
         )
+        headers = {"x-goog-api-key": self.api_key}
         body: dict[str, Any] = {
             "contents": [{"role": "user", "parts": self._build_parts(prompt, image_paths)}],
             "generationConfig": {"temperature": temperature},
@@ -73,25 +75,29 @@ class GeminiProvider(LLMProvider):
 
         try:
             if self._client is not None:
-                resp = self._client.post(endpoint, json=body, timeout=self.timeout_seconds)
+                resp = self._client.post(endpoint, headers=headers, json=body, timeout=self.timeout_seconds)
             else:
                 with httpx.Client(timeout=self.timeout_seconds) as client:
-                    resp = client.post(endpoint, json=body)
+                    resp = client.post(endpoint, headers=headers, json=body)
         except httpx.HTTPError as exc:
-            raise ProviderUnavailableError(f"Gemini HTTP connection error: {exc}") from exc
+            safe_msg = sanitize_error_message(f"Gemini HTTP connection error: {exc}", [self.api_key])
+            raise ProviderUnavailableError(safe_msg) from exc
 
         if resp.status_code == 429:
             retry_after = float(resp.headers.get("Retry-After", "30") or 30)
-            raise RateLimitError(f"Gemini rate limited (429): {resp.text[:300]}", retry_after=retry_after)
+            safe_body = sanitize_error_message(resp.text[:300], [self.api_key])
+            raise RateLimitError(f"Gemini rate limited (429): {safe_body}", retry_after=retry_after)
 
         if resp.status_code in (403, 503):
-            lower = resp.text.lower()
+            safe_body = sanitize_error_message(resp.text[:300], [self.api_key])
+            lower = safe_body.lower()
             if "quota" in lower or "rate" in lower or "resource_exhausted" in lower:
-                raise RateLimitError(f"Gemini quota/capacity error ({resp.status_code}): {resp.text[:300]}")
-            raise ProviderUnavailableError(f"Gemini unavailable ({resp.status_code}): {resp.text[:300]}")
+                raise RateLimitError(f"Gemini quota/capacity error ({resp.status_code}): {safe_body}")
+            raise ProviderUnavailableError(f"Gemini unavailable ({resp.status_code}): {safe_body}")
 
         if resp.status_code >= 400:
-            raise ProviderError(f"Gemini error ({resp.status_code}): {resp.text[:300]}")
+            safe_body = sanitize_error_message(resp.text[:300], [self.api_key])
+            raise ProviderError(f"Gemini error ({resp.status_code}): {safe_body}")
 
         data = resp.json()
         candidates = data.get("candidates") or []

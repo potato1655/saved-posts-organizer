@@ -16,6 +16,7 @@ from app.pipeline.factcheck import run_fact_check_pass
 from app.pipeline.media import prepare_post_media
 from app.pipeline.ocr import extract_ocr_from_images
 from app.pipeline.reconcile import describe_visuals, reconcile_post_signals
+from app.providers.base import sanitize_error_message
 from app.providers.router import ProviderRouter
 
 
@@ -69,7 +70,8 @@ def run_post_analysis(
             log=log,
         )
     except Exception as exc:
-        db.update_post_fields(post_id, {"status": "failed", "last_error": f"{type(exc).__name__}: {exc}"})
+        safe_err = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
+        db.update_post_fields(post_id, {"status": "failed", "last_error": safe_err})
         raise
 
 
@@ -90,11 +92,17 @@ def _run_pipeline_stages(
     post_id = post["id"]
 
     # 1. Media download/cache + frame sampling + audio extraction
+    trusted_roots = [settings.resolve_path(r) for r in settings.trusted_local_media_roots]
     media_res = prepare_post_media(
         post,
         settings.resolve_path(settings.media_cache_dir),
         min_frames=settings.frame_sample_min,
         max_frames=settings.frame_sample_max,
+        timeout_seconds=settings.media_download_timeout_seconds,
+        max_download_bytes=settings.media_max_download_bytes,
+        max_redirects=settings.media_max_redirects,
+        trusted_local_roots=trusted_roots,
+        local_only_mode=settings.local_only_mode,
     )
 
     # 2. On-screen text OCR
@@ -111,6 +119,7 @@ def _run_pipeline_stages(
         media_res.audio_path,
         whisper_model=settings.whisper_model,
         whisper_device=settings.whisper_device,
+        local_only_mode=settings.local_only_mode,
         transcribe_fn=transcribe_fn,
     )
 
@@ -179,7 +188,12 @@ def _run_pipeline_stages(
         if fact_checker_fn is not None:
             fact_check_results, fact_check_status = fact_checker_fn(post, reconciled.claims)
         else:
-            fact_check_results, fact_check_status = run_fact_check_pass(router, post, reconciled.claims)
+            fact_check_results, fact_check_status = run_fact_check_pass(
+                router,
+                post,
+                reconciled.claims,
+                local_only_mode=settings.local_only_mode,
+            )
 
     now = utc_now_iso()
     updated = db.update_post_fields(

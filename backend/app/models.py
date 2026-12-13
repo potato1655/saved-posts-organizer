@@ -18,6 +18,7 @@ FactCheckStatus = Literal[
     "not_applicable",
     "pending",
     "checked",
+    "skipped_local_only",
     "error",
 ]
 
@@ -155,3 +156,5 @@ class HealthResponse(BaseModel):
     provider_mode: str
     queue_depth: int
     debug_mode: bool
+    local_only_mode: bool = False
+    auth_required: bool = True
