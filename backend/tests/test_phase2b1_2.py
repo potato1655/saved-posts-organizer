@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 import json
 from pathlib import Path
 import threading
@@ -16,7 +16,7 @@ from app.pipeline.runner import run_post_analysis
 from app.providers.base import ProviderError
 from app.providers.mock import MockProvider
 from app.providers.router import ProviderRouter
-from app.queue import process_one_job
+from app.queue import QueueWorker, process_one_job
 
 
 def _auth_client(app, token: str = "tok-2b12") -> TestClient:
@@ -36,8 +36,11 @@ def _media_paths_only(post: dict) -> list[str]:
     return [normalize_media_identity_url(m["url"] if isinstance(m, dict) else str(m)) for m in post.get("media_urls", [])]
 
 
-def test_single_ownership_blocks_debug_replay_and_manual_reanalyze_during_active_job(tmp_path: Path):
+def test_single_ownership_blocks_debug_replay_and_manual_reanalyze_during_active_job(tmp_path: Path, monkeypatch):
     from app.main import create_app
+
+    # Suppress only the uncontrolled lifespan worker so Worker B deterministically owns the claim
+    monkeypatch.setattr(QueueWorker, "start", lambda self: None)
 
     provider_calls = 0
 
@@ -74,7 +77,7 @@ def test_single_ownership_blocks_debug_replay_and_manual_reanalyze_during_active
         assert claim_b is not None
         assert claim_b["status"] == "running"
 
-        # Inject CountingMock through app factory by patching ProviderRouter or verifying zero DB writes / 409
+        # Inject CountingMock through app factory by verifying zero DB writes / 409
         r_replay = client.post(f"/debug/replay/{post_id}")
         assert r_replay.status_code == 409
         assert r_replay.json()["code"] == "analysis_in_progress"
@@ -104,8 +107,10 @@ def test_single_ownership_blocks_debug_replay_and_manual_reanalyze_during_active
         assert job_after["claim_token"] == claim_b["claim_token"]
 
 
-def test_simultaneous_debug_replay_requests_allow_only_one_execution(tmp_path: Path):
+def test_simultaneous_debug_replay_requests_allow_only_one_execution(tmp_path: Path, monkeypatch):
     from app.main import create_app
+
+    monkeypatch.setattr(QueueWorker, "start", lambda self: None)
 
     settings = Settings(
         db_path=str(tmp_path / "sim_replay.db"),
@@ -126,33 +131,36 @@ def test_simultaneous_debug_replay_requests_allow_only_one_execution(tmp_path: P
     calls_lock = threading.Lock()
     reconcile_calls = 0
 
-    orig_generate = MockProvider.generate
+    orig_attr = MockProvider.generate
 
     def slow_generate(self, prompt: str, **kwargs):
         nonlocal reconcile_calls
         with calls_lock:
             reconcile_calls += 1
         entered.set()
-        release.wait(timeout=5.0)
-        return orig_generate(self, prompt, **kwargs)
+        assert release.wait(timeout=5.0)
+        return orig_attr(self, prompt, **kwargs)
 
-    # Monkeypatch MockProvider.generate cleanly for both request threads
-    orig_attr = MockProvider.generate
-    MockProvider.generate = slow_generate
+    monkeypatch.setattr(MockProvider, "generate", slow_generate)
     try:
-        def _call_replay(idx: int):
-            with _auth_client(app) as c:
-                if idx == 1:
-                    assert entered.wait(timeout=5.0)
-                return c.post(f"/debug/replay/{post['id']}")
+        barrier = threading.Barrier(2)
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(_call_replay, 0)
-            f2 = pool.submit(_call_replay, 1)
-            assert entered.wait(timeout=5.0)
-            r2 = f2.result(timeout=5.0)
-            release.set()
-            r1 = f1.result(timeout=5.0)
+        def _call_replay():
+            c = _auth_client(app)
+            barrier.wait(timeout=5.0)
+            return c.post(f"/debug/replay/{post['id']}")
+
+        with _auth_client(app):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(_call_replay)
+                f2 = pool.submit(_call_replay)
+                assert entered.wait(timeout=5.0)
+                # Loser cannot enter provider and finishes deterministically while winner waits on `release`
+                done, pending = wait_futures([f1, f2], timeout=5.0, return_when=FIRST_COMPLETED)
+                assert len(done) == 1 and len(pending) == 1
+                release.set()
+                r1 = f1.result(timeout=5.0)
+                r2 = f2.result(timeout=5.0)
 
         statuses = sorted([r1.status_code, r2.status_code])
         assert statuses == [200, 409]
@@ -161,12 +169,13 @@ def test_simultaneous_debug_replay_requests_allow_only_one_execution(tmp_path: P
         assert reconcile_calls == 1
         assert db.get_post_jobs(post["id"])[0]["status"] == "completed"
     finally:
-        MockProvider.generate = orig_attr
         release.set()
 
 
-def test_debug_replay_racing_queue_claim_runs_exactly_once(tmp_path: Path):
+def test_debug_replay_racing_queue_claim_runs_exactly_once(tmp_path: Path, monkeypatch):
     from app.main import create_app
+
+    monkeypatch.setattr(QueueWorker, "start", lambda self: None)
 
     settings = Settings(
         db_path=str(tmp_path / "race_q.db"),
@@ -184,19 +193,21 @@ def test_debug_replay_racing_queue_claim_runs_exactly_once(tmp_path: Path):
     db.enqueue_job(post["id"], job_type="full_analysis")
 
     barrier = threading.Barrier(2)
+    entered = threading.Event()
+    release = threading.Event()
     calls_lock = threading.Lock()
     gen_calls = 0
-    release = threading.Event()
     orig_attr = MockProvider.generate
 
     def gated_generate(self, prompt: str, **kwargs):
         nonlocal gen_calls
         with calls_lock:
             gen_calls += 1
-        release.wait(timeout=5.0)
+        entered.set()
+        assert release.wait(timeout=5.0)
         return orig_attr(self, prompt, **kwargs)
 
-    MockProvider.generate = gated_generate
+    monkeypatch.setattr(MockProvider, "generate", gated_generate)
     try:
         router = ProviderRouter(settings=settings, db=db)
 
@@ -205,31 +216,35 @@ def test_debug_replay_racing_queue_claim_runs_exactly_once(tmp_path: Path):
             return process_one_job(db, settings, router, worker_id="race-worker")
 
         def _replay():
-            with _auth_client(app) as c:
-                barrier.wait(timeout=5.0)
-                return c.post(f"/debug/replay/{post['id']}")
+            c = _auth_client(app)
+            barrier.wait(timeout=5.0)
+            return c.post(f"/debug/replay/{post['id']}")
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fw = pool.submit(_worker)
-            fr = pool.submit(_replay)
-            # Release once one contender enters generation (or after short wait)
-            threading.Timer(0.15, release.set).start()
-            w_res = fw.result(timeout=5.0)
-            r_res = fr.result(timeout=5.0)
+        with _auth_client(app):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fw = pool.submit(_worker)
+                fr = pool.submit(_replay)
+                # Winner enters provider generation; loser immediately rejects without touching provider
+                assert entered.wait(timeout=5.0)
+                done, pending = wait_futures([fw, fr], timeout=5.0, return_when=FIRST_COMPLETED)
+                assert len(done) == 1 and len(pending) == 1
+                release.set()
+                w_res = fw.result(timeout=5.0)
+                r_res = fr.result(timeout=5.0)
 
-        # Exactly one winner succeeded; loser rejected with False / 409; single generation call
         assert gen_calls == 1
         assert (w_res is True and r_res.status_code == 409) or (w_res is False and r_res.status_code == 200)
         assert len(db.get_post_jobs(post["id"])) == 1
         assert db.get_post_jobs(post["id"])[0]["status"] == "completed"
     finally:
         release.set()
-        MockProvider.generate = orig_attr
 
 
 def test_fixture_analysis_and_cli_reject_when_target_post_is_active(tmp_path: Path, monkeypatch):
     from app.main import create_app
     from scripts import replay_post as replay_cli
+
+    monkeypatch.setattr(QueueWorker, "start", lambda self: None)
 
     fixture_file = Path(__file__).resolve().parent.parent / "fixtures" / "sample_posts.json"
     fixtures = json.loads(fixture_file.read_text(encoding="utf-8"))
@@ -243,45 +258,44 @@ def test_fixture_analysis_and_cli_reject_when_target_post_is_active(tmp_path: Pa
         calls += 1
         return orig_attr(self, prompt, **kwargs)
 
-    MockProvider.generate = counting_gen
-    try:
-        settings = Settings(
-            db_path=str(tmp_path / "fix_active.db"),
-            media_cache_dir=str(tmp_path / "media"),
-            debug_output_dir=str(tmp_path / "dbg"),
-            llm_provider="mock",
-            embedding_backend="hash",
-            enable_background_worker=True,
-            queue_poll_interval_seconds=60.0,
-            api_token="tok-2b12",
-        )
-        app = create_app(settings)
-        db: Database = app.state.db
-        existing_fix, _ = db.upsert_captured_post(PostCaptureRequest(**target_fixture))
-        db.enqueue_job(existing_fix["id"], job_type="full_analysis")
-        active_claim = db.fetch_due_job(worker_id="worker-fixture", lease_seconds=300)
-        assert active_claim is not None
+    monkeypatch.setattr(MockProvider, "generate", counting_gen)
+    settings = Settings(
+        db_path=str(tmp_path / "fix_active.db"),
+        media_cache_dir=str(tmp_path / "media"),
+        debug_output_dir=str(tmp_path / "dbg"),
+        llm_provider="mock",
+        embedding_backend="hash",
+        enable_background_worker=True,
+        queue_poll_interval_seconds=60.0,
+        api_token="tok-2b12",
+    )
+    app = create_app(settings)
+    db: Database = app.state.db
+    existing_fix, _ = db.upsert_captured_post(PostCaptureRequest(**target_fixture))
+    db.enqueue_job(existing_fix["id"], job_type="full_analysis")
+    active_claim = db.fetch_due_job(worker_id="worker-fixture", lease_seconds=300)
+    assert active_claim is not None
 
-        with _auth_client(app) as client:
-            resp = client.post("/debug/fixtures/load", params={"analyze": True})
-            assert resp.status_code == 409
-            assert resp.json()["code"] == "analysis_in_progress"
-            assert resp.json()["post_id"] == existing_fix["id"]
-            assert calls == 0
-
-        # CLI replay_post.py --post-id and --load-fixtures --analyze-all both respect ownership lock
-        monkeypatch.setattr(replay_cli, "get_settings", lambda: settings)
-        monkeypatch.setattr("sys.argv", ["replay_post.py", "--post-id", existing_fix["id"]])
-        assert replay_cli.main() == 3
-        monkeypatch.setattr("sys.argv", ["replay_post.py", "--load-fixtures", "--analyze-all"])
-        assert replay_cli.main() == 3
+    with _auth_client(app) as client:
+        resp = client.post("/debug/fixtures/load", params={"analyze": True})
+        assert resp.status_code == 409
+        assert resp.json()["code"] == "analysis_in_progress"
+        assert resp.json()["post_id"] == existing_fix["id"]
         assert calls == 0
-    finally:
-        MockProvider.generate = orig_attr
+
+    # CLI replay_post.py --post-id and --load-fixtures --analyze-all both respect ownership lock
+    monkeypatch.setattr(replay_cli, "get_settings", lambda: settings)
+    monkeypatch.setattr("sys.argv", ["replay_post.py", "--post-id", existing_fix["id"]])
+    assert replay_cli.main() == 3
+    monkeypatch.setattr("sys.argv", ["replay_post.py", "--load-fixtures", "--analyze-all"])
+    assert replay_cli.main() == 3
+    assert calls == 0
 
 
-def test_direct_ownership_released_after_failure_allows_retry(tmp_path: Path):
+def test_direct_ownership_released_after_failure_allows_retry(tmp_path: Path, monkeypatch):
     from app.main import create_app
+
+    monkeypatch.setattr(QueueWorker, "start", lambda self: None)
 
     settings = Settings(
         db_path=str(tmp_path / "fail_release.db"),
@@ -524,3 +538,48 @@ def test_overlapping_and_disjoint_partial_captures_preserve_evidence(tmp_path: P
 
     run_post_analysis(db, settings, c_router, p_ana["id"])
     assert gen_calls == calls_after_first
+
+
+def test_background_queue_worker_startup_processes_queued_job(tmp_path: Path, monkeypatch):
+    """Integration coverage verifying real FastAPI lifespan QueueWorker startup processes queued jobs."""
+    from app.main import create_app
+
+    settings = Settings(
+        db_path=str(tmp_path / "bg_worker.db"),
+        media_cache_dir=str(tmp_path / "media"),
+        debug_output_dir=str(tmp_path / "dbg"),
+        llm_provider="mock",
+        embedding_backend="hash",
+        enable_background_worker=True,
+        queue_poll_interval_seconds=0.05,
+        api_token="tok-2b12",
+    )
+    app = create_app(settings)
+    db: Database = app.state.db
+
+    completed_ev = threading.Event()
+    orig_complete = db.complete_job
+
+    def _notify_complete(job_id: int, **kwargs):
+        res = orig_complete(job_id, **kwargs)
+        if res:
+            completed_ev.set()
+        return res
+
+    monkeypatch.setattr(db, "complete_job", _notify_complete)
+
+    # Seed queued post before lifespan starts background QueueWorker
+    post, _ = db.upsert_captured_post(
+        PostCaptureRequest(url="https://www.instagram.com/p/BGSTART1/", caption="Processed by real background QueueWorker")
+    )
+    job_id = db.enqueue_job(post["id"], job_type="full_analysis")
+
+    with _auth_client(app):
+        assert completed_ev.wait(timeout=10.0)
+
+    final_post = db.get_post(post["id"])
+    assert final_post is not None
+    assert final_post["status"] == "analyzed"
+    assert db.get_post_jobs(post["id"])[0]["id"] == job_id
+    assert db.get_post_jobs(post["id"])[0]["status"] == "completed"
+

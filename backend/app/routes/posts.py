@@ -65,6 +65,10 @@ def _to_post_response(post: dict[str, Any]) -> PostResponse:
         reanalysis_last_error=post.get("reanalysis_last_error"),
         previous_analysis=post.get("previous_analysis"),
         edit_revision=int(post.get("edit_revision", 0) or 0),
+        evidence_revision=int(post.get("evidence_revision", 1) or 1),
+        analysis_evidence_revision=int(post.get("analysis_evidence_revision", 0) or 0),
+        analysis_stale=bool(post.get("analysis_stale", False)),
+        evidence_changed=bool(post.get("evidence_changed", False)),
         unavailable_layers=post.get("unavailable_layers", []),
         analysis_progress=post.get("analysis_progress"),
         created_at=post["created_at"],
@@ -122,10 +126,13 @@ def capture_post(payload: PostCaptureRequest, request: Request) -> PostResponse:
 
     if is_new or post["status"] in ("pending_analysis", "failed"):
         db.enqueue_job(post["id"], job_type="full_analysis", max_attempts=settings.queue_max_retries)
+    elif post.get("evidence_changed"):
+        db.enqueue_job(post["id"], job_type="reanalyze", max_attempts=settings.queue_max_retries)
     elif payload.caption and not post.get("ai_summary"):
         db.enqueue_job(post["id"], job_type="full_analysis", max_attempts=settings.queue_max_retries)
 
     refreshed = db.get_post(post["id"]) or post
+    refreshed["evidence_changed"] = bool(post.get("evidence_changed", False))
     return _to_post_response(refreshed)
 
 

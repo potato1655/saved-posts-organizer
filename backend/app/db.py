@@ -8,11 +8,12 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from app.models import PostCaptureRequest
+from app.models import PostCaptureRequest, normalize_completeness_flag
 from app.pipeline.progress import build_initial_progress, normalize_analysis_progress
 
 
@@ -481,6 +482,40 @@ class Database:
             ("phase2b1_ownership_fencing", now),
         )
 
+        # Migration 4: Phase 2B.1.3 evidence revisions, stale tracking, and follow-up refresh flags
+        mig4_done = conn.execute("SELECT 1 FROM schema_migrations WHERE version = 4").fetchone() is not None
+        self._ensure_table_columns(
+            conn,
+            "posts",
+            [
+                ("evidence_revision", "INTEGER NOT NULL DEFAULT 1"),
+                ("analysis_evidence_revision", "INTEGER NOT NULL DEFAULT 0"),
+                ("analysis_stale", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        )
+        self._ensure_table_columns(
+            conn,
+            "analysis_jobs",
+            [
+                ("followup_requested", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        )
+        if not mig4_done:
+            conn.execute(
+                """
+                UPDATE posts
+                SET analysis_evidence_revision = COALESCE(evidence_revision, 1),
+                    analysis_stale = 0
+                WHERE COALESCE(analysis_evidence_revision, 0) = 0
+                  AND COALESCE(reanalysis_in_progress, 0) = 0
+                  AND (status IN ('analyzed', 'needs_review') OR (ai_summary IS NOT NULL AND analyzed_at IS NOT NULL))
+                """
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (4, ?, ?)",
+            ("phase2b1_evidence_revisions", now),
+        )
+
     def ping(self) -> bool:
         try:
             with self.connect() as conn:
@@ -540,6 +575,9 @@ class Database:
             "reanalysis_last_error": row["reanalysis_last_error"] if "reanalysis_last_error" in row_keys else None,
             "previous_analysis": _json_loads(row["previous_analysis_json"], None) if "previous_analysis_json" in row_keys else None,
             "edit_revision": int(row["edit_revision"] or 0) if "edit_revision" in row_keys else 0,
+            "evidence_revision": int(row["evidence_revision"] or 1) if "evidence_revision" in row_keys else 1,
+            "analysis_evidence_revision": int(row["analysis_evidence_revision"] or 0) if "analysis_evidence_revision" in row_keys else 0,
+            "analysis_stale": bool(row["analysis_stale"]) if "analysis_stale" in row_keys else False,
             "unavailable_layers": _json_loads(row["unavailable_layers_json"], []),
             "analysis_progress": _json_loads(row["analysis_progress_json"], {}),
             "embedding": _json_loads(row["embedding_json"], None),
@@ -648,6 +686,109 @@ class Database:
                 refreshed.append(item)
         return refreshed
 
+    @staticmethod
+    def resolve_capture_completeness(
+        payload: PostCaptureRequest,
+        raw_captured: dict[str, Any] | None = None,
+    ) -> dict[str, bool | None]:
+        """
+        Resolves strict completeness signals across whole-post, media, caption, and comments.
+        - Explicit top-level False always takes precedence.
+        - Conflicting signals default to preservation (False).
+        - Missing/invalid values normalize to None (unknown), never True.
+        """
+        raw = raw_captured if isinstance(raw_captured, dict) else {}
+        top_whole = normalize_completeness_flag(getattr(payload, "capture_complete", None))
+        raw_whole = normalize_completeness_flag(raw.get("capture_complete"))
+
+        def _resolve_aspect(top_attr: str, raw_key: str) -> bool | None:
+            top_aspect = normalize_completeness_flag(getattr(payload, top_attr, None))
+            raw_aspect = normalize_completeness_flag(raw.get(raw_key))
+            if top_whole is False or top_aspect is False:
+                return False
+            if raw_whole is False or raw_aspect is False:
+                return False
+            if top_whole is True or top_aspect is True or raw_whole is True or raw_aspect is True:
+                return True
+            return None
+
+        whole_resolved: bool | None
+        if top_whole is False or raw_whole is False:
+            whole_resolved = False
+        elif top_whole is True or raw_whole is True:
+            whole_resolved = True
+        else:
+            whole_resolved = None
+
+        return {
+            "whole": whole_resolved,
+            "media": _resolve_aspect("media_complete", "media_complete"),
+            "caption": _resolve_aspect("caption_complete", "caption_complete"),
+            "comments": _resolve_aspect("comments_complete", "comments_complete"),
+        }
+
+    @classmethod
+    def compute_material_evidence_fingerprint(cls, fields: dict[str, Any]) -> str:
+        """
+        Computes a canonical SHA-256 digest over material analysis inputs so recapture
+        triggers incremental reanalysis ONLY when substantive evidence actually changed.
+        """
+        norm_tags = sorted(
+            {
+                str(t).strip().lower()
+                for t in (fields.get("hashtags") or [])
+                if str(t).strip()
+            }
+        )
+        norm_comments: list[dict[str, str]] = []
+        for c in fields.get("top_comments") or []:
+            if isinstance(c, dict):
+                author_s = str(c.get("author") or "").strip().lower()
+                text_s = " ".join(str(c.get("text") or "").split())
+            else:
+                author_s = ""
+                text_s = " ".join(str(c or "").split())
+            if text_s:
+                norm_comments.append({"author": author_s, "text": text_s})
+
+        norm_media: list[dict[str, str]] = []
+        for m in fields.get("media_urls") or []:
+            url_s = cls._media_item_url(m)
+            if not url_s:
+                continue
+            norm_media.append(
+                {
+                    "url": normalize_media_identity_url(url_s),
+                    "kind": cls._media_item_kind(m),
+                }
+            )
+
+        raw_unsup = fields.get("unsupported_media")
+        if raw_unsup is None and isinstance(fields.get("raw_captured"), dict):
+            raw_unsup = fields["raw_captured"].get("unsupported_media")
+        norm_unsup = sorted(
+            {
+                (
+                    str(u.get("kind") or "unknown").strip().lower(),
+                    str(u.get("scheme") or "unknown").strip().lower(),
+                )
+                for u in (raw_unsup or [])
+                if isinstance(u, dict)
+            }
+        )
+
+        canonical = {
+            "author": str(fields.get("author") or "").strip(),
+            "caption": str(fields.get("caption") or "").strip(),
+            "hashtags": norm_tags,
+            "top_comments": norm_comments,
+            "media_type": str(fields.get("media_type") or "unknown").strip().lower(),
+            "media_urls": norm_media,
+            "unsupported_media": [{"kind": k, "scheme": s} for k, s in norm_unsup],
+        }
+        serialized = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
     @classmethod
     def _merge_captured_media_with_meta(
         cls,
@@ -658,8 +799,14 @@ class Database:
         *,
         existing_source: str | None,
         new_source: str | None,
-        capture_complete: bool = False,
+        capture_complete: bool | None = None,
+        media_complete: bool | None = None,
     ) -> tuple[list[Any], str, dict[str, Any]]:
+        effective_media_complete = (
+            media_complete
+            if media_complete is not None
+            else (capture_complete if isinstance(capture_complete, bool) else None)
+        )
         old_clean = cls._dedupe_media_items(existing_media)
         new_clean = cls._dedupe_media_items(new_media)
         if not new_clean:
@@ -717,13 +864,14 @@ class Database:
                     {"status": "preserved_video_over_thumbnail", "order_ambiguous": False},
                 )
 
-        # 3. Confirmed complete replacement (explicit completeness flag or grid-tile -> authoritative detail/save_click upgrade)
-        explicit_complete = bool(capture_complete) and not is_grid and new_rank >= old_rank
+        # 3. Confirmed complete replacement (strictly validated media completeness or grid-tile -> authoritative upgrade)
+        explicit_complete = (effective_media_complete is True) and not is_grid and new_rank >= old_rank
         grid_tile_upgrade = (
             str(existing_source or "").lower() == "saved_tab"
             and new_rank > old_rank
             and len(old_clean) <= 1
             and existing_type in ("unknown", "image")
+            and effective_media_complete is not False
         )
         if explicit_complete or grid_tile_upgrade:
             replaced: list[Any] = []
@@ -947,6 +1095,7 @@ class Database:
         new_media = [m.model_dump() if hasattr(m, "model_dump") else m for m in payload.media_urls]
 
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             for col_name in payload.existing_collections:
                 clean = col_name.strip()
                 if clean:
@@ -973,8 +1122,9 @@ class Database:
                     INSERT INTO posts (
                         id, url, platform, shortcode, platform_post_id, author, caption, hashtags_json,
                         posted_at, top_comments_json, media_urls_json, media_type,
-                        raw_captured_json, analysis_progress_json, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_analysis', ?, ?)
+                        raw_captured_json, analysis_progress_json, evidence_revision,
+                        analysis_evidence_revision, analysis_stale, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 'pending_analysis', ?, ?)
                     """,
                     (
                         post_id,
@@ -996,20 +1146,22 @@ class Database:
                     ),
                 )
                 row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
-                return self.row_to_post_dict(row), True
+                out = self.row_to_post_dict(row)
+                out["evidence_changed"] = True
+                return out, True
 
-            # Merge captured metadata using provenance/completeness rules so weaker captures
-            # (e.g. grid thumbnails or truncated snippets) never overwrite richer existing data.
+            # Merge captured metadata using provenance/strict-completeness rules so weaker captures
+            # or unconfirmed partials never overwrite richer existing data.
             post_id = existing["id"]
             old_raw = _json_loads(existing["raw_captured_json"], {})
             old_source = old_raw.get("source")
             old_rank = self._capture_source_rank(old_source)
             new_rank = self._capture_source_rank(payload.source)
-            capture_complete = bool(
-                getattr(payload, "capture_complete", None)
-                or (payload.raw_captured or {}).get("capture_complete")
-                or (payload.raw_captured or {}).get("media_complete")
-            )
+            completeness = self.resolve_capture_completeness(payload, payload.raw_captured)
+            media_complete_flag = completeness["media"]
+            caption_complete_flag = completeness["caption"]
+            comments_complete_flag = completeness["comments"]
+
             old_caption = existing["caption"] or ""
             new_caption = (payload.caption or "").strip()
             merged_caption: str | None = existing["caption"]
@@ -1021,8 +1173,10 @@ class Database:
                     merged_caption = payload.caption
                 elif new_caption == old_s:
                     merged_caption = existing["caption"]
-                elif capture_complete and not new_trunc and new_rank >= old_rank:
+                elif caption_complete_flag is True and not new_trunc and new_rank >= old_rank:
                     merged_caption = payload.caption
+                elif caption_complete_flag is False and len(new_caption) < len(old_s):
+                    merged_caption = existing["caption"]
                 elif new_trunc and not old_trunc:
                     merged_caption = existing["caption"]
                 elif not new_trunc and old_trunc:
@@ -1034,7 +1188,7 @@ class Database:
                 elif len(new_caption) < len(old_s) and (
                     old_s.startswith(new_caption)
                     or new_caption in old_s
-                    or (not capture_complete and len(old_s) > 40 and len(new_caption) < len(old_s) * 0.5)
+                    or (caption_complete_flag is not True and len(old_s) > 40 and len(new_caption) < len(old_s) * 0.5)
                 ):
                     # Shorter snippet/partial capture without completeness confirmation must not replace richer caption
                     merged_caption = existing["caption"]
@@ -1061,7 +1215,7 @@ class Database:
                 new_comments,
                 existing_source=old_source,
                 new_source=payload.source,
-                capture_complete=capture_complete,
+                capture_complete=(comments_complete_flag is True),
             )
 
             old_media = _json_loads(existing["media_urls_json"], [])
@@ -1072,7 +1226,7 @@ class Database:
                 payload.media_type or "unknown",
                 existing_source=old_source,
                 new_source=payload.source,
-                capture_complete=capture_complete,
+                media_complete=media_complete_flag,
             )
 
             merged_raw = dict(old_raw)
@@ -1089,6 +1243,8 @@ class Database:
                 elif key == "from_grid_tile":
                     if old_rank <= 1:
                         merged_raw["from_grid_tile"] = val
+                elif key in ("capture_complete", "media_complete", "caption_complete", "comments_complete"):
+                    continue
                 elif val not in (None, "", [], {}):
                     if key == "caption" and merged_caption:
                         merged_raw["caption"] = merged_caption
@@ -1106,6 +1262,7 @@ class Database:
             merged_raw["media_type"] = merged_media_type
             merged_raw["top_comments"] = merged_comments
             merged_raw["hashtags"] = merged_hashtags
+            merged_raw["completeness_resolved"] = completeness
             if media_merge_meta:
                 merged_raw["media_merge"] = media_merge_meta
 
@@ -1113,6 +1270,65 @@ class Database:
             if payload.author and payload.author.strip():
                 if not merged_author or new_rank >= old_rank:
                     merged_author = payload.author.strip()
+
+            before_fp = self.compute_material_evidence_fingerprint(
+                {
+                    "author": existing["author"],
+                    "caption": existing["caption"],
+                    "hashtags": old_tags,
+                    "top_comments": old_comments,
+                    "media_type": existing["media_type"],
+                    "media_urls": old_media,
+                    "raw_captured": old_raw,
+                }
+            )
+            after_fp = self.compute_material_evidence_fingerprint(
+                {
+                    "author": merged_author,
+                    "caption": merged_caption,
+                    "hashtags": merged_hashtags,
+                    "top_comments": merged_comments,
+                    "media_type": merged_media_type,
+                    "media_urls": merged_media,
+                    "raw_captured": merged_raw,
+                }
+            )
+            evidence_changed = before_fp != after_fp
+
+            row_keys = set(existing.keys())
+            cur_ev_rev = int(existing["evidence_revision"] or 1) if "evidence_revision" in row_keys else 1
+            cur_stale = int(existing["analysis_stale"] or 0) if "analysis_stale" in row_keys else 0
+            cur_reanalysis = int(existing["reanalysis_in_progress"] or 0) if "reanalysis_in_progress" in row_keys else 0
+            snapshot_json = existing["previous_analysis_json"] if "previous_analysis_json" in row_keys else None
+
+            new_ev_rev = cur_ev_rev
+            new_stale = cur_stale
+            new_reanalysis = cur_reanalysis
+            if evidence_changed:
+                new_ev_rev = cur_ev_rev + 1
+                has_prior = bool(
+                    existing["status"] in ("analyzed", "needs_review")
+                    or (existing["ai_summary"] and existing["analyzed_at"])
+                )
+                if has_prior:
+                    if not snapshot_json:
+                        snapshot_json = _json_dumps(self._build_analysis_snapshot_dict(existing))
+                    new_stale = 1
+                    new_reanalysis = 1
+                elif existing["status"] == "analyzing":
+                    new_stale = 1
+                    new_reanalysis = 1
+
+                # If an analysis job is currently running on this post, retain a follow-up refresh
+                # without creating a second active job.
+                conn.execute(
+                    """
+                    UPDATE analysis_jobs
+                    SET followup_requested = 1, updated_at = ?
+                    WHERE post_id = ? AND status = 'running'
+                    """,
+                    (now, post_id),
+                )
 
             conn.execute(
                 """
@@ -1127,6 +1343,10 @@ class Database:
                     media_urls_json = ?,
                     media_type = ?,
                     raw_captured_json = ?,
+                    previous_analysis_json = COALESCE(?, previous_analysis_json),
+                    evidence_revision = ?,
+                    analysis_stale = ?,
+                    reanalysis_in_progress = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -1141,12 +1361,18 @@ class Database:
                     _json_dumps(merged_media),
                     merged_media_type,
                     _json_dumps(merged_raw),
+                    snapshot_json,
+                    new_ev_rev,
+                    new_stale,
+                    new_reanalysis,
                     now,
                     post_id,
                 ),
             )
             row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
-            return self.row_to_post_dict(row), False
+            out = self.row_to_post_dict(row)
+            out["evidence_changed"] = bool(evidence_changed)
+            return out, False
 
     def get_post(self, post_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
@@ -1359,10 +1585,15 @@ class Database:
                 (post_id,),
             ).fetchone()
             if existing:
-                if existing["status"] in ("queued", "retry_wait") and job_type == "reanalyze":
+                if existing["status"] in ("queued", "retry_wait") and job_type in ("reanalyze", "reanalysis"):
                     conn.execute(
                         "UPDATE analysis_jobs SET job_type = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
                         (job_type, now, now, existing["id"]),
+                    )
+                elif existing["status"] == "running" and job_type in ("reanalyze", "reanalysis"):
+                    conn.execute(
+                        "UPDATE analysis_jobs SET followup_requested = 1, updated_at = ? WHERE id = ?",
+                        (now, existing["id"]),
                     )
                 return int(existing["id"])
             try:
@@ -1729,6 +1960,18 @@ class Database:
         now = utc_now_iso()
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            pre = conn.execute(
+                """
+                SELECT j.post_id, j.max_attempts, COALESCE(j.followup_requested, 0) AS followup_requested,
+                       COALESCE(p.evidence_revision, 1) AS evidence_revision,
+                       COALESCE(p.analysis_evidence_revision, 0) AS analysis_evidence_revision,
+                       COALESCE(p.analysis_stale, 0) AS analysis_stale
+                FROM analysis_jobs j
+                LEFT JOIN posts p ON p.id = j.post_id
+                WHERE j.id = ?
+                """,
+                (job_id,),
+            ).fetchone()
             cur = conn.execute(
                 """
                 UPDATE analysis_jobs
@@ -1736,6 +1979,7 @@ class Database:
                     last_error = NULL,
                     deferred_reason = NULL,
                     last_error_category = NULL,
+                    followup_requested = 0,
                     worker_id = NULL,
                     claim_token = NULL,
                     lease_expires_at = NULL,
@@ -1749,7 +1993,28 @@ class Database:
                 """,
                 (now, job_id, claim_token, claim_token, claim_generation, claim_generation, now),
             )
-            return cur.rowcount > 0
+            if cur.rowcount == 0:
+                return False
+            if pre is not None:
+                needs_followup = bool(
+                    int(pre["followup_requested"] or 0) == 1
+                    or (int(pre["analysis_stale"] or 0) == 1 and int(pre["evidence_revision"] or 1) > int(pre["analysis_evidence_revision"] or 0))
+                )
+                if needs_followup:
+                    existing_active = conn.execute(
+                        "SELECT id FROM analysis_jobs WHERE post_id = ? AND status IN ('queued', 'retry_wait', 'running') LIMIT 1",
+                        (pre["post_id"],),
+                    ).fetchone()
+                    if existing_active is None:
+                        conn.execute(
+                            """
+                            INSERT INTO analysis_jobs (
+                                post_id, job_type, status, attempts, max_attempts, next_run_at, payload_json, created_at, updated_at
+                            ) VALUES (?, 'reanalyze', 'queued', 0, ?, ?, '{}', ?, ?)
+                            """,
+                            (pre["post_id"], int(pre["max_attempts"] or 5), now, now, now),
+                        )
+            return True
 
     def reschedule_job(
         self,
@@ -1766,6 +2031,14 @@ class Database:
         now = utc_now_iso()
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            pre = conn.execute(
+                """
+                SELECT j.post_id, j.max_attempts, COALESCE(j.followup_requested, 0) AS followup_requested
+                FROM analysis_jobs j
+                WHERE j.id = ?
+                """,
+                (job_id,),
+            ).fetchone()
             if is_quota_deferral:
                 cur = conn.execute(
                     """
@@ -1813,6 +2086,7 @@ class Database:
                     last_error_category = ?,
                     next_run_at = ?,
                     last_error = ?,
+                    followup_requested = CASE WHEN ? = 'failed' THEN 0 ELSE COALESCE(followup_requested, 0) END,
                     worker_id = NULL,
                     claim_token = NULL,
                     lease_expires_at = NULL,
@@ -1829,6 +2103,7 @@ class Database:
                     error_category,
                     next_run_at,
                     error_msg,
+                    new_status,
                     now,
                     job_id,
                     claim_token,
@@ -1838,7 +2113,23 @@ class Database:
                     now,
                 ),
             )
-            return cur.rowcount > 0
+            if cur.rowcount == 0:
+                return False
+            if failed_permanently and pre is not None and int(pre["followup_requested"] or 0) == 1:
+                existing_active = conn.execute(
+                    "SELECT id FROM analysis_jobs WHERE post_id = ? AND status IN ('queued', 'retry_wait', 'running') LIMIT 1",
+                    (pre["post_id"],),
+                ).fetchone()
+                if existing_active is None:
+                    conn.execute(
+                        """
+                        INSERT INTO analysis_jobs (
+                            post_id, job_type, status, attempts, max_attempts, next_run_at, payload_json, created_at, updated_at
+                        ) VALUES (?, 'reanalyze', 'queued', 0, ?, ?, '{}', ?, ?)
+                        """,
+                        (pre["post_id"], int(pre["max_attempts"] or 5), now, now, now),
+                    )
+            return True
 
     def queue_depth(self) -> int:
         with self.connect() as conn:
@@ -3126,6 +3417,25 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    @staticmethod
+    def _build_analysis_snapshot_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "status": row["status"],
+            "ai_summary": row["ai_summary"],
+            "about": row["about"],
+            "tags": _json_loads(row["tags_json"], []),
+            "content_type": row["content_type"],
+            "why_saved": row["why_saved"],
+            "claims": _json_loads(row["claims_json"], []),
+            "fact_check_results": _json_loads(row["fact_check_json"], []),
+            "fact_check_status": row["fact_check_status"],
+            "signals_mismatch": bool(row["signals_mismatch"]),
+            "signals_mismatch_reason": row["signals_mismatch_reason"],
+            "confidence": row["confidence"],
+            "suggested_collection": row["suggested_collection"],
+            "analyzed_at": row["analyzed_at"],
+        }
+
     def _begin_reanalysis_snapshot_conn(
         self,
         conn: sqlite3.Connection,
@@ -3143,23 +3453,7 @@ class Database:
         )
         snapshot_json = row["previous_analysis_json"]
         if has_prior and not snapshot_json:
-            snapshot = {
-                "status": row["status"],
-                "ai_summary": row["ai_summary"],
-                "about": row["about"],
-                "tags": _json_loads(row["tags_json"], []),
-                "content_type": row["content_type"],
-                "why_saved": row["why_saved"],
-                "claims": _json_loads(row["claims_json"], []),
-                "fact_check_results": _json_loads(row["fact_check_json"], []),
-                "fact_check_status": row["fact_check_status"],
-                "signals_mismatch": bool(row["signals_mismatch"]),
-                "signals_mismatch_reason": row["signals_mismatch_reason"],
-                "confidence": row["confidence"],
-                "suggested_collection": row["suggested_collection"],
-                "analyzed_at": row["analyzed_at"],
-            }
-            snapshot_json = _json_dumps(snapshot)
+            snapshot_json = _json_dumps(self._build_analysis_snapshot_dict(row))
 
         conn.execute(
             """
@@ -3198,11 +3492,13 @@ class Database:
         analysis_fields: dict[str, Any],
         *,
         expected_edit_revision: int | None = None,
+        expected_evidence_revision: int | None = None,
         job_lease: JobLeaseContext | dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, bool]:
         """
         Atomically publishes analysis outputs while NEVER overwriting user-owned fields
-        (`user_note`, `user_reason`, `user_tags_json`, `final_collection`, `move_confirmed`, `moved_at`).
+        (`user_note`, `user_reason`, `user_tags_json`, `final_collection`, `move_confirmed`, `moved_at`),
+        and preventing outdated analysis from presenting as current when evidence changed mid-run.
         Returns (updated_post, user_edited_concurrently).
         """
         user_owned_keys = {
@@ -3214,6 +3510,9 @@ class Database:
             "move_confirmed",
             "moved_at",
             "edit_revision",
+            "evidence_revision",
+            "analysis_evidence_revision",
+            "analysis_stale",
         }
         json_map = {
             "media_paths": "media_paths_json",
@@ -3227,23 +3526,73 @@ class Database:
         }
         now = utc_now_iso()
         with self.connect() as conn:
-            if job_lease is not None:
-                conn.execute("BEGIN IMMEDIATE")
-                if not self._verify_job_lease_conn(conn, job_lease, now_iso=now):
-                    raise StaleLeaseError(f"Stale or expired lease blocked publish_analysis_atomically for post {post_id}")
-            row = conn.execute("SELECT edit_revision FROM posts WHERE id = ?", (post_id,)).fetchone()
+            conn.execute("BEGIN IMMEDIATE")
+            if job_lease is not None and not self._verify_job_lease_conn(conn, job_lease, now_iso=now):
+                raise StaleLeaseError(f"Stale or expired lease blocked publish_analysis_atomically for post {post_id}")
+            row = conn.execute(
+                """
+                SELECT edit_revision, COALESCE(evidence_revision, 1) AS evidence_revision,
+                       previous_analysis_json, status, ai_summary, analyzed_at
+                FROM posts WHERE id = ?
+                """,
+                (post_id,),
+            ).fetchone()
             if not row:
                 return None, False
             current_rev = int(row["edit_revision"] or 0)
             concurrent_edit = expected_edit_revision is not None and current_rev != expected_edit_revision
+            current_ev_rev = int(row["evidence_revision"] or 1)
+            stale_evidence_mid_run = expected_evidence_revision is not None and current_ev_rev > expected_evidence_revision
 
+            if stale_evidence_mid_run:
+                # Material evidence changed while this run was executing: do NOT mark analysis current!
+                # Preserve prior valid analysis if one existed, or keep non-current status with analysis_stale=1,
+                # and ensure the active job flags follow-up refresh.
+                conn.execute(
+                    """
+                    UPDATE analysis_jobs
+                    SET followup_requested = 1, updated_at = ?
+                    WHERE post_id = ? AND status = 'running'
+                    """,
+                    (now, post_id),
+                )
+                has_prior = bool(row["previous_analysis_json"]) or (
+                    row["status"] in ("analyzed", "needs_review") and bool(row["ai_summary"]) and bool(row["analyzed_at"])
+                )
+                non_current_status = row["status"] if has_prior else "pending_analysis"
+                conn.execute(
+                    """
+                    UPDATE posts
+                    SET analysis_evidence_revision = ?,
+                        analysis_stale = 1,
+                        reanalysis_in_progress = 1,
+                        reanalysis_last_error = NULL,
+                        status = ?,
+                        analysis_progress_json = COALESCE(?, analysis_progress_json),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        int(expected_evidence_revision),
+                        non_current_status,
+                        _json_dumps(analysis_fields["analysis_progress"]) if "analysis_progress" in analysis_fields else None,
+                        now,
+                        post_id,
+                    ),
+                )
+                updated = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+                return (self.row_to_post_dict(updated) if updated else None), concurrent_edit
+
+            analyzed_rev = int(expected_evidence_revision) if expected_evidence_revision is not None else current_ev_rev
             assignments: list[str] = [
                 "previous_analysis_json = NULL",
                 "reanalysis_in_progress = 0",
                 "reanalysis_last_error = NULL",
                 "last_error = NULL",
+                "analysis_stale = 0",
+                "analysis_evidence_revision = ?",
             ]
-            values: list[Any] = []
+            values: list[Any] = [analyzed_rev]
             for k, v in analysis_fields.items():
                 if k in user_owned_keys:
                     continue

@@ -135,6 +135,7 @@ def run_post_analysis(
             raise ValueError(f"Post {post_id} not found")
 
         expected_edit_revision = int(post.get("edit_revision") or 0)
+        expected_evidence_revision = int(post.get("evidence_revision") or 1)
         has_prior = bool(post.get("previous_analysis")) or (
             post.get("status") in ("analyzed", "needs_review")
             and bool(post.get("ai_summary"))
@@ -171,6 +172,7 @@ def run_post_analysis(
                 embedding_updater_fn=embedding_updater_fn,
                 force_full_reanalysis=force_full_reanalysis,
                 expected_edit_revision=expected_edit_revision,
+                expected_evidence_revision=expected_evidence_revision,
                 job_lease=active_lease,
                 log=log,
             )
@@ -630,6 +632,7 @@ def _run_pipeline_stages(
     embedding_updater_fn: Callable[[dict[str, Any]], None] | None = None,
     force_full_reanalysis: bool = False,
     expected_edit_revision: int = 0,
+    expected_evidence_revision: int = 1,
     job_lease: JobLeaseContext | None = None,
     log: Any = None,
 ) -> dict[str, Any]:
@@ -1201,10 +1204,19 @@ def _run_pipeline_stages(
             "analyzed_at": now,
         },
         expected_edit_revision=expected_edit_revision,
+        expected_evidence_revision=expected_evidence_revision,
         job_lease=job_lease,
     )
 
-    if updated:
+    if updated and updated.get("analysis_stale"):
+        tracker.finish_stage(
+            "finalize",
+            "partial",
+            "Material evidence changed during active run; analysis marked stale and queued for refresh.",
+        )
+        final_progress = tracker.complete_pipeline("stale_refresh_needed")
+        updated = db.get_post(post_id) or updated
+    elif updated:
         emb_in_fp = fingerprint_data(
             {
                 "summary": updated.get("ai_summary"),

@@ -3,7 +3,27 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def normalize_completeness_flag(value: Any) -> bool | None:
+    """
+    Strictly parses capture completeness flags without treating arbitrary non-empty strings
+    or coerced truthy values (e.g. 'yes', '1', 123, {}) as True.
+    Returns True, False, or None (unknown/invalid).
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm == "true":
+            return True
+        if norm == "false":
+            return False
+        return None
+    return None
 
 
 PostStatus = Literal[
@@ -56,7 +76,15 @@ class PostCaptureRequest(BaseModel):
     existing_collections: list[str] = Field(default_factory=list)
     source: str = "saved_tab"  # saved_tab | save_click | fixture | manual
     capture_complete: bool | None = None
+    media_complete: bool | None = None
+    caption_complete: bool | None = None
+    comments_complete: bool | None = None
     raw_captured: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("capture_complete", "media_complete", "caption_complete", "comments_complete", mode="before")
+    @classmethod
+    def _validate_completeness_flags(cls, value: Any) -> bool | None:
+        return normalize_completeness_flag(value)
 
 
 class FactCheckSource(BaseModel):
@@ -157,6 +185,10 @@ class PostResponse(BaseModel):
     reanalysis_last_error: str | None = None
     previous_analysis: dict[str, Any] | None = None
     edit_revision: int = 0
+    evidence_revision: int = 1
+    analysis_evidence_revision: int = 0
+    analysis_stale: bool = False
+    evidence_changed: bool = False
     unavailable_layers: list[str] = Field(default_factory=list)
     analysis_progress: AnalysisProgressModel | dict[str, Any] | None = None
     created_at: str
