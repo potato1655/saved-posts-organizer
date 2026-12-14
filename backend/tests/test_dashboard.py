@@ -1283,3 +1283,28 @@ vm.runInNewContext(code, context);
     )
     assert proc.returncode == 0, f"Handoff JS test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
 
+
+def test_worker_disabled_allows_dashboard_and_capture_without_dispatch(tmp_path: Path) -> None:
+    """Containment test: ENABLE_BACKGROUND_WORKER=false serves dashboard & captures without dispatching LLM jobs."""
+    settings = Settings(
+        _env_file=None,
+        db_path=str(tmp_path / "paused.db"),
+        media_cache_dir=str(tmp_path / "mc"),
+        debug_output_dir=str(tmp_path / "do"),
+        llm_provider="gemini",
+        gemini_api_key="AIzaSyDummyKeyForPausedContainment",
+        enable_background_worker=False,
+        api_token="paused-tok",
+    )
+    app = create_app(settings)
+    with TestClient(app, headers={"Authorization": "Bearer paused-tok"}) as client:
+        assert app.state.worker._thread is None
+        post_id = _capture_sample(client, "https://www.instagram.com/p/PAUSED1/", caption="Captured while paused")
+        summary = client.get("/dashboard/api/summary").json()
+        assert summary["post_counts"]["pending_analysis"] == 1
+        assert summary["job_counts"]["queued"] == 1
+        assert summary["job_counts"]["running"] == 0
+        detail = client.get(f"/dashboard/api/posts/{post_id}").json()
+        assert detail["status"] == "pending_analysis"
+        assert detail["llm_usage"]["mode_label"] == "Pending / Not called"
+
