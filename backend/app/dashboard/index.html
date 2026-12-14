@@ -67,6 +67,23 @@
         <section id="view-overview" class="view-section is-active" aria-label="Overview">
           <div id="overview-loading" class="loading-bar" hidden>Loading overview metrics…</div>
 
+          <section class="card worker-control-card" aria-label="Analysis Processing Controls">
+            <div class="worker-control-row">
+              <div class="worker-control-status">
+                <span class="kv-key">Processing State</span>
+                <div class="worker-control-headline">
+                  <span id="processing-state-pill" class="status-pill status-neutral">Checking…</span>
+                  <span id="processing-state-detail" class="muted-meta"></span>
+                </div>
+              </div>
+              <div class="worker-control-actions">
+                <button type="button" id="worker-pause-btn" class="btn btn-secondary">Pause Analysis</button>
+                <button type="button" id="worker-resume-btn" class="btn btn-primary" hidden>Resume Analysis</button>
+                <button type="button" id="clear-suspension-btn" class="btn btn-ghost" hidden>Clear Suspension</button>
+              </div>
+            </div>
+          </section>
+
           <div class="metrics-grid" id="overview-post-cards">
             <article class="metric-card">
               <span class="metric-label">Total Captured</span>
@@ -302,9 +319,10 @@
             <section class="card pipeline-card">
               <div class="card-header">
                 <h2>Persisted Analysis Pipeline Map</h2>
-                <span class="muted-meta">Stage execution telemetry (reusable checkpoints planned in Phase 2B.1)</span>
+                <span class="muted-meta">Stage execution telemetry &amp; persistent reusable checkpoints</span>
               </div>
               <div id="inspector-pipeline-map"></div>
+              <div id="inspector-checkpoints-strip" class="checkpoints-strip"></div>
             </section>
 
             <div class="two-col-grid">

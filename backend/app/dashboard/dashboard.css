@@ -852,6 +852,54 @@ code {
   border: 1px solid var(--border);
 }
 
+.worker-control-card {
+  margin-bottom: 16px;
+}
+
+.worker-control-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.worker-control-status {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.worker-control-headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.worker-control-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.checkpoints-strip {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.checkpoint-chip {
+  font-size: 11px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
 @media (max-width: 1024px) {
   .three-col-grid {
     grid-template-columns: 1fr;

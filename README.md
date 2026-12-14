@@ -94,6 +94,17 @@ cd backend
 ..\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8765 --reload
 ```
 
+**Safe capture-only startup (without automatic AI dispatches):**
+
+If you want to capture new Instagram posts, browse the dashboard, edit notes, and inspect dry-run recovery telemetry without consuming Gemini quota:
+- Either set `ENABLE_BACKGROUND_WORKER=false` in `.env` (hard override regardless of persisted pause/resume state) and start uvicorn normally, **OR** click **Pause Analysis** inside `http://127.0.0.1:8765/dashboard` (persisted across restarts in `worker_control_state`).
+- Inspect queued, interrupted, and recoverable failed jobs safely without mutating your database using:
+
+```powershell
+cd backend
+..\.venv\Scripts\python.exe scripts\recover_jobs.py
+```
+
 Verify health and open the local dashboard:
 - Open `http://127.0.0.1:8765/health` (or `http://127.0.0.1:8765/docs` for OpenAPI Swagger UI).
 - **Recommended automatic dashboard login:** After saving your token once in the Chrome extension popup, click **Open Dashboard** inside the extension popup. The extension exchanges a single-use 60-second bootstrap token via an internal POST handoff for an `HttpOnly`, `SameSite=Lax`, `Path=/dashboard` session cookie (with CSRF protection on mutations), opening `http://127.0.0.1:8765/dashboard` already signed in without copying the token or placing credentials in URLs or browser history.
@@ -144,7 +155,7 @@ See [TESTING.md](TESTING.md) for milestone verification instructions and [docs/K
 | --- | --- | --- |
 | **Phase 1 / 1.1 / 1.2** | Bearer local API auth, restricted CORS, `x-goog-api-key` Gemini header, SSRF + `PinnedHTTPTransport` connection IP pinning, fail-closed CDN allowlist, `LOCAL_ONLY_MODE` loopback enforcement & cached media reuse, `blob:` Reel metadata preservation & thumbnail-only layer flags | Implemented & automated-tested |
 | **Phase 2A / 2B.0** | Local web dashboard (`http://127.0.0.1:8765/dashboard`), extension-triggered `HttpOnly` cookie session bootstrap + CSRF-protected mutations, Gemini-first default provider (`LLM_PROVIDER=gemini`, `OLLAMA_FALLBACK_ENABLED=false`), 10-stage persisted pipeline progress (`analysis_progress_json`), sanitized `provider_call_events` ledger, honest 4-part quota/cooldown telemetry, and GitHub Actions CI | Implemented & automated-tested *(live interactive Chrome walkthrough pending)* |
-| **Phase 2B.1** | Durable Pause/Resume Analysis controls, capture-only operation (`ENABLE_BACKGROUND_WORKER=false`), safe lease-based interrupted-job recovery, controlled recovery of provider-exhausted failed jobs, durable per-stage checkpoints, evidence-provenance richness merges, content-hashed media identity, and atomic publish preserving concurrent user edits | **Next planned sub-phase (awaiting approval)** |
+| **Phase 2B.1** | Durable Pause/Resume Analysis controls, `ENABLE_BACKGROUND_WORKER=false` hard capture-only override, Gemini `RetryInfo`/`QuotaFailure` error classification & persistent provider/model failure containment without burning retries, durable worker leases & dry-run stale-lease recovery (`scripts/recover_jobs.py`), duplicate active-job prevention, decoupled stage checkpoints (`media_retrieval`, `video_frames`, `audio_extraction`, `ocr`, `audio_analysis`, `vision`, `reconcile`, `collection`, `factcheck`, `embedding`), content-addressed `media_assets` hashing, provenance-aware merge rules, and atomic publish preserving previous analysis & concurrent user edits | **Implemented & automated-tested** |
 | **Phase 2B.2** | Gemini-first multi-model pool (`GEMINI_MODEL` + free-tier candidates), official model-list capability discovery, provider-level circuit breaker, model-level cooldowns & `RetryInfo.retryDelay` parsing, project-wide vs. model-specific quota handling, proactive RPM/TPM/RPD headroom, separating quota deferrals from ordinary failures, stopping repeated processing of unrelated posts during active restrictions, and expanded dashboard resource/pause visibility | **Planned (not yet implemented)** |
 | **Phase 2B.3** | Bounded-memory streaming video decoding, adaptive scene/text frame selection, temporal sequence context across frames/OCR/transcripts, and optional privacy-gated native Gemini video understanding + dashboard evidence/cache reuse inspector | **Planned (not yet implemented)** |
 | **Phase 2C** | First-class **X (Twitter)** capture adapter (isolated selectors, user-visible bookmarks without auto-scrolling or password storage, canonical platform post IDs, quotes/articles/media/GIFs/videos via hardened media cache, X fixtures/tests) & XSaved-inspired platform-neutral organizer enhancements (Inbox/Unfiled view, keyword & exact-phrase search, multi-folder tags, cross-platform filters, export/backup, undo) | **Planned (not yet implemented)** |

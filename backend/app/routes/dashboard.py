@@ -24,6 +24,7 @@ from app.auth import (
     require_dashboard_auth_mutating,
 )
 from app.budget import get_budget_status
+from app.queue import get_effective_processing_state
 from app.pipeline.media import (
     IMAGE_EXTENSIONS,
     MediaSecurityError,
@@ -397,6 +398,7 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
     recent_completed_jobs, _ = db.list_jobs_paginated(status="completed", limit=5, offset=0)
     recent_failures = db.list_recent_failures(limit=5)
     provider_obs = db.get_provider_observability(recent_limit=20)
+    processing = get_effective_processing_state(db, settings)
     has_configured_limits = any(
         val is not None
         for val in (settings.gemini_rpm_limit, settings.gemini_tpm_limit, settings.gemini_rpd_limit)
@@ -406,6 +408,7 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
         "post_counts": counts["posts"],
         "platform_counts": counts.get("platforms", {}),
         "job_counts": counts["jobs"],
+        "processing": processing,
         "budget": {
             "monthly_requests_used": budget.monthly_requests_used,
             "monthly_request_budget": budget.monthly_request_budget,
@@ -433,6 +436,8 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
             "ollama_text_model": settings.ollama_text_model if settings.ollama_enabled else None,
             "local_only_mode": settings.local_only_mode,
             "debug_mode": settings.debug_mode,
+            "enable_background_worker": settings.enable_background_worker,
+            "processing_state": processing["state"],
         },
         "providers": {
             "configured": {
@@ -458,6 +463,7 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
             "last_success": provider_obs["last_success"],
             "latest_error": provider_obs["latest_error"],
             "active_cooldowns": provider_obs["active_cooldowns"],
+            "suspensions": processing["active_suspensions"],
             "recent_events": provider_obs["recent_events"],
         },
         "recent_completed_jobs": recent_completed_jobs,
@@ -516,9 +522,22 @@ def dashboard_post_detail(post_id: str, request: Request) -> dict[str, Any]:
 
     cache_root = settings.resolve_path(settings.media_cache_dir)
     evidence = _build_media_evidence(cache_root, post)
-    jobs, _ = db.list_jobs_paginated(limit=100, offset=0)
-    post_jobs = [j for j in jobs if j["post_id"] == post_id]
+    post_jobs = db.get_post_jobs(post_id, limit=20)
     llm_map = db.summarize_post_llm_usage([post_id])
+    checkpoints = db.get_stage_checkpoints(post_id)
+    checkpoint_summary = [
+        {
+            "stage_key": k,
+            "status": v["status"],
+            "provider": v.get("provider"),
+            "model": v.get("model"),
+            "algorithm_version": v.get("algorithm_version"),
+            "input_fingerprint": str(v.get("input_fingerprint") or "")[:12],
+            "config_fingerprint": str(v.get("config_fingerprint") or "")[:12],
+            "updated_at": v.get("updated_at"),
+        }
+        for k, v in checkpoints.items()
+    ]
 
     detail = dict(post)
     detail.pop("embedding", None)
@@ -528,12 +547,15 @@ def dashboard_post_detail(post_id: str, request: Request) -> dict[str, Any]:
     detail["jobs"] = post_jobs
     detail["llm_usage"] = _resolve_post_llm_usage(post, llm_map.get(post_id))
     detail["provider_events"] = db.get_post_provider_events(post_id, limit=30)
+    detail["stage_checkpoints"] = checkpoint_summary
+    detail["media_assets"] = db.list_media_assets(post_id)
     return detail
 
 
 @api_router.post("/posts/{post_id}/reanalyze", dependencies=[Depends(require_dashboard_auth_mutating)])
 def dashboard_reanalyze_post(post_id: str, request: Request) -> dict[str, Any]:
     db = request.app.state.db
+    settings = request.app.state.settings
     existing = db.get_post(post_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Post not found")
@@ -542,16 +564,15 @@ def dashboard_reanalyze_post(post_id: str, request: Request) -> dict[str, Any]:
         captured_at=existing.get("created_at"),
         capture_detail="Re-analysis queued from local dashboard.",
     )
-    updated = db.update_post_fields(
-        post_id,
-        {
-            "status": "pending_analysis",
-            "last_error": None,
-            "analysis_progress": queued_progress,
-        },
-    )
-    job_id = db.enqueue_job(post_id, job_type="reanalysis")
-    return {"ok": True, "post_id": post_id, "job_id": job_id, "status": (updated or existing)["status"]}
+    updated = db.begin_reanalysis_snapshot(post_id, progress=queued_progress)
+    job_id = db.enqueue_job(post_id, job_type="reanalysis", max_attempts=settings.queue_max_retries)
+    return {
+        "ok": True,
+        "post_id": post_id,
+        "job_id": job_id,
+        "status": (updated or existing)["status"],
+        "reanalysis_in_progress": bool((updated or existing).get("reanalysis_in_progress")),
+    }
 
 
 @api_router.get("/posts/{post_id}/thumbnail")
@@ -581,9 +602,69 @@ def dashboard_jobs(
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
     return {
         "counts": counts,
+        "processing": get_effective_processing_state(db, request.app.state.settings),
         "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
         "total_pages": total_pages,
     }
+
+
+@api_router.get("/worker/state")
+def dashboard_worker_state(request: Request) -> dict[str, Any]:
+    db = request.app.state.db
+    settings = request.app.state.settings
+    return get_effective_processing_state(db, settings)
+
+
+@api_router.post("/worker/pause", dependencies=[Depends(require_dashboard_auth_mutating)])
+async def dashboard_worker_pause(request: Request) -> dict[str, Any]:
+    reason = "Paused by user from dashboard"
+    try:
+        raw_body = await request.body()
+        if raw_body:
+            parsed = json.loads(raw_body.decode("utf-8"))
+            if isinstance(parsed, dict) and parsed.get("reason"):
+                reason = str(parsed["reason"]).strip()[:200] or reason
+    except ValueError:
+        pass
+    db = request.app.state.db
+    settings = request.app.state.settings
+    db.set_analysis_paused(True, reason=reason)
+    return {
+        "ok": True,
+        "processing": get_effective_processing_state(db, settings),
+    }
+
+
+@api_router.post("/worker/resume", dependencies=[Depends(require_dashboard_auth_mutating)])
+def dashboard_worker_resume(request: Request) -> dict[str, Any]:
+    db = request.app.state.db
+    settings = request.app.state.settings
+    db.set_analysis_paused(False)
+    return {
+        "ok": True,
+        "processing": get_effective_processing_state(db, settings),
+    }
+
+
+@api_router.post("/providers/{provider}/clear-suspension", dependencies=[Depends(require_dashboard_auth_mutating)])
+def dashboard_clear_provider_suspension(provider: str, request: Request) -> dict[str, Any]:
+    clean_provider = provider.strip().lower()
+    if clean_provider not in ("gemini", "ollama", "mock"):
+        raise HTTPException(status_code=400, detail="Unsupported provider identifier")
+    db = request.app.state.db
+    settings = request.app.state.settings
+    cleared = db.clear_provider_suspension(clean_provider)
+    return {
+        "ok": True,
+        "cleared": cleared,
+        "processing": get_effective_processing_state(db, settings),
+    }
+
+
+@api_router.get("/recovery/dry-run")
+def dashboard_recovery_dry_run(request: Request) -> dict[str, Any]:
+    db = request.app.state.db
+    return db.get_recovery_dry_run_report()

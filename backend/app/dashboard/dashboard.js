@@ -267,8 +267,71 @@
       });
     }
 
+    function renderProcessingControls(processing, sys) {
+      const proc = processing || {};
+      const statePill = $("processing-state-pill");
+      const detailEl = $("processing-state-detail");
+      const pauseBtn = $("worker-pause-btn");
+      const resumeBtn = $("worker-resume-btn");
+      const clearBtn = $("clear-suspension-btn");
+
+      const pState = proc.state || "normal";
+      if (statePill) {
+        if (pState === "normal") {
+          statePill.className = "status-pill status-ok";
+          statePill.textContent = proc.label || "Running Normally";
+        } else if (pState === "manually_paused") {
+          statePill.className = "status-pill status-warn";
+          statePill.textContent = proc.label || "Analysis Paused";
+        } else if (pState === "provider_suspended") {
+          statePill.className = "status-pill status-danger";
+          statePill.textContent = proc.label || "Provider Suspended";
+        } else {
+          statePill.className = "status-pill status-neutral";
+          statePill.textContent = proc.label || "Worker Disabled";
+        }
+      }
+
+      if (detailEl) {
+        const parts = [];
+        if (proc.reason) parts.push(proc.reason);
+        if (proc.blocking_suspension) {
+          const s = proc.blocking_suspension;
+          if (s.requires_manual_action) {
+            parts.push("Manual action required before retry");
+          } else if (s.suspended_until) {
+            parts.push(`Earliest retry: ${Utils.formatTimestamp(s.suspended_until)}`);
+          }
+        }
+        if (proc.hard_override && proc.manual_paused) {
+          parts.push("(Persisted manual pause also set)");
+        }
+        detailEl.textContent = parts.join(" • ") || "Background worker eligible to process queued jobs.";
+      }
+
+      const isManualPaused = Boolean(proc.manual_paused);
+      if (pauseBtn) {
+        pauseBtn.hidden = isManualPaused;
+      }
+      if (resumeBtn) {
+        resumeBtn.hidden = !isManualPaused;
+        resumeBtn.disabled = false;
+        resumeBtn.title = proc.hard_override
+          ? "Clears persisted pause; ENABLE_BACKGROUND_WORKER=false still prevents dispatch"
+          : "";
+      }
+      if (clearBtn) {
+        const blocking = proc.blocking_suspension || null;
+        clearBtn.hidden = !blocking;
+        if (blocking) {
+          clearBtn.setAttribute("data-provider", blocking.provider || "gemini");
+        }
+      }
+    }
+
     function renderOverview(summary) {
       state.latestSummary = summary;
+      renderProcessingControls(summary.processing || {}, summary.system || {});
       const counts = summary.post_counts || {};
       const cardsRoot = $("overview-post-cards");
       if (cardsRoot) {
@@ -284,6 +347,9 @@
         ["Queued Jobs", jobCounts.queued ?? 0],
         ["Running Jobs", jobCounts.running ?? 0],
         ["Retry Waiting", jobCounts.retry_wait ?? 0],
+        ["Deferred (Quota)", jobCounts.deferred ?? 0],
+        ["Interrupted Leases", jobCounts.stale_running ?? 0],
+        ["Recoverable Failures", jobCounts.recoverable_failed ?? 0],
         ["Completed Jobs", jobCounts.completed ?? 0],
         ["Permanently Failed", jobCounts.failed ?? 0],
       ]);
@@ -297,6 +363,7 @@
 
       renderKvGrid($("system-runtime-grid"), [
         ["Active Provider Mode", sys.provider_mode || "gemini"],
+        ["Background Worker ENV", sys.enable_background_worker === false ? "Disabled Override" : "Enabled"],
         ["Local-Only Mode", sys.local_only_mode ? "Enabled (Offline)" : "Disabled"],
         ["Debug Mode", sys.debug_mode ? "Enabled" : "Disabled"],
         ["Gemini Configured", sys.gemini_configured ? sys.gemini_model : "No"],
@@ -893,7 +960,10 @@
 
       const counts = data.counts || {};
       if (strip) {
-        strip.textContent = `Queued: ${counts.queued ?? 0} • Running: ${counts.running ?? 0} • Retry wait: ${counts.retry_wait ?? 0} • Failed: ${counts.failed ?? 0} • Completed: ${counts.completed ?? 0}`;
+        strip.textContent =
+          `Queued: ${counts.queued ?? 0} • Running: ${counts.running ?? 0} • Retry wait: ${counts.retry_wait ?? 0} ` +
+          `(Deferred: ${counts.deferred ?? 0}) • Interrupted: ${counts.stale_running ?? 0} • ` +
+          `Failed: ${counts.failed ?? 0} (Recoverable: ${counts.recoverable_failed ?? 0}) • Completed: ${counts.completed ?? 0}`;
       }
 
       if (!container) return;
@@ -977,7 +1047,9 @@
                   }),
                 ],
               }),
-              Utils.createEl(doc, "td", { text: `${job.attempts} / ${job.max_attempts}` }),
+              Utils.createEl(doc, "td", {
+                text: `${job.attempts} / ${job.max_attempts} (Def: ${job.deferrals_count ?? 0})`,
+              }),
               Utils.createEl(doc, "td", { text: Utils.formatTimestamp(job.next_run_at) }),
               Utils.createEl(doc, "td", {
                 children: [
@@ -1089,6 +1161,22 @@
       const warningSlot = $("inspector-warning-slot");
       if (warningSlot) {
         warningSlot.textContent = "";
+        if (post.reanalysis_in_progress) {
+          warningSlot.appendChild(
+            Utils.createEl(doc, "div", {
+              className: "banner banner-warn",
+              text: "Re-analysis in progress — previous successful analysis remains preserved until completion.",
+            })
+          );
+        }
+        if (post.reanalysis_last_error) {
+          warningSlot.appendChild(
+            Utils.createEl(doc, "div", {
+              className: "banner banner-danger",
+              text: `Latest Re-analysis Error (previous result preserved): ${post.reanalysis_last_error}`,
+            })
+          );
+        }
         const unavailable = Array.isArray(post.unavailable_layers) ? post.unavailable_layers : [];
         if (unavailable.length) {
           warningSlot.appendChild(
@@ -1111,6 +1199,21 @@
       const pipelineEl = $("inspector-pipeline-map");
       if (pipelineEl) {
         Utils.renderPipelineMap(doc, pipelineEl, post.analysis_progress);
+      }
+
+      const cpStrip = $("inspector-checkpoints-strip");
+      if (cpStrip) {
+        cpStrip.textContent = "";
+        const cps = Array.isArray(post.stage_checkpoints) ? post.stage_checkpoints : [];
+        cps.forEach((cp) => {
+          const prov = cp.provider ? ` [${cp.provider}${cp.model ? `/${cp.model}` : ""}]` : "";
+          cpStrip.appendChild(
+            Utils.createEl(doc, "span", {
+              className: "checkpoint-chip",
+              text: `${cp.stage_key}: ${cp.status}${prov} (#${cp.input_fingerprint || ""})`,
+            })
+          );
+        });
       }
 
       const capturePanel = $("inspector-capture-panel");
@@ -1389,6 +1492,18 @@
       }
     }
 
+    async function handleWorkerAction(path, btnEl) {
+      if (btnEl) btnEl.disabled = true;
+      try {
+        await apiFetchJson(path, { method: "POST", body: JSON.stringify({}) });
+        await refreshAll({ showLoading: false });
+      } catch (err) {
+        setOfflineBanner(true, `Worker control request failed: ${err && err.message ? err.message : "error"}`);
+      } finally {
+        if (btnEl) btnEl.disabled = false;
+      }
+    }
+
     function startPolling() {
       stopPolling();
       if (!hasAuth()) return;
@@ -1574,6 +1689,24 @@
       const reanalyzeBtn = $("inspector-reanalyze-btn");
       if (reanalyzeBtn) {
         reanalyzeBtn.addEventListener("click", handleReanalyzeClick);
+      }
+
+      const pauseBtn = $("worker-pause-btn");
+      if (pauseBtn) {
+        pauseBtn.addEventListener("click", () => handleWorkerAction("/dashboard/api/worker/pause", pauseBtn));
+      }
+
+      const resumeBtn = $("worker-resume-btn");
+      if (resumeBtn) {
+        resumeBtn.addEventListener("click", () => handleWorkerAction("/dashboard/api/worker/resume", resumeBtn));
+      }
+
+      const clearSuspBtn = $("clear-suspension-btn");
+      if (clearSuspBtn) {
+        clearSuspBtn.addEventListener("click", () => {
+          const prov = clearSuspBtn.getAttribute("data-provider") || "gemini";
+          handleWorkerAction(`/dashboard/api/providers/${encodeURIComponent(prov)}/clear-suspension`, clearSuspBtn);
+        });
       }
 
       doc.addEventListener("visibilitychange", () => {
