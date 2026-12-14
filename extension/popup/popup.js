@@ -6,6 +6,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const showFakePreviewEl = document.getElementById('showFakePreview');
   const statusBox = document.getElementById('statusBox');
   const saveBtn = document.getElementById('saveBtn');
+  const openDashboardBtn = document.getElementById('openDashboardBtn');
 
   async function refreshStatus() {
     const settingsResp = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
@@ -47,6 +48,24 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
     await refreshStatus();
   });
+
+  if (openDashboardBtn) {
+    openDashboardBtn.addEventListener('click', async () => {
+      openDashboardBtn.disabled = true;
+      try {
+        const resp = await chrome.runtime.sendMessage({ type: 'OPEN_DASHBOARD' });
+        if (!resp?.ok) {
+          statusBox.textContent = `Open Dashboard failed: ${resp?.error || 'unknown error'}`;
+        } else {
+          window.close();
+        }
+      } catch (err) {
+        statusBox.textContent = `Open Dashboard failed: ${err?.message || String(err)}`;
+      } finally {
+        openDashboardBtn.disabled = false;
+      }
+    });
+  }
 
   await refreshStatus();
 });

@@ -10,6 +10,35 @@ const DEFAULT_SETTINGS = {
   showFakePreviewWhenPending: true
 };
 
+const HANDOFF_STORAGE_KEY = 'pendingDashboardHandoff';
+let memoryHandoff = null;
+
+async function storePendingHandoff(handoff) {
+  memoryHandoff = handoff;
+  if (chrome.storage?.session) {
+    await chrome.storage.session.set({ [HANDOFF_STORAGE_KEY]: handoff });
+  }
+}
+
+async function consumePendingHandoff() {
+  let handoff = memoryHandoff;
+  memoryHandoff = null;
+  if (chrome.storage?.session) {
+    const stored = await chrome.storage.session.get([HANDOFF_STORAGE_KEY]);
+    if (!handoff && stored?.[HANDOFF_STORAGE_KEY]) {
+      handoff = stored[HANDOFF_STORAGE_KEY];
+    }
+    await chrome.storage.session.remove([HANDOFF_STORAGE_KEY]);
+  }
+  if (!handoff || !handoff.bootstrapToken || !handoff.exchangeUrl) {
+    return null;
+  }
+  if (Date.now() > Number(handoff.expiresAt || 0)) {
+    return null;
+  }
+  return handoff;
+}
+
 function todayKey() {
   return new Date().toISOString().slice(0, 10);
 }
@@ -170,6 +199,44 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         case 'GET_STATS': {
           const data = await apiFetch('/stats');
           sendResponse({ ok: true, data });
+          break;
+        }
+        case 'OPEN_DASHBOARD': {
+          if (_sender?.tab) {
+            sendResponse({ ok: false, error: 'OPEN_DASHBOARD is restricted to extension UI pages.' });
+            break;
+          }
+          const settings = await getSettings();
+          if (!settings.hasApiToken) {
+            sendResponse({
+              ok: false,
+              error: 'Local API Token is not configured in extension settings yet.'
+            });
+            break;
+          }
+          const bootstrap = await apiFetch('/dashboard/auth/bootstrap', { method: 'POST' }, true);
+          await storePendingHandoff({
+            bootstrapToken: bootstrap.bootstrap_token,
+            exchangeUrl: `${settings.backendUrl}${bootstrap.exchange_path || '/dashboard/auth/exchange'}`,
+            backendDashboardUrl: `${settings.backendUrl}/dashboard`,
+            expiresAt: Date.now() + Number(bootstrap.expires_in_seconds || 60) * 1000
+          });
+          await chrome.tabs.create({ url: chrome.runtime.getURL('popup/dashboard_handoff.html') });
+          sendResponse({ ok: true });
+          break;
+        }
+        case 'CONSUME_DASHBOARD_HANDOFF': {
+          const expectedUrl = chrome.runtime.getURL('popup/dashboard_handoff.html');
+          if (_sender?.id !== chrome.runtime.id || _sender?.url !== expectedUrl) {
+            sendResponse({ ok: false, error: 'Unauthorized handoff consumer.' });
+            break;
+          }
+          const handoff = await consumePendingHandoff();
+          if (!handoff) {
+            sendResponse({ ok: false, error: 'Dashboard handoff expired or already used.' });
+            break;
+          }
+          sendResponse({ ok: true, data: handoff });
           break;
         }
         default:

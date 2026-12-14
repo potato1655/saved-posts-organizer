@@ -36,6 +36,15 @@
       font-weight: 600;
       cursor: pointer;
     }
+    .btn-secondary {
+      margin-top: 8px;
+      background: #1f2937;
+      border: 1px solid #374151;
+    }
+    .btn-secondary:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
     .status {
       margin-top: 10px;
       padding: 8px;
@@ -69,6 +78,7 @@
     <label for="showFakePreview" style="margin:0;">Show preview while pending analysis</label>
   </div>
   <button id="saveBtn" type="button">Save Settings</button>
+  <button id="openDashboardBtn" class="btn-secondary" type="button">Open Dashboard</button>
 
   <div class="status" id="statusBox">Checking backend...</div>
   <script src="popup.js"></script>
