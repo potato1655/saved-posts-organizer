@@ -92,6 +92,21 @@ class ConfirmMoveRequest(BaseModel):
     confirmed_by_user: bool = False
 
 
+class PipelineStageModel(BaseModel):
+    key: str
+    label: str
+    status: str
+    started_at: str | None = None
+    completed_at: str | None = None
+    detail: str = ""
+
+
+class AnalysisProgressModel(BaseModel):
+    current_stage: str = "queued"
+    updated_at: str | None = None
+    stages: list[PipelineStageModel] = Field(default_factory=list)
+
+
 class PostResponse(BaseModel):
     id: str
     url: str
@@ -131,6 +146,7 @@ class PostResponse(BaseModel):
     status: str = "pending_analysis"
     last_error: str | None = None
     unavailable_layers: list[str] = Field(default_factory=list)
+    analysis_progress: AnalysisProgressModel | dict[str, Any] | None = None
     created_at: str
     updated_at: str
     analyzed_at: str | None = None

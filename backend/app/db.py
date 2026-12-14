@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from app.models import PostCaptureRequest
+from app.pipeline.progress import build_initial_progress, normalize_analysis_progress
 
 
 def utc_now_iso() -> str:
@@ -166,6 +167,10 @@ class Database:
                 conn.execute(
                     "ALTER TABLE posts ADD COLUMN unavailable_layers_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "analysis_progress_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE posts ADD COLUMN analysis_progress_json TEXT NOT NULL DEFAULT '{}'"
+                )
 
     def ping(self) -> bool:
         try:
@@ -181,7 +186,7 @@ class Database:
         if include_history:
             history = self.get_correction_history(post_id)
 
-        return {
+        post_dict = {
             "id": post_id,
             "url": row["url"],
             "platform": row["platform"],
@@ -221,12 +226,15 @@ class Database:
             "status": row["status"],
             "last_error": row["last_error"],
             "unavailable_layers": _json_loads(row["unavailable_layers_json"], []),
+            "analysis_progress": _json_loads(row["analysis_progress_json"], {}),
             "embedding": _json_loads(row["embedding_json"], None),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "analyzed_at": row["analyzed_at"],
             "correction_history": history,
         }
+        post_dict["analysis_progress"] = normalize_analysis_progress(post_dict)
+        return post_dict
 
     def upsert_captured_post(self, payload: PostCaptureRequest) -> tuple[dict[str, Any], bool]:
         """Stores raw post immediately before any analysis. Returns (post_dict, is_new)."""
@@ -248,13 +256,14 @@ class Database:
             existing = conn.execute("SELECT * FROM posts WHERE url = ?", (normalized_url,)).fetchone()
             if existing is None:
                 post_id = str(uuid.uuid4())
+                initial_progress = build_initial_progress(captured_at=now)
                 conn.execute(
                     """
                     INSERT INTO posts (
                         id, url, platform, shortcode, author, caption, hashtags_json,
                         posted_at, top_comments_json, media_urls_json, media_type,
-                        raw_captured_json, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_analysis', ?, ?)
+                        raw_captured_json, analysis_progress_json, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_analysis', ?, ?)
                     """,
                     (
                         post_id,
@@ -269,6 +278,7 @@ class Database:
                         _json_dumps([m.model_dump() if hasattr(m, "model_dump") else m for m in payload.media_urls]),
                         payload.media_type,
                         _json_dumps(raw_dump),
+                        _json_dumps(initial_progress),
                         now,
                         now,
                     ),
@@ -354,6 +364,7 @@ class Database:
             "fact_check_results": "fact_check_json",
             "user_tags": "user_tags_json",
             "unavailable_layers": "unavailable_layers_json",
+            "analysis_progress": "analysis_progress_json",
             "embedding": "embedding_json",
         }
         assignments: list[str] = []
@@ -568,6 +579,224 @@ class Database:
     def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute("SELECT * FROM analysis_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Dashboard Optimized Queries ---
+    def get_dashboard_counts(self) -> dict[str, Any]:
+        post_counts = {
+            "total": 0,
+            "pending_analysis": 0,
+            "analyzing": 0,
+            "analyzed": 0,
+            "needs_review": 0,
+            "failed": 0,
+            "incomplete_media": 0,
+        }
+        job_counts = {
+            "queued": 0,
+            "running": 0,
+            "retry_wait": 0,
+            "completed": 0,
+            "failed": 0,
+            "queue_depth": 0,
+        }
+        with self.connect() as conn:
+            for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM posts GROUP BY status").fetchall():
+                cnt = int(r["cnt"])
+                post_counts["total"] += cnt
+                st = r["status"]
+                if st in post_counts:
+                    post_counts[st] = cnt
+            inc = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM posts WHERE unavailable_layers_json != '[]'"
+            ).fetchone()
+            post_counts["incomplete_media"] = int(inc["cnt"]) if inc else 0
+
+            for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM analysis_jobs GROUP BY status").fetchall():
+                st = r["status"]
+                cnt = int(r["cnt"])
+                if st in job_counts:
+                    job_counts[st] = cnt
+            job_counts["queue_depth"] = job_counts["queued"] + job_counts["running"] + job_counts["retry_wait"]
+        return {"posts": post_counts, "jobs": job_counts}
+
+    def list_post_summaries(
+        self,
+        *,
+        status: str | None = None,
+        query: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_parts: list[str] = []
+        params: list[Any] = []
+
+        if status and status != "all":
+            if status == "incomplete_media":
+                where_parts.append("unavailable_layers_json != '[]'")
+            else:
+                where_parts.append("status = ?")
+                params.append(status)
+
+        if query and query.strip():
+            escaped = query.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            pat = f"%{escaped}%"
+            where_parts.append(
+                "("
+                "LOWER(COALESCE(author, '')) LIKE ? ESCAPE '\\' OR "
+                "LOWER(COALESCE(caption, '')) LIKE ? ESCAPE '\\' OR "
+                "LOWER(COALESCE(tags_json, '')) LIKE ? ESCAPE '\\' OR "
+                "LOWER(COALESCE(user_tags_json, '')) LIKE ? ESCAPE '\\' OR "
+                "LOWER(COALESCE(suggested_collection, '')) LIKE ? ESCAPE '\\' OR "
+                "LOWER(COALESCE(final_collection, '')) LIKE ? ESCAPE '\\' OR "
+                "LOWER(COALESCE(url, '')) LIKE ? ESCAPE '\\'"
+                ")"
+            )
+            params.extend([pat] * 7)
+
+        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        select_cols = """
+            id, url, platform, shortcode, author, caption, media_type, media_paths_json,
+            tags_json, user_tags_json, ai_summary, suggested_collection, final_collection,
+            confidence, fact_check_status, signals_mismatch, unavailable_layers_json,
+            analysis_progress_json, status, last_error, created_at, updated_at, analyzed_at
+        """
+        with self.connect() as conn:
+            total_row = conn.execute(f"SELECT COUNT(*) AS cnt FROM posts {where_sql}", params).fetchone()
+            total = int(total_row["cnt"]) if total_row else 0
+            rows = conn.execute(
+                f"SELECT {select_cols} FROM posts {where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            progress = normalize_analysis_progress(
+                {
+                    "status": row["status"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    "analyzed_at": row["analyzed_at"],
+                    "last_error": row["last_error"],
+                    "unavailable_layers": _json_loads(row["unavailable_layers_json"], []),
+                    "analysis_progress": _json_loads(row["analysis_progress_json"], {}),
+                }
+            )
+            caption = row["caption"] or ""
+            items.append(
+                {
+                    "id": row["id"],
+                    "url": row["url"],
+                    "platform": row["platform"],
+                    "shortcode": row["shortcode"],
+                    "author": row["author"],
+                    "caption_excerpt": (caption[:180] + "...") if len(caption) > 180 else caption,
+                    "media_type": row["media_type"],
+                    "media_paths": _json_loads(row["media_paths_json"], []),
+                    "tags": _json_loads(row["tags_json"], []),
+                    "user_tags": _json_loads(row["user_tags_json"], []),
+                    "ai_summary": row["ai_summary"],
+                    "suggested_collection": row["suggested_collection"],
+                    "final_collection": row["final_collection"],
+                    "confidence": row["confidence"],
+                    "fact_check_status": row["fact_check_status"],
+                    "signals_mismatch": bool(row["signals_mismatch"]),
+                    "unavailable_layers": _json_loads(row["unavailable_layers_json"], []),
+                    "current_stage": progress.get("current_stage", "queued"),
+                    "status": row["status"],
+                    "last_error": row["last_error"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    "analyzed_at": row["analyzed_at"],
+                }
+            )
+        return items, total
+
+    def list_jobs_paginated(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 30,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_sql = ""
+        params: list[Any] = []
+        if status and status != "all":
+            where_sql = "WHERE j.status = ?"
+            params.append(status)
+
+        with self.connect() as conn:
+            total_row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM analysis_jobs j {where_sql}",
+                params,
+            ).fetchone()
+            total = int(total_row["cnt"]) if total_row else 0
+            rows = conn.execute(
+                f"""
+                SELECT j.*, p.url AS post_url, p.author AS post_author, p.media_type AS post_media_type,
+                       p.status AS post_status, p.analysis_progress_json AS post_progress_json,
+                       p.created_at AS post_created_at, p.updated_at AS post_updated_at
+                FROM analysis_jobs j
+                LEFT JOIN posts p ON j.post_id = p.id
+                {where_sql}
+                ORDER BY
+                    CASE j.status
+                        WHEN 'running' THEN 0
+                        WHEN 'retry_wait' THEN 1
+                        WHEN 'queued' THEN 2
+                        WHEN 'failed' THEN 3
+                        ELSE 4
+                    END ASC,
+                    j.updated_at DESC,
+                    j.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            prog = normalize_analysis_progress(
+                {
+                    "status": r["post_status"] or "pending_analysis",
+                    "created_at": r["post_created_at"],
+                    "updated_at": r["post_updated_at"],
+                    "analysis_progress": _json_loads(r["post_progress_json"], {}),
+                }
+            )
+            items.append(
+                {
+                    "id": r["id"],
+                    "post_id": r["post_id"],
+                    "post_url": r["post_url"],
+                    "post_author": r["post_author"],
+                    "post_media_type": r["post_media_type"],
+                    "post_status": r["post_status"],
+                    "current_stage": prog.get("current_stage", "queued"),
+                    "job_type": r["job_type"],
+                    "status": r["status"],
+                    "attempts": r["attempts"],
+                    "max_attempts": r["max_attempts"],
+                    "next_run_at": r["next_run_at"],
+                    "last_error": r["last_error"],
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                }
+            )
+        return items, total
+
+    def list_recent_failures(self, limit: int = 5) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, url, author, media_type, status, last_error, updated_at
+                FROM posts
+                WHERE status = 'failed' OR last_error IS NOT NULL
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
             return [dict(r) for r in rows]
 
     # --- Usage / Budget Ledger ---
