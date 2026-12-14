@@ -22,12 +22,13 @@ echo  Saved Posts Organizer - Local Backend
 echo  URL:       http://127.0.0.1:8765
 echo  API Docs:  http://127.0.0.1:8765/docs
 echo  API Token: %~dp0backend\data\.api_token
+echo  Auto-reload: enabled (watches backend\app\*.py)
 echo  Press Ctrl+C to stop. Live logs appear below:
 echo ============================================================
 echo.
 
 cd /d "%~dp0backend"
-"..\.venv\Scripts\uvicorn.exe" app.main:app --host 127.0.0.1 --port 8765
+"..\.venv\Scripts\uvicorn.exe" app.main:app --host 127.0.0.1 --port 8765 --reload --reload-dir "%~dp0backend\app"
 
 if errorlevel 1 (
     echo.
