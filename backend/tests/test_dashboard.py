@@ -618,6 +618,8 @@ const fakeWin = {{
   clearTimeout: () => {{}},
   confirm: () => true,
 }};
+let cookieAuthed = false;
+let lastLogoutCsrf = null;
 const controller = createDashboardController({{
   window: fakeWin,
   document: fakeDoc,
@@ -627,6 +629,22 @@ const controller = createDashboardController({{
     assert.ok(!url.includes("secret"), "Token must never appear in URL");
     if (fetchBehavior === "offline") throw new Error("Connection refused");
     if (fetchBehavior === "401") return {{ status: 401, ok: false }};
+    if (url === "/dashboard/api/auth/session") {{
+      return {{
+        status: 200,
+        ok: true,
+        json: async () => (
+          cookieAuthed
+            ? {{ authenticated: true, auth_method: "session_cookie", csrf_token: "csrf-node-1" }}
+            : {{ authenticated: false, auth_method: null, csrf_token: null }}
+        ),
+      }};
+    }}
+    if (url === "/dashboard/auth/logout") {{
+      lastLogoutCsrf = opts && opts.headers && opts.headers["X-CSRF-Token"];
+      cookieAuthed = false;
+      return {{ status: 200, ok: true, json: async () => ({{ ok: true }}) }};
+    }}
     if (url.startsWith("/dashboard/api/summary")) {{
       return {{
         status: 200,
@@ -686,8 +704,21 @@ const controller = createDashboardController({{
   assert.equal(elements["inspector-source-link-slot"].children[0].tagName, "SPAN");
   assert.ok(elements["inspector-notes-panel"].textContent.includes("<script>note</script>"));
 
-  elements["logout-btn"].listeners.click[0]();
+  await elements["logout-btn"].listeners.click[0]();
   assert.equal(store.hasToken(), false);
+  assert.equal(elements["auth-panel"].hidden, false);
+
+  // Cookie session auto-login & CSRF logout without touching sessionStorage
+  fetchBehavior = "ok";
+  cookieAuthed = true;
+  const cookieOk = await controller.checkSessionStatus();
+  assert.equal(cookieOk, true);
+  assert.equal(controller.state.authMethod, "session_cookie");
+  assert.equal(store.hasToken(), false);
+  await controller.refreshAll({{ showLoading: true }});
+  assert.equal(elements["dashboard-workspace"].hidden, false);
+  await elements["logout-btn"].listeners.click[0]();
+  assert.equal(lastLogoutCsrf, "csrf-node-1");
   assert.equal(elements["auth-panel"].hidden, false);
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
 """
@@ -878,4 +909,329 @@ def test_dashboard_shows_ollama_disabled_when_not_configured(tmp_path: Path) -> 
         assert summary["system"]["ollama_model"] is None
         assert summary["providers"]["configured"]["ollama_enabled"] is False
         assert summary["providers"]["configured"]["ollama_vision_model"] is None
+
+
+def test_dashboard_bootstrap_cookie_csrf_replay_and_origin(tmp_path: Path) -> None:
+    from PIL import Image
+
+    ext_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+    other_ext_origin = "chrome-extension://pppppppppppppppppppppppppppppppp"
+    settings = Settings(
+        _env_file=None,
+        db_path=str(tmp_path / "auth.db"),
+        media_cache_dir=str(tmp_path / "mc"),
+        debug_output_dir=str(tmp_path / "do"),
+        llm_provider="mock",
+        enable_background_worker=False,
+        api_token="permanent-secret-token",
+    )
+    app = create_app(settings)
+    db: Database = app.state.db
+
+    # Create a post + cached thumbnail to test cookie-protected endpoints
+    with TestClient(app, headers={"Authorization": "Bearer permanent-secret-token"}) as admin:
+        post_id = _capture_sample(admin, "https://www.instagram.com/p/COOKIE1/", author="cookie_tester")
+    cache_dir = Path(settings.media_cache_dir) / post_id
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (12, 12), color=(40, 140, 220)).save(cache_dir / "item_0.jpg", format="JPEG")
+
+    with TestClient(app) as anon:
+        # 1. Unauthenticated checks
+        assert anon.get("/dashboard/api/auth/session").json()["authenticated"] is False
+        assert anon.post("/dashboard/auth/bootstrap").status_code == 401
+        assert anon.get("/dashboard/api/summary").status_code == 401
+
+        # Wrong host rejected even with Bearer
+        assert (
+            anon.post(
+                "/dashboard/auth/bootstrap",
+                headers={
+                    "Authorization": "Bearer permanent-secret-token",
+                    "Host": "evil.example:8765",
+                    "Origin": ext_origin,
+                },
+            ).status_code
+            == 403
+        )
+        # Disallowed origin rejected
+        assert (
+            anon.post(
+                "/dashboard/auth/bootstrap",
+                headers={
+                    "Authorization": "Bearer permanent-secret-token",
+                    "Origin": "https://evil.example",
+                },
+            ).status_code
+            == 403
+        )
+
+        # 2. Valid extension bootstrap request issues single-use short-lived token (never permanent token)
+        boot_resp = anon.post(
+            "/dashboard/auth/bootstrap",
+            headers={
+                "Authorization": "Bearer permanent-secret-token",
+                "Origin": ext_origin,
+            },
+        )
+        assert boot_resp.status_code == 200
+        boot = boot_resp.json()
+        bootstrap_token = boot["bootstrap_token"]
+        assert bootstrap_token
+        assert bootstrap_token != "permanent-secret-token"
+        assert boot["expires_in_seconds"] == 60
+
+        # Arbitrary site origin cannot exchange even with token
+        assert (
+            anon.post(
+                "/dashboard/auth/exchange",
+                data={"bootstrap_token": bootstrap_token},
+                headers={"Origin": "https://evil.example"},
+                follow_redirects=False,
+            ).status_code
+            == 403
+        )
+        # Another extension origin cannot steal the bound bootstrap token (returns 403 and invalidates it)
+        assert (
+            anon.post(
+                "/dashboard/auth/exchange",
+                data={"bootstrap_token": bootstrap_token},
+                headers={"Origin": other_ext_origin},
+                follow_redirects=False,
+            ).status_code
+            == 403
+        )
+        # Issue fresh bootstrap token for legitimate exchange & verify cookie/redirect
+        bootstrap_token = anon.post(
+            "/dashboard/auth/bootstrap",
+            headers={"Authorization": "Bearer permanent-secret-token", "Origin": ext_origin},
+        ).json()["bootstrap_token"]
+
+        # 3. Valid form exchange sets HttpOnly SameSite=Lax Path=/dashboard cookie and 303 redirects
+        exch = anon.post(
+            "/dashboard/auth/exchange",
+            data={"bootstrap_token": bootstrap_token},
+            headers={"Origin": ext_origin},
+            follow_redirects=False,
+        )
+        assert exch.status_code == 303
+        assert exch.headers["location"] == "/dashboard"
+        set_cookie = exch.headers.get("set-cookie", "")
+        assert "sp_dash_session=" in set_cookie
+        assert "HttpOnly" in set_cookie
+        assert "SameSite=lax" in set_cookie.lower() or "samesite=lax" in set_cookie.lower()
+        assert "Path=/dashboard" in set_cookie
+
+        # 4. Replay of single-use bootstrap token is rejected with 401
+        replay = anon.post(
+            "/dashboard/auth/exchange",
+            data={"bootstrap_token": bootstrap_token},
+            headers={"Origin": ext_origin},
+            follow_redirects=False,
+        )
+        assert replay.status_code == 401
+
+        # 5. Expired bootstrap token is rejected with 401
+        boot2 = anon.post(
+            "/dashboard/auth/bootstrap",
+            headers={"Authorization": "Bearer permanent-secret-token", "Origin": ext_origin},
+        ).json()["bootstrap_token"]
+        with db.connect() as conn:
+            conn.execute("UPDATE dashboard_bootstrap_tokens SET expires_at = '2020-01-01T00:00:00+00:00'")
+        assert (
+            anon.post(
+                "/dashboard/auth/exchange",
+                data={"bootstrap_token": boot2},
+                headers={"Origin": ext_origin},
+                follow_redirects=False,
+            ).status_code
+            == 401
+        )
+
+        # 6. Cookie session authenticates dashboard reads & returns CSRF token without exposing permanent token
+        sess_info = anon.get("/dashboard/api/auth/session").json()
+        assert sess_info["authenticated"] is True
+        assert sess_info["auth_method"] == "session_cookie"
+        csrf_token = sess_info["csrf_token"]
+        assert csrf_token
+        assert "permanent-secret-token" not in json.dumps(sess_info)
+
+        assert anon.get("/dashboard/api/summary").status_code == 200
+        assert anon.get(f"/dashboard/api/posts/{post_id}/thumbnail").status_code == 200
+
+        # Cookie never authorizes extension/Bearer routes
+        assert anon.get("/stats").status_code == 401
+
+        # 7. Mutating dashboard endpoint enforces Origin + X-CSRF-Token when cookie-authenticated
+        assert anon.post(f"/dashboard/api/posts/{post_id}/reanalyze").status_code == 403
+        assert (
+            anon.post(
+                f"/dashboard/api/posts/{post_id}/reanalyze",
+                headers={"Origin": "https://evil.example", "X-CSRF-Token": csrf_token},
+            ).status_code
+            == 403
+        )
+        ok_reanalyze = anon.post(
+            f"/dashboard/api/posts/{post_id}/reanalyze",
+            headers={"Origin": "http://127.0.0.1:8765", "X-CSRF-Token": csrf_token},
+        )
+        assert ok_reanalyze.status_code == 200
+        assert ok_reanalyze.json()["status"] == "pending_analysis"
+
+        # 8. Logout requires CSRF and revokes the session
+        assert anon.post("/dashboard/auth/logout").status_code == 403
+        out = anon.post(
+            "/dashboard/auth/logout",
+            headers={"Origin": "http://127.0.0.1:8765", "X-CSRF-Token": csrf_token},
+        )
+        assert out.status_code == 200
+        assert anon.get("/dashboard/api/auth/session").json()["authenticated"] is False
+        assert anon.get("/dashboard/api/summary").status_code == 401
+
+        # 9. Manual Bearer token recovery still works cleanly
+        assert (
+            anon.get(
+                "/dashboard/api/summary",
+                headers={"Authorization": "Bearer permanent-secret-token"},
+            ).status_code
+            == 200
+        )
+
+
+def test_dashboard_distinguishes_historical_usage_thumbnail_vs_frames_and_retries(tmp_path: Path) -> None:
+    from PIL import Image
+
+    settings = Settings(
+        _env_file=None,
+        db_path=str(tmp_path / "accuracy.db"),
+        media_cache_dir=str(tmp_path / "mc"),
+        debug_output_dir=str(tmp_path / "do"),
+        llm_provider="mock",
+        enable_background_worker=False,
+        api_token="acc-tok",
+    )
+    app = create_app(settings)
+    db: Database = app.state.db
+
+    with TestClient(app, headers={"Authorization": "Bearer acc-tok"}) as client:
+        # 1. Historical analyzed post without provider_call_events
+        p_hist = _capture_sample(client, "https://www.instagram.com/p/HIST1/", author="hist_author")
+        db.update_post_fields(
+            p_hist,
+            {
+                "status": "analyzed",
+                "ai_summary": "Pre-telemetry summary",
+                "analyzed_at": "2026-01-01T00:00:00Z",
+            },
+        )
+        with db.connect() as conn:
+            conn.execute("UPDATE posts SET analysis_progress_json = '{}' WHERE id = ?", (p_hist,))
+
+        # 2. Thumbnail-only Reel vs Video with extracted frames
+        p_thumb_reel = _capture_sample(
+            client, "https://www.instagram.com/reel/REELTHUMB/", author="reel_thumb", media_type="reel"
+        )
+        db.update_post_fields(
+            p_thumb_reel,
+            {"unavailable_layers": ["thumbnail_only", "video_frames", "audio_classification", "audio_transcription"]},
+        )
+        tdir = Path(settings.media_cache_dir) / p_thumb_reel
+        tdir.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (10, 10)).save(tdir / "item_0.jpg", format="JPEG")
+
+        p_frames_reel = _capture_sample(
+            client, "https://www.instagram.com/reel/REELFRAMES/", author="reel_frames", media_type="reel"
+        )
+        fdir = Path(settings.media_cache_dir) / p_frames_reel / "frames"
+        fdir.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (10, 10)).save(fdir / "frame_00.jpg", format="JPEG")
+        Image.new("RGB", (10, 10)).save(fdir / "frame_01.jpg", format="JPEG")
+
+        # 3. Ordinary retry_wait job vs rate-limit cooldown job
+        with db.connect() as conn:
+            conn.execute(
+                "UPDATE analysis_jobs SET status = 'retry_wait', last_error = 'RuntimeError: temp glitch' WHERE post_id = ?",
+                (p_thumb_reel,),
+            )
+            conn.execute(
+                "UPDATE analysis_jobs SET status = 'retry_wait', last_error = 'RateLimitError: 429 limit' WHERE post_id = ?",
+                (p_frames_reel,),
+            )
+
+        posts_map = {item["id"]: item for item in client.get("/dashboard/api/posts").json()["items"]}
+        assert posts_map[p_hist]["llm_usage"]["mode_label"] == "Historical usage unavailable"
+        assert posts_map[p_thumb_reel]["llm_usage"]["mode_label"] == "Pending / Not called"
+        assert posts_map[p_thumb_reel]["media_evidence"]["kind"] == "thumbnail_only"
+        assert posts_map[p_frames_reel]["media_evidence"]["kind"] == "video_frames"
+        assert posts_map[p_frames_reel]["media_evidence"]["frames_extracted_count"] == 2
+
+        detail_hist = client.get(f"/dashboard/api/posts/{p_hist}").json()
+        assert detail_hist["analysis_progress"]["legacy_inferred"] is True
+        assert detail_hist["analysis_progress"]["reusable_checkpoints_enabled"] is False
+
+        summary = client.get("/dashboard/api/summary").json()
+        cooldowns = summary["providers"]["active_cooldowns"]
+        assert len(cooldowns) == 1
+        assert cooldowns[0]["post_id"] == p_frames_reel
+
+        jobs = {j["post_id"]: j for j in client.get("/dashboard/api/jobs?status=retry_wait").json()["items"]}
+        assert jobs[p_thumb_reel]["is_cooldown"] is False
+        assert jobs[p_frames_reel]["is_cooldown"] is True
+
+
+def test_extension_dashboard_handoff_js() -> None:
+    handoff_js = REPO_ROOT / "extension" / "popup" / "dashboard_handoff.js"
+    node_script = rf"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const code = fs.readFileSync({json.dumps(str(handoff_js))}, "utf8");
+
+let domReadyCb = null;
+let submitted = false;
+const els = {{
+  statusMsg: {{ textContent: "" }},
+  errorMsg: {{ hidden: true, textContent: "" }},
+  handoffForm: {{ action: "", submit: () => {{ submitted = true; }} }},
+  bootstrapTokenInput: {{ value: "" }},
+}};
+
+const context = {{
+  document: {{
+    addEventListener: (ev, fn) => {{ if (ev === "DOMContentLoaded") domReadyCb = fn; }},
+    getElementById: (id) => els[id],
+  }},
+  chrome: {{
+    runtime: {{
+      sendMessage: async (msg) => {{
+        assert.equal(msg.type, "CONSUME_DASHBOARD_HANDOFF");
+        return {{
+          ok: true,
+          data: {{
+            bootstrapToken: "single-use-boot-123",
+            exchangeUrl: "http://127.0.0.1:8765/dashboard/auth/exchange",
+          }},
+        }};
+      }},
+    }},
+  }},
+  URL,
+}};
+
+const vm = require("node:vm");
+vm.runInNewContext(code, context);
+(async () => {{
+  await domReadyCb();
+  assert.equal(submitted, true);
+  assert.equal(els.handoffForm.action, "http://127.0.0.1:8765/dashboard/auth/exchange");
+  assert.equal(els.bootstrapTokenInput.value, "single-use-boot-123");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    proc = subprocess.run(
+        ["node", "-e", node_script],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Handoff JS test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
 

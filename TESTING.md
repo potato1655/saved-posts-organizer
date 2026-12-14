@@ -60,11 +60,10 @@ cd backend
 - Inspect `/stats` and `/debug/post/{id}` on the running server.
 - Automated: `backend/tests/test_budget_and_queue.py`.
 
-### Phase 2A: Local Observability Dashboard & Pipeline Progress
-- Open `http://127.0.0.1:8765/dashboard` in a browser while the backend is running (works completely offline with zero CDN dependencies).
-- Enter `LOCAL_API_TOKEN` in the session-scoped auth gate; confirm **Overview** (including **AI Provider, Models & Rate Observability**, user-configured vs. observed limits, per-model breakdown, and recent provider call events), **All Posts** (platform-neutral listing, server-side pagination, status chips, platform filter, search), **Processing Queue** (with distinct **Cooldown / Deferred** state), and **Post Inspector** (10-stage Pipeline Map, per-post provider calls, and confirm-gated **Re-analyze Post**) render accurately.
-- Click **Forget Token** to confirm `sessionStorage` cleanup returns cleanly to the auth gate.
-- Automated: `backend/tests/test_dashboard.py` (database counts, filters, pagination, legacy SQLite migration, stage persistence, Bearer auth checks, `provider_call_events` fallback/cooldown/redaction telemetry, and Node-executed XSS/DOM/token-store frontend tests).
+### Phase 2A / 2B.0: Local Observability Dashboard & Automatic Extension Session Auth
+- Click **Open Dashboard** inside the Chrome extension popup (after saving `API_TOKEN` once) to verify passwordless navigation into `http://127.0.0.1:8765/dashboard` with an `HttpOnly` session cookie (`F5` refresh remains authenticated; **Log Out** revokes the session).
+- Manual recovery: Open `http://127.0.0.1:8765/dashboard` directly and enter `LOCAL_API_TOKEN` into the recovery form; confirm **Overview** (including **AI Provider, Models & Rate Observability**, user-configured vs. observed limits, per-model breakdown, and recent provider call events), **All Posts** (platform-neutral listing, historical usage labels, thumbnail-vs-frames distinction, search/filters), **Processing Queue** (distinguishing **Cooldown / Quota Deferred** from **Retry Wait (Error Backoff)**), and **Post Inspector** (10-stage Pipeline Map, per-post provider calls, and confirm-gated **Re-analyze Post**) render accurately.
+- Automated: `backend/tests/test_dashboard.py` (database counts, filters, pagination, legacy SQLite migration, stage persistence, bootstrap/cookie/CSRF/replay/Origin/Host security, historical vs. thumbnail-vs-frames accuracy, `provider_call_events` telemetry, and Node-executed frontend & extension handoff tests). Also runs on every PR via `.github/workflows/ci.yml`.
 
 ### Planned Verification Gates (Not Yet Implemented)
 - **Phase 2B (Gemini-First Adaptive Multi-Model & Quota Manager):** Deterministic clock & mock tests for official Gemini model-list capability discovery, free-tier eligibility checks, task-complexity model selection, Gemini-to-Gemini `429` cooldown rotation vs. project-wide billing/key stop, shared persisted RPM/TPM/RPD headroom deferral, resumable pipeline stages on quota deferral without burning ordinary failure retries, and zero unwanted Ollama calls when Ollama is disabled.

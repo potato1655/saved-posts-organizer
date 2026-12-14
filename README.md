@@ -96,7 +96,8 @@ cd backend
 
 Verify health and open the local dashboard:
 - Open `http://127.0.0.1:8765/health` (or `http://127.0.0.1:8765/docs` for OpenAPI Swagger UI).
-- Open `http://127.0.0.1:8765/dashboard` and paste your `LOCAL_API_TOKEN` (from `.env` as `API_TOKEN` or auto-generated `backend/data/.api_token`) to view captured posts, live queue activity, monthly AI budget usage, and the 10-stage pipeline map. The token is held only in tab-scoped `sessionStorage` and can be cleared with **Forget Token**.
+- **Recommended automatic dashboard login:** After saving your token once in the Chrome extension popup, click **Open Dashboard** inside the extension popup. The extension exchanges a single-use 60-second bootstrap token via an internal POST handoff for an `HttpOnly`, `SameSite=Lax`, `Path=/dashboard` session cookie (with CSRF protection on mutations), opening `http://127.0.0.1:8765/dashboard` already signed in without copying the token or placing credentials in URLs or browser history.
+- **Manual recovery login:** Opening `http://127.0.0.1:8765/dashboard` directly still supports pasting your `API_TOKEN` into tab-scoped `sessionStorage`. Click **Log Out** to revoke the session cookie or clear the token.
 
 ### 2. Load the Chrome Extension (Manifest V3)
 
@@ -121,7 +122,7 @@ cd backend
 ..\.venv\Scripts\python.exe -m pytest -v
 ```
 
-See [TESTING.md](TESTING.md) for milestone-by-milestone verification instructions.
+See [TESTING.md](TESTING.md) for milestone verification instructions and [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for tracked limitations and backlog items.
 
 ---
 
@@ -142,6 +143,8 @@ See [TESTING.md](TESTING.md) for milestone-by-milestone verification instruction
 | Phase | Scope | Status |
 | --- | --- | --- |
 | **Phase 1 / 1.1 / 1.2** | Bearer local API auth, restricted CORS, `x-goog-api-key` Gemini header, SSRF + `PinnedHTTPTransport` connection IP pinning, fail-closed CDN allowlist, `LOCAL_ONLY_MODE` loopback enforcement & cached media reuse, `blob:` Reel metadata preservation & thumbnail-only layer flags | Implemented & automated-tested |
-| **Phase 2A** | Local web dashboard (`http://127.0.0.1:8765/dashboard`), Gemini-first default provider (`LLM_PROVIDER=gemini`, `OLLAMA_FALLBACK_ENABLED=false`), 10-stage persisted pipeline progress (`analysis_progress_json`), sanitized `provider_call_events` ledger, honest 4-part quota/limit & cooldown telemetry, platform-neutral dashboard UI/API | Implemented & automated-tested *(live interactive Chrome walkthrough pending)* |
-| **Phase 2B** | Gemini-first multi-model pool (`GEMINI_MODEL` + configured free-tier eligible candidates), official Gemini model-list API discovery & capability/task-complexity routing, persisted shared RPM/TPM/RPD headroom & token reservation, persistent cooldowns, resumable stage checkpoints on quota deferral without burning ordinary retries, project-wide billing/key stop vs. per-model fallback, and strict free-tier cost controls (Ollama retained only as optional opt-in) | **Planned (not yet implemented)** |
+| **Phase 2A / 2B.0** | Local web dashboard (`http://127.0.0.1:8765/dashboard`), extension-triggered `HttpOnly` cookie session bootstrap + CSRF-protected mutations, Gemini-first default provider (`LLM_PROVIDER=gemini`, `OLLAMA_FALLBACK_ENABLED=false`), 10-stage persisted pipeline progress (`analysis_progress_json`), sanitized `provider_call_events` ledger, honest 4-part quota/cooldown telemetry, and GitHub Actions CI | Implemented & automated-tested *(live interactive Chrome walkthrough pending)* |
+| **Phase 2B.1** | Durable per-stage intermediate checkpoints, deterministic input/config fingerprinting, dependency-aware incremental reanalysis, previous-analysis preservation during reanalysis, content-hashed media identity/dedup, and crash-safe job recovery | **Next planned sub-phase (awaiting approval)** |
+| **Phase 2B.2** | Gemini-first multi-model pool (`GEMINI_MODEL` + configured free-tier eligible candidates), official Gemini model-list API discovery & capability/task-complexity routing, bounded escalation, shared persisted RPM/TPM/RPD headroom & token reservation, persistent cooldowns, project-wide billing/key stop vs. per-model fallback, and strict free-tier cost protection (Ollama retained only as optional opt-in) | **Planned (not yet implemented)** |
+| **Phase 2B.3** | Bounded-memory streaming video decoding, adaptive scene/text frame selection, temporal sequence context across frames/OCR/transcripts, and optional privacy-gated native Gemini video understanding + dashboard evidence/cache reuse inspector | **Planned (not yet implemented)** |
 | **Phase 2C** | First-class **X (Twitter)** capture adapter (isolated selectors, user-visible bookmarks without auto-scrolling or password storage, canonical platform post IDs, quotes/articles/media/GIFs/videos via hardened media cache, X fixtures/tests) & XSaved-inspired platform-neutral organizer enhancements (Inbox/Unfiled view, keyword & exact-phrase search, multi-folder tags, cross-platform filters, export/backup, undo) | **Planned (not yet implemented)** |
