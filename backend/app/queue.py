@@ -7,10 +7,17 @@ import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+import inspect
 from typing import Any, Callable
 
 from app.config import Settings
-from app.db import Database
+from app.containment import (
+    AnalysisDispatchBlockedError,
+    effective_primary_provider,
+    ensure_analysis_dispatch_allowed,
+    evaluate_analysis_dispatch,
+)
+from app.db import Database, JobLeaseContext, StaleLeaseError
 from app.logging_setup import get_stage_logger
 from app.pipeline.runner import run_post_analysis
 from app.providers.base import (
@@ -23,6 +30,9 @@ from app.providers.base import (
 from app.providers.router import ProviderRouter
 
 
+get_effective_processing_state = evaluate_analysis_dispatch
+
+
 def compute_backoff_seconds(attempts: int, base_seconds: float = 5.0, retry_after: float | None = None) -> float:
     exp = base_seconds * (2 ** max(0, attempts - 1))
     capped = min(exp, 900.0)
@@ -31,125 +41,33 @@ def compute_backoff_seconds(attempts: int, base_seconds: float = 5.0, retry_afte
     return capped
 
 
-def _effective_primary_provider(settings: Settings) -> tuple[str, str | None]:
-    mode = (settings.llm_provider or "gemini").strip().lower()
-    if mode == "mock":
-        return "mock", None
-    if settings.local_only_mode or mode == "ollama":
-        return ("ollama", settings.ollama_text_model) if settings.ollama_enabled else ("none", None)
-    return "gemini", settings.gemini_model
-
-
-def get_effective_processing_state(
-    db: Database,
-    settings: Settings,
-    *,
-    now_iso: str | None = None,
-) -> dict[str, Any]:
-    """
-    Computes authoritative worker processing state distinguishing:
-      - worker_disabled (ENABLE_BACKGROUND_WORKER=false hard override)
-      - manually_paused (persisted dashboard Pause Analysis state)
-      - provider_suspended (persisted quota/auth/config suspension)
-      - normal
-    """
-    control = db.get_worker_control_state()
-    primary_provider, primary_model = _effective_primary_provider(settings)
-    active_suspensions = db.list_active_provider_suspensions(now_iso=now_iso)
-    blocking = None
-    if primary_provider not in ("mock", "none"):
-        # If auto mode has explicit Ollama fallback enabled, Gemini suspension doesn't block all work
-        if not (settings.llm_provider == "auto" and settings.ollama_fallback_enabled and settings.ollama_enabled):
-            blocking = db.get_blocking_suspension(primary_provider, model=primary_model, now_iso=now_iso)
-    if blocking is None:
-        blocking = db.get_blocking_suspension("gemini", model=settings.gemini_model, now_iso=now_iso) if primary_provider == "gemini" else None
-
-    if not settings.enable_background_worker:
-        return {
-            "state": "worker_disabled",
-            "label": "Worker Disabled (ENV Override)",
-            "dispatch_allowed": False,
-            "hard_override": True,
-            "reason": "ENABLE_BACKGROUND_WORKER=false overrides persisted resume state.",
-            "manual_paused": control["analysis_paused"],
-            "pause_reason": control["pause_reason"],
-            "paused_at": control["paused_at"],
-            "blocking_suspension": blocking,
-            "active_suspensions": active_suspensions,
-        }
-
-    if control["analysis_paused"]:
-        return {
-            "state": "manually_paused",
-            "label": "Analysis Paused",
-            "dispatch_allowed": False,
-            "hard_override": False,
-            "reason": control["pause_reason"] or "Paused by user",
-            "manual_paused": True,
-            "pause_reason": control["pause_reason"],
-            "paused_at": control["paused_at"],
-            "blocking_suspension": blocking,
-            "active_suspensions": active_suspensions,
-        }
-
-    if blocking is not None:
-        return {
-            "state": "provider_suspended",
-            "label": "Provider Suspended",
-            "dispatch_allowed": False,
-            "hard_override": False,
-            "reason": blocking["reason"],
-            "error_category": blocking["error_category"],
-            "suspended_until": blocking["suspended_until"],
-            "requires_manual_action": blocking["requires_manual_action"],
-            "manual_paused": False,
-            "pause_reason": None,
-            "paused_at": None,
-            "blocking_suspension": blocking,
-            "active_suspensions": active_suspensions,
-        }
-
-    return {
-        "state": "normal",
-        "label": "Running Normally",
-        "dispatch_allowed": True,
-        "hard_override": False,
-        "reason": None,
-        "manual_paused": False,
-        "pause_reason": None,
-        "paused_at": None,
-        "blocking_suspension": None,
-        "active_suspensions": active_suspensions,
-    }
-
-
 def process_one_job(
     db: Database,
     settings: Settings,
     router: ProviderRouter,
     *,
-    analysis_fn: Callable[[Database, Settings, ProviderRouter, str], dict] | None = None,
+    analysis_fn: Callable[..., dict] | None = None,
     worker_id: str | None = None,
     lease_seconds: int = 300,
     ignore_pause: bool = False,
-    respect_worker_enabled: bool = False,
+    respect_worker_enabled: bool = True,
 ) -> bool:
     """
-    Fetches and executes at most one due job.
-    Returns True if a job was claimed and processed (or attempted), False if skipped/idle.
+    Fetches and executes at most one due job under durable ownership fencing.
+    Returns True if a job was claimed and handled by this worker, False if skipped/idle or lease lost.
     """
     if respect_worker_enabled and not settings.enable_background_worker:
         return False
 
-    if not ignore_pause and db.get_worker_control_state()["analysis_paused"]:
+    info = evaluate_analysis_dispatch(db, settings)
+    if info["state"] == "worker_disabled":
+        return False
+    if info["state"] == "manually_paused" and not ignore_pause:
+        return False
+    if info["state"] == "provider_suspended":
         return False
 
-    primary_provider, primary_model = _effective_primary_provider(settings)
-    if not (settings.llm_provider == "auto" and settings.ollama_fallback_enabled and settings.ollama_enabled):
-        blocking = db.get_blocking_suspension(primary_provider, model=primary_model)
-        if blocking is not None:
-            return False
-
+    primary_provider, primary_model = effective_primary_provider(settings)
     owner = worker_id or f"worker-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     job = db.fetch_due_job(worker_id=owner, lease_seconds=lease_seconds)
     if not job:
@@ -159,6 +77,13 @@ def process_one_job(
     post_id = str(job["post_id"])
     attempts = int(job["attempts"])
     max_attempts = int(job["max_attempts"])
+    lease = JobLeaseContext(
+        job_id=job_id,
+        post_id=post_id,
+        worker_id=owner,
+        claim_token=str(job.get("claim_token") or ""),
+        claim_generation=int(job.get("claim_generation") or 0),
+    )
     log = get_stage_logger("queue_worker", post_id=post_id)
 
     heartbeat_stop = threading.Event()
@@ -167,7 +92,13 @@ def process_one_job(
         interval = max(10.0, float(lease_seconds) / 3.0)
         while not heartbeat_stop.wait(interval):
             try:
-                if not db.renew_job_lease(job_id, owner, lease_seconds=lease_seconds):
+                if not db.renew_job_lease(
+                    job_id,
+                    owner,
+                    lease_seconds=lease_seconds,
+                    claim_token=lease.claim_token,
+                    claim_generation=lease.claim_generation,
+                ):
                     break
             except Exception:
                 break
@@ -175,11 +106,52 @@ def process_one_job(
     hb_thread = threading.Thread(target=_heartbeat_loop, name=f"lease-hb-{job_id}", daemon=True)
     hb_thread.start()
 
-    runner = analysis_fn or run_post_analysis
     try:
-        runner(db, settings, router, post_id)
-        db.complete_job(job_id)
+        if analysis_fn is None:
+            run_post_analysis(db, settings, router, post_id, job_lease=lease)
+        else:
+            sig = inspect.signature(analysis_fn)
+            if "job_lease" in sig.parameters:
+                analysis_fn(db, settings, router, post_id, job_lease=lease)
+            else:
+                analysis_fn(db, settings, router, post_id)
+
+        committed = db.complete_job(
+            job_id,
+            claim_token=lease.claim_token,
+            claim_generation=lease.claim_generation,
+        )
+        if not committed:
+            log.warning(
+                "Aborted job completion: stale or lost lease ownership",
+                extra={"job_id": job_id, "worker_id": owner, "claim_generation": lease.claim_generation},
+            )
+            return False
         log.info("Job completed", extra={"job_id": job_id, "attempts": attempts, "worker_id": owner})
+        return True
+    except StaleLeaseError as exc:
+        log.warning(
+            "Stopped stale worker after lease ownership loss",
+            extra={"job_id": job_id, "worker_id": owner, "error": str(exc)},
+        )
+        return False
+    except AnalysisDispatchBlockedError as exc:
+        retry_after = exc.retry_after if exc.retry_after is not None else 60.0
+        safe_error = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
+        _handle_failure(
+            db,
+            settings,
+            post_id,
+            job_id,
+            attempts,
+            max_attempts,
+            float(retry_after),
+            safe_error,
+            log,
+            is_quota_deferral=True,
+            error_category=exc.error_category or exc.state,
+            lease=lease,
+        )
         return True
     except Exception as exc:
         failure = classify_provider_failure(exc)
@@ -242,6 +214,7 @@ def process_one_job(
             log,
             is_quota_deferral=is_quota_deferral,
             error_category=category,
+            lease=lease,
         )
         return True
     finally:
@@ -262,19 +235,33 @@ def _handle_failure(
     *,
     is_quota_deferral: bool = False,
     error_category: str | None = None,
+    lease: JobLeaseContext | None = None,
 ) -> None:
     safe_error = sanitize_error_message(error_msg, [settings.gemini_api_key, settings.api_token])
     exhausted = False if is_quota_deferral else (attempts >= max_attempts)
     next_run = (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)).isoformat()
-    db.reschedule_job(
+    claim_tok = lease.claim_token if lease is not None else None
+    claim_gen = lease.claim_generation if lease is not None else None
+    updated = db.reschedule_job(
         job_id,
         next_run,
         safe_error,
         failed_permanently=exhausted,
         is_quota_deferral=is_quota_deferral,
         error_category=error_category,
+        claim_token=claim_tok,
+        claim_generation=claim_gen,
     )
-    db.preserve_previous_analysis_on_failure(post_id, safe_error, final_failure=exhausted)
+    if not updated:
+        log.warning(
+            "Skipped reschedule/failure write because lease ownership was lost",
+            extra={"job_id": job_id, "claim_generation": claim_gen},
+        )
+        return
+    try:
+        db.preserve_previous_analysis_on_failure(post_id, safe_error, final_failure=exhausted)
+    except StaleLeaseError:
+        return
     log.warning(
         "Job deferred (quota/provider containment)" if is_quota_deferral else ("Job failed; rescheduled" if not exhausted else "Job permanently failed"),
         extra={

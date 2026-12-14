@@ -31,11 +31,13 @@
       case "retry_wait":
       case "queued":
       case "partial":
+      case "partially_checked":
       case "degraded":
       case "rate_limited":
       case "deferred":
         return "status-pill status-warn";
       case "failed":
+      case "error":
       case "unavailable":
         return "status-pill status-danger";
       default:
@@ -1474,10 +1476,21 @@
       const btn = $("inspector-reanalyze-btn");
       if (btn) btn.disabled = true;
       try {
-        await apiFetchJson(`/dashboard/api/posts/${encodeURIComponent(state.selectedPostId)}/reanalyze`, {
+        const result = await apiFetchJson(`/dashboard/api/posts/${encodeURIComponent(state.selectedPostId)}/reanalyze`, {
           method: "POST",
         });
         await refreshAll({ showLoading: false });
+        if (result && result.dispatch_allowed === false && result.message) {
+          const warningSlot = $("inspector-warning-slot");
+          if (warningSlot) {
+            warningSlot.prepend(
+              Utils.createEl(doc, "div", {
+                className: "banner banner-warn",
+                text: result.message,
+              })
+            );
+          }
+        }
       } catch (err) {
         if (err && (err.status === 401 || err.status === 403)) {
           tokenStore.clear();

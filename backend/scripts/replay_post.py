@@ -12,6 +12,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.config import get_settings
+from app.containment import AnalysisDispatchBlockedError
 from app.db import Database
 from app.logging_setup import setup_logging
 from app.models import PostCaptureRequest
@@ -43,7 +44,11 @@ def main() -> int:
             post, _ = db.upsert_captured_post(PostCaptureRequest(**item))
             print(f"Loaded fixture post: {post['id']} ({post['url']})")
             if args.analyze_all:
-                res = run_post_analysis(db, settings, router, post["id"])
+                try:
+                    res = run_post_analysis(db, settings, router, post["id"])
+                except AnalysisDispatchBlockedError as exc:
+                    print(json.dumps({"error": str(exc), "state": exc.state}, indent=2))
+                    return 2
                 print(
                     json.dumps(
                         {
@@ -59,7 +64,11 @@ def main() -> int:
                 )
 
     if args.post_id:
-        res = run_post_analysis(db, settings, router, args.post_id)
+        try:
+            res = run_post_analysis(db, settings, router, args.post_id)
+        except AnalysisDispatchBlockedError as exc:
+            print(json.dumps({"error": str(exc), "state": exc.state}, indent=2))
+            return 2
         print(json.dumps(res, indent=2, default=str))
 
     if not args.load_fixtures and not args.post_id:

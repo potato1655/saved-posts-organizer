@@ -8,7 +8,8 @@ import shutil
 from typing import Any, Callable
 
 from app.config import Settings
-from app.db import Database, utc_now_iso
+from app.containment import AnalysisDispatchBlockedError, ensure_analysis_dispatch_allowed
+from app.db import Database, JobLeaseContext, StaleLeaseError, utc_now_iso
 from app.logging_setup import get_stage_logger
 from app.pipeline.audio import AudioAnalysisResult, analyze_post_audio
 from app.pipeline.checkpoints import (
@@ -16,6 +17,7 @@ from app.pipeline.checkpoints import (
     active_llm_descriptor,
     fingerprint_data,
     hash_paths,
+    normalize_media_urls_for_fingerprint,
     select_reusable_checkpoint,
 )
 from app.pipeline.collections import choose_collection
@@ -49,6 +51,11 @@ def _write_debug_artifacts(settings: Settings, post_id: str, artifacts: dict[str
             target.write_text(json.dumps(content, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
 
 
+def _assert_lease_if_bound(db: Database, job_lease: JobLeaseContext | None, post_id: str) -> None:
+    if job_lease is not None and not db.is_job_lease_valid(job_lease):
+        raise StaleLeaseError(f"Job lease ownership lost before stage execution for post {post_id}")
+
+
 def run_post_analysis(
     db: Database,
     settings: Settings,
@@ -62,9 +69,13 @@ def run_post_analysis(
     fact_checker_fn: Callable[[dict[str, Any], list[str]], tuple[list[dict[str, Any]], str]] | None = None,
     embedding_updater_fn: Callable[[dict[str, Any]], None] | None = None,
     force_full_reanalysis: bool = False,
+    job_lease: JobLeaseContext | None = None,
 ) -> dict[str, Any]:
     """Executes all pipeline layers separately with stage checkpoints, then reconciles, groups, and fact-checks."""
     log = get_stage_logger("pipeline", post_id=post_id)
+    ensure_analysis_dispatch_allowed(db, settings, operation="pipeline_execution")
+    _assert_lease_if_bound(db, job_lease, post_id)
+
     post = db.get_post(post_id)
     if not post:
         raise ValueError(f"Post {post_id} not found")
@@ -76,9 +87,9 @@ def run_post_analysis(
         and bool(post.get("analyzed_at"))
     )
     if has_prior and not post.get("reanalysis_in_progress"):
-        post = db.begin_reanalysis_snapshot(post_id) or post
+        post = db.begin_reanalysis_snapshot(post_id, job_lease=job_lease) or post
     elif not has_prior:
-        db.update_post_fields(post_id, {"status": "analyzing", "last_error": None})
+        db.update_post_fields(post_id, {"status": "analyzing", "last_error": None}, job_lease=job_lease)
 
     log.info(
         "Starting analysis pipeline",
@@ -89,7 +100,7 @@ def run_post_analysis(
             "reanalysis": has_prior,
         },
     )
-    tracker = PipelineProgressTracker(db, post_id, captured_at=post.get("created_at"))
+    tracker = PipelineProgressTracker(db, post_id, captured_at=post.get("created_at"), job_lease=job_lease)
 
     try:
         return _run_pipeline_stages(
@@ -106,12 +117,27 @@ def run_post_analysis(
             embedding_updater_fn=embedding_updater_fn,
             force_full_reanalysis=force_full_reanalysis,
             expected_edit_revision=expected_edit_revision,
+            job_lease=job_lease,
             log=log,
         )
+    except StaleLeaseError:
+        log.warning("Stopping stale worker cooperatively after lease loss")
+        raise
+    except AnalysisDispatchBlockedError as exc:
+        safe_err = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
+        try:
+            tracker.fail_active_stage(safe_err)
+            db.preserve_previous_analysis_on_failure(post_id, safe_err, final_failure=False, job_lease=job_lease)
+        except StaleLeaseError:
+            pass
+        raise
     except Exception as exc:
         safe_err = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
-        tracker.fail_active_stage(safe_err)
-        db.preserve_previous_analysis_on_failure(post_id, safe_err, final_failure=True)
+        try:
+            tracker.fail_active_stage(safe_err)
+            db.preserve_previous_analysis_on_failure(post_id, safe_err, final_failure=True, job_lease=job_lease)
+        except StaleLeaseError:
+            pass
         raise
 
 
@@ -122,6 +148,7 @@ def _prepare_media_with_checkpoints(
     *,
     checkpoints: dict[str, dict[str, Any]],
     force_full_reanalysis: bool,
+    job_lease: JobLeaseContext | None = None,
 ) -> tuple[MediaExtractionResult, bool, bool, bool]:
     """
     Runs or reuses independent checkpoints for:
@@ -138,10 +165,10 @@ def _prepare_media_with_checkpoints(
     raw_captured = post.get("raw_captured") or {}
     unsupported_media = list(post.get("unsupported_media") or raw_captured.get("unsupported_media") or [])
 
-    # 1. media_retrieval checkpoint
+    # 1. media_retrieval checkpoint (normalized signed CDN URLs prevent spurious invalidation)
     mr_in_fp = fingerprint_data(
         {
-            "media_urls": media_urls,
+            "media_urls": normalize_media_urls_for_fingerprint(media_urls),
             "media_type": post.get("media_type"),
             "unsupported_media": unsupported_media,
         }
@@ -225,6 +252,7 @@ def _prepare_media_with_checkpoints(
                     "invalid_media_count": counts["invalid"],
                 },
                 artifact_refs=[str(p) for p in media_paths],
+                job_lease=job_lease,
             )
 
     # 2a. video_frames & 2b. audio_extraction independent checkpoints
@@ -283,6 +311,7 @@ def _prepare_media_with_checkpoints(
                 status="skipped",
                 output={"frame_paths": [], "frame_timestamps": [], "duration": 0.0},
                 artifact_refs=[],
+                job_lease=job_lease,
             )
         if not ae_reused:
             db.upsert_stage_checkpoint(
@@ -294,6 +323,7 @@ def _prepare_media_with_checkpoints(
                 status="skipped",
                 output={"audio_path": None, "duration": 0.0},
                 artifact_refs=[],
+                job_lease=job_lease,
             )
     elif not vf_reused or not ae_reused:
         need_frames = not vf_reused
@@ -362,6 +392,7 @@ def _prepare_media_with_checkpoints(
                     "duration": video_duration,
                 },
                 artifact_refs=[str(p) for p in extracted_frames],
+                job_lease=job_lease,
             )
         if need_audio:
             audio_path = new_audio
@@ -375,6 +406,7 @@ def _prepare_media_with_checkpoints(
                 status="completed" if audio_path else "skipped",
                 output={"audio_path": str(audio_path) if audio_path else None, "duration": video_duration},
                 artifact_refs=[str(audio_path)] if audio_path else [],
+                job_lease=job_lease,
             )
 
     all_images = [*image_only_paths, *extracted_frames]
@@ -414,6 +446,7 @@ def _run_pipeline_stages(
     embedding_updater_fn: Callable[[dict[str, Any]], None] | None = None,
     force_full_reanalysis: bool = False,
     expected_edit_revision: int = 0,
+    job_lease: JobLeaseContext | None = None,
     log: Any = None,
 ) -> dict[str, Any]:
     post_id = post["id"]
@@ -422,6 +455,7 @@ def _run_pipeline_stages(
     post_dir = _safe_post_cache_dir(cache_root, post_id)
 
     # 2. Media download/cache + decoupled video_frames & audio_extraction checkpoints
+    _assert_lease_if_bound(db, job_lease, post_id)
     tracker.start_stage("media", "Retrieving and validating media assets...")
     media_res, mr_reused, vf_reused, ae_reused = _prepare_media_with_checkpoints(
         db,
@@ -429,6 +463,7 @@ def _run_pipeline_stages(
         post,
         checkpoints=checkpoints,
         force_full_reanalysis=force_full_reanalysis,
+        job_lease=job_lease,
     )
     reused_suffix = " (reused checkpoint)" if (mr_reused and (vf_reused or not media_res.video_paths) and (ae_reused or not media_res.video_paths)) else ""
     unavail_set = set(media_res.unavailable_layers)
@@ -502,6 +537,7 @@ def _run_pipeline_stages(
                 "combined_text": ocr_res.combined_text,
                 "engine_used": ocr_res.engine_used,
             },
+            job_lease=job_lease,
         )
         ocr_reused_note = ""
 
@@ -585,6 +621,7 @@ def _run_pipeline_stages(
                 "transcript": audio_res.transcript,
                 "reason": audio_res.reason,
             },
+            job_lease=job_lease,
         )
         audio_reused_note = ""
 
@@ -606,6 +643,8 @@ def _run_pipeline_stages(
         tracker.finish_stage("audio", "partial", f"Classified as {audio_res.classification}; no transcript produced.{audio_reused_note}")
 
     # 5. Visual description (checkpointed)
+    _assert_lease_if_bound(db, job_lease, post_id)
+    ensure_analysis_dispatch_allowed(db, settings, operation="vision")
     tracker.start_stage("vision", "Describing visual content...")
     vis_provider, vis_model = active_llm_descriptor(settings, modality="vision")
     vis_in_fp = fingerprint_data(
@@ -655,6 +694,7 @@ def _run_pipeline_stages(
             output={"visual_descriptions": visual_descriptions},
             provider=vis_provider,
             model=vis_model,
+            job_lease=job_lease,
         )
         vis_reused_note = ""
 
@@ -682,6 +722,8 @@ def _run_pipeline_stages(
     )
 
     # 7. Reconciliation LLM call across all signals (checkpointed)
+    _assert_lease_if_bound(db, job_lease, post_id)
+    ensure_analysis_dispatch_allowed(db, settings, operation="reconciliation")
     tracker.start_stage("reconcile", "Reconciling signals with AI model...")
     rec_provider, rec_model = active_llm_descriptor(settings, modality="text")
     rec_in_fp = fingerprint_data(
@@ -765,6 +807,7 @@ def _run_pipeline_stages(
             },
             provider=rec_provider,
             model=rec_model,
+            job_lease=job_lease,
         )
         rec_reused_note = ""
 
@@ -825,6 +868,7 @@ def _run_pipeline_stages(
             algorithm_version=STAGE_ALGORITHM_VERSIONS["collection"],
             status="completed",
             output={"suggested_collection": suggested_collection, "proposed_new": proposed_new},
+            job_lease=job_lease,
         )
         col_reused_note = ""
 
@@ -891,6 +935,8 @@ def _run_pipeline_stages(
         fc_reused_note = " (reused checkpoint)"
     else:
         if reconciled.claims:
+            _assert_lease_if_bound(db, job_lease, post_id)
+            ensure_analysis_dispatch_allowed(db, settings, operation="factcheck")
             if fact_checker_fn is not None:
                 fact_check_results, fact_check_status = fact_checker_fn(post, reconciled.claims)
             else:
@@ -900,7 +946,8 @@ def _run_pipeline_stages(
                     reconciled.claims,
                     local_only_mode=settings.local_only_mode,
                 )
-        if fact_check_status != "error":
+        # Never persist unsuccessful/incomplete fact-checks as completed checkpoints
+        if fact_check_status in ("checked", "not_applicable", "skipped_local_only"):
             cp_status = "skipped" if fact_check_status in ("not_applicable", "skipped_local_only") else "completed"
             db.upsert_stage_checkpoint(
                 post_id=post_id,
@@ -912,7 +959,18 @@ def _run_pipeline_stages(
                 output={"results": fact_check_results, "status": fact_check_status},
                 provider=fc_provider if reconciled.claims else None,
                 model=fc_model if reconciled.claims else None,
+                job_lease=job_lease,
             )
+        elif fact_check_status in ("failed", "error", "unavailable", "deferred", "partially_checked"):
+            # Remove stale/incompatible checkpoint so unsuccessful evaluations are never reused,
+            # while preserving prior valid fact-check evidence on failed refresh.
+            db.delete_stage_checkpoints(post_id, ["factcheck"])
+            if fact_check_status in ("failed", "error", "unavailable", "deferred"):
+                prior_fc = (post.get("previous_analysis") or {})
+                prev_results = prior_fc.get("fact_check_results") or post.get("fact_check_results") or []
+                prev_status = prior_fc.get("fact_check_status") or post.get("fact_check_status")
+                if prev_status == "checked" and prev_results and not fact_check_results:
+                    fact_check_results = prev_results
 
     if not reconciled.claims:
         tracker.finish_stage("factcheck", "skipped", f"No factual claims were extracted.{fc_reused_note}")
@@ -920,12 +978,17 @@ def _run_pipeline_stages(
         tracker.finish_stage("factcheck", "skipped", f"Fact-check skipped because LOCAL_ONLY_MODE is enabled.{fc_reused_note}")
     elif fact_check_status == "not_applicable":
         tracker.finish_stage("factcheck", "skipped", f"Extracted statements were opinions, not checkable claims.{fc_reused_note}")
-    elif fact_check_status == "error":
+    elif fact_check_status == "partially_checked":
+        tracker.finish_stage("factcheck", "partial", f"Partially checked {len(fact_check_results)} claim(s); one or more failed.")
+    elif fact_check_status in ("unavailable", "deferred"):
+        tracker.finish_stage("factcheck", "unavailable", "Fact-check unavailable or deferred.")
+    elif fact_check_status in ("failed", "error"):
         tracker.finish_stage("factcheck", "failed", "Fact-check evaluation failed.")
     else:
         tracker.finish_stage("factcheck", "completed", f"Checked {len(fact_check_results)} claim(s).{fc_reused_note}")
 
-    # 10. Atomic publication (never clobbering concurrent user edits) + checkpointed embedding
+    # 10. Atomic publication (never clobbering concurrent user edits or stale leases) + checkpointed embedding
+    _assert_lease_if_bound(db, job_lease, post_id)
     tracker.start_stage("finalize", "Saving final analysis and updating similarity index...")
     now = utc_now_iso()
     updated, concurrent_edit = db.publish_analysis_atomically(
@@ -954,6 +1017,7 @@ def _run_pipeline_stages(
             "analyzed_at": now,
         },
         expected_edit_revision=expected_edit_revision,
+        job_lease=job_lease,
     )
 
     if updated:
@@ -984,7 +1048,7 @@ def _run_pipeline_stages(
             if embedding_updater_fn is not None:
                 embedding_updater_fn(updated)
             else:
-                update_post_embedding(db, settings, updated)
+                update_post_embedding(db, settings, updated, job_lease=job_lease)
             db.upsert_stage_checkpoint(
                 post_id=post_id,
                 stage_key="embedding",
@@ -993,6 +1057,7 @@ def _run_pipeline_stages(
                 algorithm_version=STAGE_ALGORITHM_VERSIONS["embedding"],
                 status="completed",
                 output={"indexed": True},
+                job_lease=job_lease,
             )
             emb_note = ""
         else:

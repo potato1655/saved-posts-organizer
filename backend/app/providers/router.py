@@ -7,6 +7,7 @@ from pathlib import Path
 
 from app.budget import ensure_llm_budget
 from app.config import Settings
+from app.containment import AnalysisDispatchBlockedError, ensure_analysis_dispatch_allowed
 from app.db import Database
 from app.logging_setup import get_stage_logger
 from app.providers.base import (
@@ -17,6 +18,7 @@ from app.providers.base import (
     ProviderUnavailableError,
     RateLimitError,
     classify_provider_exception,
+    classify_provider_failure,
     estimate_input_tokens,
     sanitize_error_message,
 )
@@ -109,6 +111,7 @@ class ProviderRouter:
             outcome = "rate_limited" if isinstance(exc, RateLimitError) else (
                 "unavailable" if isinstance(exc, ProviderUnavailableError) else "failed"
             )
+            safe_err = self._safe_error(exc)
             self.db.record_provider_event(
                 post_id=post_id,
                 operation=operation,
@@ -122,8 +125,45 @@ class ProviderRouter:
                 http_status=http_status,
                 retry_after_seconds=retry_after,
                 used_fallback=used_fallback,
-                sanitized_error=self._safe_error(exc),
+                sanitized_error=safe_err,
             )
+            failure = classify_provider_failure(exc)
+            suspends = bool(failure["suspends_provider"])
+            if provider_name == "mock" and category not in (
+                "daily_quota_exhausted",
+                "quota_exhausted",
+                "auth_error",
+                "billing_or_permission",
+                "model_invalid",
+            ):
+                suspends = False
+            # Persist suspension when primary fails without automatic Ollama fallback
+            auto_with_fallback = (
+                self.settings.llm_provider.lower().strip() == "auto"
+                and self.settings.ollama_fallback_enabled
+                and self.settings.ollama_enabled
+                and not used_fallback
+                and provider_name == "gemini"
+            )
+            if suspends and not auto_with_fallback:
+                from datetime import datetime, timedelta, timezone
+
+                delay = failure["retry_after_seconds"] or 60.0
+                suspended_until = (
+                    None
+                    if failure["requires_manual_action"]
+                    else (datetime.now(timezone.utc) + timedelta(seconds=max(1.0, float(delay)))).isoformat()
+                )
+                self.db.upsert_provider_suspension(
+                    provider=provider_name,
+                    scope=str(failure["scope"] or "provider"),
+                    model=model_id if failure["scope"] == "model" else "",
+                    error_category=category,
+                    reason=safe_err,
+                    retry_after_seconds=retry_after,
+                    suspended_until=suspended_until,
+                    requires_manual_action=bool(failure["requires_manual_action"]),
+                )
             raise
 
     def generate(
@@ -140,6 +180,13 @@ class ProviderRouter:
         log = get_stage_logger("llm_router", post_id=post_id)
         mode = self.settings.llm_provider.lower().strip()
         estimated_tokens = estimate_input_tokens(prompt, system_prompt, image_paths)
+
+        ensure_analysis_dispatch_allowed(
+            self.db,
+            self.settings,
+            operation=operation,
+            target_provider=mode if mode in ("gemini", "ollama", "mock") else None,
+        )
 
         try:
             ensure_llm_budget(self.db, self.settings)
@@ -235,6 +282,13 @@ class ProviderRouter:
             log.info("LOCAL_ONLY_MODE enabled; skipping cloud Gemini and using explicitly enabled Ollama")
         elif self.settings.gemini_api_key.strip():
             try:
+                ensure_analysis_dispatch_allowed(
+                    self.db,
+                    self.settings,
+                    operation=operation,
+                    target_provider="gemini",
+                    target_model=self.settings.gemini_model,
+                )
                 return self._call_and_record(
                     self.gemini,
                     prompt,
@@ -247,6 +301,12 @@ class ProviderRouter:
                     estimated_tokens=estimated_tokens,
                     used_fallback=False,
                 )
+            except AnalysisDispatchBlockedError as exc:
+                if exc.state != "provider_suspended" or not self.settings.ollama_fallback_enabled:
+                    raise
+                primary_err = exc
+                fallback_used = True
+                log.warning("Gemini suspended; falling back to explicitly enabled Ollama")
             except (RateLimitError, ProviderUnavailableError) as exc:
                 primary_err = exc
                 if not self.settings.ollama_fallback_enabled:

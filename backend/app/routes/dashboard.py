@@ -24,6 +24,7 @@ from app.auth import (
     require_dashboard_auth_mutating,
 )
 from app.budget import get_budget_status
+from app.containment import evaluate_analysis_dispatch
 from app.queue import get_effective_processing_state
 from app.pipeline.media import (
     IMAGE_EXTENSIONS,
@@ -566,12 +567,21 @@ def dashboard_reanalyze_post(post_id: str, request: Request) -> dict[str, Any]:
     )
     updated = db.begin_reanalysis_snapshot(post_id, progress=queued_progress)
     job_id = db.enqueue_job(post_id, job_type="reanalysis", max_attempts=settings.queue_max_retries)
+    processing = evaluate_analysis_dispatch(db, settings)
+    msg = (
+        "Re-analysis queued."
+        if processing["dispatch_allowed"]
+        else f"Re-analysis queued, but dispatch is currently blocked ({processing['label']}: {processing.get('reason') or 'paused'})."
+    )
     return {
         "ok": True,
         "post_id": post_id,
         "job_id": job_id,
         "status": (updated or existing)["status"],
         "reanalysis_in_progress": bool((updated or existing).get("reanalysis_in_progress")),
+        "dispatch_allowed": bool(processing["dispatch_allowed"]),
+        "processing_state": processing["state"],
+        "message": msg,
     }
 
 

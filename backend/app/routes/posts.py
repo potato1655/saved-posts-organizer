@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 from urllib.parse import urlsplit
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from app.budget import get_budget_status
+from app.containment import evaluate_analysis_dispatch
 from app.db import utc_now_iso
 from app.logging_setup import get_stage_logger
 from app.models import (
@@ -226,7 +227,7 @@ def update_post(post_id: str, payload: PostUpdateRequest, request: Request) -> P
 
 
 @router.post("/{post_id}/reanalyze", response_model=PostResponse)
-def reanalyze_post(post_id: str, request: Request) -> PostResponse:
+def reanalyze_post(post_id: str, request: Request, response: Response) -> PostResponse:
     db = request.app.state.db
     settings = request.app.state.settings
     existing = db.get_post(post_id)
@@ -241,6 +242,9 @@ def reanalyze_post(post_id: str, request: Request) -> PostResponse:
         ),
     )
     db.enqueue_job(post_id, job_type="reanalyze", max_attempts=settings.queue_max_retries)
+    processing = evaluate_analysis_dispatch(db, settings)
+    response.headers["X-Analysis-Dispatch-State"] = str(processing["state"])
+    response.headers["X-Analysis-Dispatch-Allowed"] = "true" if processing["dispatch_allowed"] else "false"
     refreshed = db.get_post(post_id) or existing
     return _to_post_response(refreshed)
 

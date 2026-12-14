@@ -195,9 +195,17 @@ def normalize_analysis_progress(post: dict[str, Any]) -> dict[str, Any]:
 class PipelineProgressTracker:
     """Persists per-stage transitions to SQLite as the pipeline executes."""
 
-    def __init__(self, db: Any, post_id: str, captured_at: str | None = None) -> None:
+    def __init__(
+        self,
+        db: Any,
+        post_id: str,
+        captured_at: str | None = None,
+        *,
+        job_lease: Any = None,
+    ) -> None:
         self._db = db
         self._post_id = post_id
+        self._job_lease = job_lease
         self._state = build_initial_progress(
             captured_at=captured_at,
             capture_detail="Raw post metadata persisted.",
@@ -213,7 +221,11 @@ class PipelineProgressTracker:
 
     def _persist(self) -> None:
         self._state["updated_at"] = _now_iso()
-        self._db.update_post_fields(self._post_id, {"analysis_progress": deepcopy(self._state)})
+        self._db.update_post_fields(
+            self._post_id,
+            {"analysis_progress": deepcopy(self._state)},
+            job_lease=self._job_lease,
+        )
 
     def start_stage(self, key: str, detail: str) -> None:
         now = _now_iso()

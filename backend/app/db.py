@@ -6,12 +6,72 @@ import json
 import sqlite3
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.models import PostCaptureRequest
 from app.pipeline.progress import build_initial_progress, normalize_analysis_progress
+
+
+class StaleLeaseError(RuntimeError):
+    """Raised when a worker attempts a state or result write after losing lease ownership."""
+
+
+@dataclass(frozen=True)
+class JobLeaseContext:
+    job_id: int
+    post_id: str
+    worker_id: str
+    claim_token: str
+    claim_generation: int
+
+
+EPHEMERAL_CDN_QUERY_PARAMS = frozenset(
+    {
+        "oh",
+        "oe",
+        "_nc_ht",
+        "_nc_cat",
+        "_nc_ohc",
+        "_nc_gid",
+        "_nc_sid",
+        "_nc_ad",
+        "_nc_eui2",
+        "ccb",
+        "efg",
+        "edm",
+        "ig_cache_key",
+        "igsh",
+        "igshid",
+        "__a",
+        "dl",
+        "stp",
+    }
+)
+
+
+def normalize_media_identity_url(raw_url: str) -> str:
+    """Normalizes CDN URLs by removing ephemeral signature/tracking query params while keeping functional params."""
+    text = (raw_url or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return text
+    if not parts.scheme or not parts.netloc:
+        return text
+    kept = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in EPHEMERAL_CDN_QUERY_PARAMS
+    ]
+    kept.sort(key=lambda pair: (pair[0], pair[1]))
+    clean_query = urlencode(kept, doseq=True)
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, clean_query, ""))
 
 
 def utc_now_iso() -> str:
@@ -385,6 +445,20 @@ class Database:
             ("phase2b1_controls_leases_checkpoints", now),
         )
 
+        # Migration 3: Phase 2B.1.1 durable ownership fencing on analysis_jobs
+        self._ensure_table_columns(
+            conn,
+            "analysis_jobs",
+            [
+                ("claim_token", "TEXT"),
+                ("claim_generation", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (3, ?, ?)",
+            ("phase2b1_ownership_fencing", now),
+        )
+
     def ping(self) -> bool:
         try:
             with self.connect() as conn:
@@ -472,6 +546,73 @@ class Database:
         stripped = (text or "").strip()
         return stripped.endswith("...") or stripped.endswith("…")
 
+    @staticmethod
+    def _media_item_url(item: Any) -> str:
+        if isinstance(item, str):
+            return item.strip()
+        if isinstance(item, dict):
+            return str(item.get("url") or "").strip()
+        return ""
+
+    @staticmethod
+    def _media_item_kind(item: Any) -> str:
+        if isinstance(item, dict):
+            return str(item.get("kind") or "unknown").lower()
+        return "unknown"
+
+    @classmethod
+    def _media_identity_key(cls, item: Any) -> str:
+        url = cls._media_item_url(item)
+        if not url:
+            return ""
+        return normalize_media_identity_url(url)
+
+    @classmethod
+    def _dedupe_media_items(cls, items: list[Any]) -> list[Any]:
+        seen: set[str] = set()
+        out: list[Any] = []
+        for item in items:
+            key = cls._media_identity_key(item)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append(item)
+        return out
+
+    @classmethod
+    def _refresh_signed_urls(cls, base_items: list[Any], incoming_items: list[Any]) -> list[Any]:
+        incoming_by_key = {
+            cls._media_identity_key(it): it
+            for it in incoming_items
+            if cls._media_identity_key(it)
+        }
+        refreshed: list[Any] = []
+        for idx, item in enumerate(base_items):
+            key = cls._media_identity_key(item)
+            inc = incoming_by_key.get(key)
+            if inc is not None:
+                old_kind = cls._media_item_kind(item)
+                new_kind = cls._media_item_kind(inc)
+                # Keep higher-fidelity item (never downgrade video to image)
+                if old_kind == "video" and new_kind != "video":
+                    refreshed.append(item)
+                else:
+                    if isinstance(inc, dict) and isinstance(item, dict):
+                        merged_item = dict(item)
+                        merged_item["url"] = cls._media_item_url(inc)
+                        if new_kind != "unknown":
+                            merged_item["kind"] = new_kind
+                        if "index" in item:
+                            merged_item["index"] = item["index"]
+                        else:
+                            merged_item.setdefault("index", idx)
+                        refreshed.append(merged_item)
+                    else:
+                        refreshed.append(inc)
+            else:
+                refreshed.append(item)
+        return refreshed
+
     @classmethod
     def _merge_captured_media(
         cls,
@@ -483,26 +624,84 @@ class Database:
         existing_source: str | None,
         new_source: str | None,
     ) -> tuple[list[Any], str]:
-        if not new_media:
-            return existing_media, (new_type if existing_type == "unknown" and new_type != "unknown" else existing_type)
-        if not existing_media:
-            return new_media, (new_type if new_type != "unknown" else existing_type)
+        old_clean = cls._dedupe_media_items(existing_media)
+        new_clean = cls._dedupe_media_items(new_media)
+        if not new_clean:
+            return old_clean, (new_type if existing_type == "unknown" and new_type != "unknown" else existing_type)
+        if not old_clean:
+            return new_clean, (new_type if new_type != "unknown" else existing_type)
 
         def _has_video(items: list[Any]) -> bool:
-            for item in items:
-                if isinstance(item, dict) and str(item.get("kind") or "").lower() == "video":
-                    return True
-            return False
+            return any(cls._media_item_kind(it) == "video" for it in items)
 
-        old_has_video = _has_video(existing_media) or existing_type in ("video", "reel")
-        new_has_video = _has_video(new_media) or new_type in ("video", "reel")
-        # Never downgrade a multi-slide carousel or video capture to a weak single-image card
-        if (len(existing_media) > 1 or old_has_video) and not new_has_video and len(new_media) <= 1:
-            if cls._capture_source_rank(new_source) <= cls._capture_source_rank(existing_source):
-                return existing_media, existing_type
-        if old_has_video and not _has_video(new_media) and _has_video(existing_media):
-            return existing_media, existing_type
-        return new_media, (new_type if new_type != "unknown" else existing_type)
+        old_has_video = _has_video(old_clean) or existing_type in ("video", "reel")
+        new_has_video = _has_video(new_clean) or new_type in ("video", "reel")
+        old_rank = cls._capture_source_rank(existing_source)
+        new_rank = cls._capture_source_rank(new_source)
+        is_grid = str(new_source or "").lower() == "saved_tab"
+
+        # Grid captures must never degrade or pollute richer existing evidence
+        if is_grid and (old_rank > 1 or len(old_clean) > 1 or old_has_video):
+            return cls._refresh_signed_urls(old_clean, new_clean), existing_type
+
+        # Video evidence must never be downgraded to thumbnail-only
+        if old_has_video and not _has_video(new_clean):
+            return cls._refresh_signed_urls(old_clean, new_clean), existing_type
+
+        # Strictly fewer items (e.g. 2->1, 3->2, 5->2) must never discard prior slides
+        if len(new_clean) < len(old_clean):
+            return cls._refresh_signed_urls(old_clean, new_clean), existing_type
+
+        # Equal count: refresh if identical identity set, or upgrade only if provenance/video is strictly better
+        if len(new_clean) == len(old_clean):
+            old_keys = [cls._media_identity_key(x) for x in old_clean]
+            new_keys = [cls._media_identity_key(x) for x in new_clean]
+            if old_keys == new_keys:
+                return cls._refresh_signed_urls(old_clean, new_clean), (
+                    new_type if (existing_type == "unknown" and new_type != "unknown") else existing_type
+                )
+            if (new_has_video and not old_has_video) or (new_rank > old_rank):
+                merged_type = new_type if new_type != "unknown" else existing_type
+                if len(new_clean) > 1 and merged_type in ("unknown", "image"):
+                    merged_type = "carousel"
+                return new_clean, merged_type
+            # Ambiguous equal-count partial capture: preserve existing evidence without concatenating blindly
+            return cls._refresh_signed_urls(old_clean, new_clean), existing_type
+
+        # Strictly more items from non-grid source -> upgrade to more complete recapture
+        merged_type = new_type if new_type != "unknown" else existing_type
+        if len(new_clean) > 1 and merged_type in ("unknown", "image"):
+            merged_type = "carousel"
+        return new_clean, merged_type
+
+    @classmethod
+    def _merge_captured_comments(cls, existing_comments: list[Any], new_comments: list[Any]) -> list[Any]:
+        if not new_comments:
+            return existing_comments
+        if not existing_comments:
+            return new_comments
+
+        def _comment_key(c: Any) -> tuple[str, str]:
+            if isinstance(c, dict):
+                return (str(c.get("author") or "").strip().lower(), str(c.get("text") or "").strip())
+            return ("", str(c or "").strip())
+
+        merged: list[Any] = []
+        index_by_key: dict[tuple[str, str], int] = {}
+        for item in [*existing_comments, *new_comments]:
+            key = _comment_key(item)
+            if not key[1]:
+                continue
+            if key in index_by_key:
+                idx = index_by_key[key]
+                prev = merged[idx]
+                if isinstance(prev, dict) and isinstance(item, dict):
+                    if int(item.get("likes") or 0) > int(prev.get("likes") or 0):
+                        merged[idx] = item
+            else:
+                index_by_key[key] = len(merged)
+                merged.append(item)
+        return merged[:50]
 
     def upsert_captured_post(self, payload: PostCaptureRequest) -> tuple[dict[str, Any], bool]:
         """Stores raw post immediately before any analysis, preserving richer prior captures."""
@@ -574,17 +773,30 @@ class Database:
             new_caption = (payload.caption or "").strip()
             merged_caption: str | None = existing["caption"]
             if new_caption:
-                if not old_caption.strip():
+                old_s = old_caption.strip()
+                new_trunc = self._is_caption_truncated(new_caption)
+                old_trunc = self._is_caption_truncated(old_s)
+                old_rank = self._capture_source_rank(old_source)
+                new_rank = self._capture_source_rank(payload.source)
+                if not old_s:
                     merged_caption = payload.caption
-                elif self._is_caption_truncated(new_caption) and not self._is_caption_truncated(old_caption):
+                elif new_caption == old_s:
                     merged_caption = existing["caption"]
-                elif (
-                    self._capture_source_rank(payload.source) < self._capture_source_rank(old_source)
-                    and len(new_caption) < len(old_caption.strip())
-                ):
+                elif new_trunc and not old_trunc:
                     merged_caption = existing["caption"]
+                elif not new_trunc and old_trunc:
+                    merged_caption = payload.caption
+                elif new_trunc and old_trunc:
+                    merged_caption = payload.caption if len(new_caption) >= len(old_s) else existing["caption"]
+                elif new_rank < old_rank and len(new_caption) < len(old_s):
+                    merged_caption = existing["caption"]
+                elif len(new_caption) < len(old_s) and (old_s.startswith(new_caption) or new_caption in old_s):
+                    # Shorter substring/partial DOM snippet from equivalent source must not truncate full caption
+                    merged_caption = existing["caption"]
+                elif new_rank >= old_rank:
+                    merged_caption = payload.caption
                 else:
-                    merged_caption = payload.caption
+                    merged_caption = existing["caption"]
 
             old_tags = _json_loads(existing["hashtags_json"], [])
             merged_hashtags = list(old_tags)
@@ -596,12 +808,7 @@ class Database:
                     seen_tags.add(t_str.lower())
 
             old_comments = _json_loads(existing["top_comments_json"], [])
-            if new_comments and len(new_comments) >= len(old_comments):
-                merged_comments = new_comments
-            elif new_comments and not old_comments:
-                merged_comments = new_comments
-            else:
-                merged_comments = old_comments
+            merged_comments = self._merge_captured_comments(old_comments, new_comments)
 
             old_media = _json_loads(existing["media_urls_json"], [])
             merged_media, merged_media_type = self._merge_captured_media(
@@ -699,6 +906,7 @@ class Database:
         fields: dict[str, Any],
         *,
         increment_edit_revision: bool = False,
+        job_lease: JobLeaseContext | dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if not fields and not increment_edit_revision:
             return self.get_post(post_id)
@@ -735,11 +943,16 @@ class Database:
             assignments.append("edit_revision = COALESCE(edit_revision, 0) + 1")
 
         assignments.append("updated_at = ?")
-        values.append(utc_now_iso())
+        now = utc_now_iso()
+        values.append(now)
         values.append(post_id)
 
         sql = f"UPDATE posts SET {', '.join(assignments)} WHERE id = ?"
         with self.connect() as conn:
+            if job_lease is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                if not self._verify_job_lease_conn(conn, job_lease, now_iso=now):
+                    raise StaleLeaseError(f"Stale or expired lease blocked update_post_fields for post {post_id}")
             conn.execute(sql, values)
         return self.get_post(post_id)
 
@@ -903,6 +1116,43 @@ class Database:
                     return int(dup["id"])
                 raise
 
+    @staticmethod
+    def _extract_lease_fields(job_lease: JobLeaseContext | dict[str, Any]) -> tuple[int, str, int | None]:
+        if isinstance(job_lease, JobLeaseContext):
+            return int(job_lease.job_id), str(job_lease.claim_token), int(job_lease.claim_generation)
+        gen = job_lease.get("claim_generation")
+        return int(job_lease["job_id"]), str(job_lease["claim_token"] or ""), (int(gen) if gen is not None else None)
+
+    @classmethod
+    def _verify_job_lease_conn(
+        cls,
+        conn: sqlite3.Connection,
+        job_lease: JobLeaseContext | dict[str, Any],
+        *,
+        now_iso: str | None = None,
+    ) -> bool:
+        job_id, token, gen = cls._extract_lease_fields(job_lease)
+        if not token:
+            return False
+        now = now_iso or utc_now_iso()
+        row = conn.execute(
+            """
+            SELECT 1 FROM analysis_jobs
+            WHERE id = ?
+              AND status = 'running'
+              AND claim_token IS NOT NULL
+              AND claim_token = ?
+              AND (? IS NULL OR claim_generation = ?)
+              AND (lease_expires_at IS NULL OR lease_expires_at > ?)
+            """,
+            (job_id, token, gen, gen, now),
+        ).fetchone()
+        return row is not None
+
+    def is_job_lease_valid(self, job_lease: JobLeaseContext | dict[str, Any]) -> bool:
+        with self.connect() as conn:
+            return self._verify_job_lease_conn(conn, job_lease)
+
     def fetch_due_job(
         self,
         worker_id: str | None = None,
@@ -912,9 +1162,11 @@ class Database:
 
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
-        lease_expires = (now_dt + timedelta(seconds=max(30, int(lease_seconds)))).isoformat()
+        lease_expires = (now_dt + timedelta(seconds=max(1, int(lease_seconds)))).isoformat()
         owner = (worker_id or "default-worker").strip() or "default-worker"
+        claim_token = uuid.uuid4().hex
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """
                 SELECT j.* FROM analysis_jobs j
@@ -931,28 +1183,40 @@ class Database:
             ).fetchone()
             if not row:
                 return None
+            prev_gen = int(row["claim_generation"] or 0) if "claim_generation" in row.keys() else 0
             cur = conn.execute(
                 """
                 UPDATE analysis_jobs
                 SET status = 'running',
                     attempts = attempts + 1,
                     worker_id = ?,
+                    claim_token = ?,
+                    claim_generation = COALESCE(claim_generation, 0) + 1,
                     heartbeat_at = ?,
                     lease_expires_at = ?,
                     updated_at = ?
-                WHERE id = ? AND status IN ('queued', 'retry_wait')
+                WHERE id = ?
+                  AND status IN ('queued', 'retry_wait')
+                  AND COALESCE(claim_generation, 0) = ?
                 """,
-                (owner, now, lease_expires, now, row["id"]),
+                (owner, claim_token, now, lease_expires, now, row["id"], prev_gen),
             )
             if cur.rowcount == 0:
                 return None
             updated = conn.execute("SELECT * FROM analysis_jobs WHERE id = ?", (row["id"],)).fetchone()
             return dict(updated)
 
-    def complete_job(self, job_id: int) -> None:
+    def complete_job(
+        self,
+        job_id: int,
+        *,
+        claim_token: str | None = None,
+        claim_generation: int | None = None,
+    ) -> bool:
         now = utc_now_iso()
         with self.connect() as conn:
-            conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
                 """
                 UPDATE analysis_jobs
                 SET status = 'completed',
@@ -960,13 +1224,19 @@ class Database:
                     deferred_reason = NULL,
                     last_error_category = NULL,
                     worker_id = NULL,
+                    claim_token = NULL,
                     lease_expires_at = NULL,
                     heartbeat_at = NULL,
                     updated_at = ?
                 WHERE id = ?
+                  AND status = 'running'
+                  AND ((? IS NULL AND claim_token IS NULL) OR (claim_token IS NOT NULL AND claim_token = ?))
+                  AND (? IS NULL OR claim_generation = ?)
+                  AND (lease_expires_at IS NULL OR lease_expires_at > ?)
                 """,
-                (now, job_id),
+                (now, job_id, claim_token, claim_token, claim_generation, claim_generation, now),
             )
+            return cur.rowcount > 0
 
     def reschedule_job(
         self,
@@ -977,11 +1247,14 @@ class Database:
         *,
         is_quota_deferral: bool = False,
         error_category: str | None = None,
-    ) -> None:
+        claim_token: str | None = None,
+        claim_generation: int | None = None,
+    ) -> bool:
         now = utc_now_iso()
-        if is_quota_deferral:
-            with self.connect() as conn:
-                conn.execute(
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if is_quota_deferral:
+                cur = conn.execute(
                     """
                     UPDATE analysis_jobs
                     SET status = 'retry_wait',
@@ -992,18 +1265,34 @@ class Database:
                         next_run_at = ?,
                         last_error = ?,
                         worker_id = NULL,
+                        claim_token = NULL,
                         lease_expires_at = NULL,
                         heartbeat_at = NULL,
                         updated_at = ?
                     WHERE id = ?
+                      AND status = 'running'
+                      AND ((? IS NULL AND claim_token IS NULL) OR (claim_token IS NOT NULL AND claim_token = ?))
+                      AND (? IS NULL OR claim_generation = ?)
+                      AND (lease_expires_at IS NULL OR lease_expires_at > ?)
                     """,
-                    (error_msg, error_category, next_run_at, error_msg, now, job_id),
+                    (
+                        error_msg,
+                        error_category,
+                        next_run_at,
+                        error_msg,
+                        now,
+                        job_id,
+                        claim_token,
+                        claim_token,
+                        claim_generation,
+                        claim_generation,
+                        now,
+                    ),
                 )
-            return
+                return cur.rowcount > 0
 
-        new_status = "failed" if failed_permanently else "retry_wait"
-        with self.connect() as conn:
-            conn.execute(
+            new_status = "failed" if failed_permanently else "retry_wait"
+            cur = conn.execute(
                 """
                 UPDATE analysis_jobs
                 SET status = ?,
@@ -1012,13 +1301,31 @@ class Database:
                     next_run_at = ?,
                     last_error = ?,
                     worker_id = NULL,
+                    claim_token = NULL,
                     lease_expires_at = NULL,
                     heartbeat_at = NULL,
                     updated_at = ?
                 WHERE id = ?
+                  AND status = 'running'
+                  AND ((? IS NULL AND claim_token IS NULL) OR (claim_token IS NOT NULL AND claim_token = ?))
+                  AND (? IS NULL OR claim_generation = ?)
+                  AND (lease_expires_at IS NULL OR lease_expires_at > ?)
                 """,
-                (new_status, error_category, next_run_at, error_msg, now, job_id),
+                (
+                    new_status,
+                    error_category,
+                    next_run_at,
+                    error_msg,
+                    now,
+                    job_id,
+                    claim_token,
+                    claim_token,
+                    claim_generation,
+                    claim_generation,
+                    now,
+                ),
             )
+            return cur.rowcount > 0
 
     def queue_depth(self) -> int:
         with self.connect() as conn:
@@ -1900,20 +2207,34 @@ class Database:
                 return item
         return None
 
-    def renew_job_lease(self, job_id: int, worker_id: str, lease_seconds: int = 300) -> bool:
+    def renew_job_lease(
+        self,
+        job_id: int,
+        worker_id: str,
+        lease_seconds: int = 300,
+        *,
+        claim_token: str | None = None,
+        claim_generation: int | None = None,
+    ) -> bool:
         from datetime import timedelta
 
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
-        lease_expires = (now_dt + timedelta(seconds=max(30, int(lease_seconds)))).isoformat()
+        lease_expires = (now_dt + timedelta(seconds=max(1, int(lease_seconds)))).isoformat()
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
                 """
                 UPDATE analysis_jobs
                 SET heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
-                WHERE id = ? AND status = 'running' AND worker_id = ?
+                WHERE id = ?
+                  AND status = 'running'
+                  AND worker_id = ?
+                  AND ((? IS NULL AND claim_token IS NULL) OR (claim_token IS NOT NULL AND claim_token = ?))
+                  AND (? IS NULL OR claim_generation = ?)
+                  AND (lease_expires_at IS NULL OR lease_expires_at > ?)
                 """,
-                (now, lease_expires, now, job_id, worker_id),
+                (now, lease_expires, now, job_id, worker_id, claim_token, claim_token, claim_generation, claim_generation, now),
             )
             return cur.rowcount > 0
 
@@ -1992,12 +2313,17 @@ class Database:
                 "jobs": stale,
             }
 
-        now = now_iso or utc_now_iso()
+        now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        legacy_cutoff = (now_dt - timedelta(seconds=max(1, int(legacy_grace_seconds)))).isoformat()
         recovered_ids: list[int] = []
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             for item in stale:
                 job_id = int(item["id"])
                 post_id = item["post_id"]
+                expected_token = str(item.get("claim_token") or "")
+                expected_gen = int(item.get("claim_generation") or 0)
                 cur = conn.execute(
                     """
                     UPDATE analysis_jobs
@@ -2007,12 +2333,18 @@ class Database:
                         last_error = 'Recovered stale interrupted running job lease.',
                         last_error_category = 'interrupted_lease',
                         worker_id = NULL,
+                        claim_token = NULL,
                         lease_expires_at = NULL,
                         heartbeat_at = NULL,
                         updated_at = ?
-                    WHERE id = ? AND status = 'running'
+                    WHERE id = ?
+                      AND status = 'running'
+                      AND COALESCE(claim_token, '') = ?
+                      AND COALESCE(claim_generation, 0) = ?
+                      AND ((lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+                           OR (lease_expires_at IS NULL AND updated_at <= ?))
                     """,
-                    (now, now, job_id),
+                    (now, now, job_id, expected_token, expected_gen, now, legacy_cutoff),
                 )
                 if cur.rowcount > 0:
                     recovered_ids.append(job_id)
@@ -2169,9 +2501,16 @@ class Database:
         artifact_refs: list[str] | None = None,
         provider: str | None = None,
         model: str | None = None,
+        job_lease: JobLeaseContext | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self.connect() as conn:
+            if job_lease is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                if not self._verify_job_lease_conn(conn, job_lease, now_iso=now):
+                    raise StaleLeaseError(
+                        f"Stale or expired lease blocked checkpoint commit ({stage_key}) for post {post_id}"
+                    )
             conn.execute(
                 """
                 INSERT INTO analysis_stage_checkpoints (
@@ -2274,9 +2613,19 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def begin_reanalysis_snapshot(self, post_id: str, *, progress: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    def begin_reanalysis_snapshot(
+        self,
+        post_id: str,
+        *,
+        progress: dict[str, Any] | None = None,
+        job_lease: JobLeaseContext | dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         now = utc_now_iso()
         with self.connect() as conn:
+            if job_lease is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                if not self._verify_job_lease_conn(conn, job_lease, now_iso=now):
+                    raise StaleLeaseError(f"Stale or expired lease blocked begin_reanalysis_snapshot for post {post_id}")
             row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
             if not row:
                 return None
@@ -2326,6 +2675,7 @@ class Database:
         analysis_fields: dict[str, Any],
         *,
         expected_edit_revision: int | None = None,
+        job_lease: JobLeaseContext | dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, bool]:
         """
         Atomically publishes analysis outputs while NEVER overwriting user-owned fields
@@ -2354,6 +2704,10 @@ class Database:
         }
         now = utc_now_iso()
         with self.connect() as conn:
+            if job_lease is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                if not self._verify_job_lease_conn(conn, job_lease, now_iso=now):
+                    raise StaleLeaseError(f"Stale or expired lease blocked publish_analysis_atomically for post {post_id}")
             row = conn.execute("SELECT edit_revision FROM posts WHERE id = ?", (post_id,)).fetchone()
             if not row:
                 return None, False
@@ -2395,9 +2749,16 @@ class Database:
         *,
         final_failure: bool = False,
         progress: dict[str, Any] | None = None,
+        job_lease: JobLeaseContext | dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         now = utc_now_iso()
         with self.connect() as conn:
+            if job_lease is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                if not self._verify_job_lease_conn(conn, job_lease, now_iso=now):
+                    raise StaleLeaseError(
+                        f"Stale or expired lease blocked preserve_previous_analysis_on_failure for post {post_id}"
+                    )
             row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
             if not row:
                 return None

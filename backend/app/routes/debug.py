@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from app.config import BACKEND_DIR
+from app.containment import AnalysisDispatchBlockedError, ensure_analysis_dispatch_allowed
 from app.models import PostCaptureRequest
 from app.pipeline.runner import run_post_analysis
 from app.providers.router import ProviderRouter
@@ -44,7 +46,7 @@ def debug_post(post_id: str, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Post not found")
 
     debug_dir = settings.resolve_path(settings.debug_output_dir) / post_id
-    jobs = [j for j in db.list_jobs(limit=100) if j["post_id"] == post_id]
+    jobs = db.get_post_jobs(post_id, limit=50)
     return {
         "post": post,
         "jobs": jobs,
@@ -54,26 +56,52 @@ def debug_post(post_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.post("/replay/{post_id}")
-def debug_replay_post(post_id: str, request: Request) -> dict[str, Any]:
-    """Synchronously replays the analysis pipeline for a single post and returns the updated debug bundle."""
+def debug_replay_post(post_id: str, request: Request) -> Any:
+    """Synchronously replays the analysis pipeline for a single post if containment policy permits."""
     db = request.app.state.db
     settings = request.app.state.settings
     if not db.get_post(post_id):
         raise HTTPException(status_code=404, detail="Post not found")
 
-    router_inst = ProviderRouter(settings=settings, db=db)
-    run_post_analysis(db, settings, router_inst, post_id)
+    try:
+        ensure_analysis_dispatch_allowed(db, settings, operation="debug_replay")
+        router_inst = ProviderRouter(settings=settings, db=db)
+        run_post_analysis(db, settings, router_inst, post_id)
+    except AnalysisDispatchBlockedError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "code": "analysis_dispatch_blocked",
+                "state": exc.state,
+                "processing": exc.processing,
+            },
+        )
     return debug_post(post_id, request)
 
 
 @router.post("/fixtures/load")
-def load_sample_fixtures(request: Request, analyze: bool = False) -> dict[str, Any]:
+def load_sample_fixtures(request: Request, analyze: bool = False) -> Any:
     """Loads sample fixture posts from backend/fixtures/sample_posts.json without hitting Instagram."""
     db = request.app.state.db
     settings = request.app.state.settings
     fixture_path = BACKEND_DIR / "fixtures" / "sample_posts.json"
     if not fixture_path.exists():
         raise HTTPException(status_code=404, detail="Fixture file not found")
+
+    if analyze:
+        try:
+            ensure_analysis_dispatch_allowed(db, settings, operation="debug_fixtures_analyze")
+        except AnalysisDispatchBlockedError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "code": "analysis_dispatch_blocked",
+                    "state": exc.state,
+                    "processing": exc.processing,
+                },
+            )
 
     items = json.loads(fixture_path.read_text(encoding="utf-8"))
     router_inst = ProviderRouter(settings=settings, db=db)
@@ -83,7 +111,19 @@ def load_sample_fixtures(request: Request, analyze: bool = False) -> dict[str, A
         post, _ = db.upsert_captured_post(payload)
         loaded_ids.append(post["id"])
         if analyze:
-            run_post_analysis(db, settings, router_inst, post["id"])
+            try:
+                run_post_analysis(db, settings, router_inst, post["id"])
+            except AnalysisDispatchBlockedError as exc:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "detail": str(exc),
+                        "code": "analysis_dispatch_blocked",
+                        "state": exc.state,
+                        "processing": exc.processing,
+                        "loaded_before_block": loaded_ids,
+                    },
+                )
         else:
             db.enqueue_job(post["id"], job_type="full_analysis", max_attempts=settings.queue_max_retries)
 

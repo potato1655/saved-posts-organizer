@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from app.config import Settings
+from app.db import normalize_media_identity_url
 from app.pipeline.media import compute_file_sha256, validate_cached_media_file
 
 STAGE_ALGORITHM_VERSIONS: dict[str, str] = {
-    "media_retrieval": "1",
+    "media_retrieval": "2",
     "video_frames": "1",
     "audio_extraction": "1",
     "ocr": "1",
@@ -20,7 +21,7 @@ STAGE_ALGORITHM_VERSIONS: dict[str, str] = {
     "similar_posts": "1",
     "reconcile": "1",
     "collection": "1",
-    "factcheck": "1",
+    "factcheck": "2",
     "embedding": "1",
 }
 
@@ -103,6 +104,23 @@ def select_reusable_checkpoint(
     if not validate_checkpoint_artifacts(post_dir, artifact_refs, validate_media=validate_media_artifacts):
         return None
     return cp
+
+
+def normalize_media_urls_for_fingerprint(media_urls: Sequence[Any]) -> list[dict[str, Any]]:
+    """Normalizes media items for checkpoint fingerprinting so signed URL refreshes do not churn."""
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(media_urls or []):
+        if isinstance(item, str):
+            normalized.append({"url": normalize_media_identity_url(item), "kind": "unknown", "index": idx})
+        elif isinstance(item, dict):
+            normalized.append(
+                {
+                    "url": normalize_media_identity_url(str(item.get("url") or "")),
+                    "kind": str(item.get("kind") or "unknown").lower(),
+                    "index": int(item.get("index") if item.get("index") is not None else idx),
+                }
+            )
+    return normalized
 
 
 def active_llm_descriptor(settings: Settings, *, modality: str = "text") -> tuple[str, str]:
