@@ -7,6 +7,25 @@ document.addEventListener('DOMContentLoaded', async () => {
   const statusBox = document.getElementById('statusBox');
   const saveBtn = document.getElementById('saveBtn');
   const openDashboardBtn = document.getElementById('openDashboardBtn');
+  const manualDashboardLink = document.getElementById('manualDashboardLink');
+
+  function setStatus(text, isError = false) {
+    statusBox.textContent = text;
+    statusBox.classList.toggle('is-error', Boolean(isError));
+  }
+
+  function showManualFallback(backendUrl) {
+    if (!manualDashboardLink) return;
+    try {
+      const parsed = new URL((backendUrl || 'http://127.0.0.1:8765').trim());
+      if (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
+        manualDashboardLink.href = `${parsed.origin}/dashboard`;
+        manualDashboardLink.hidden = false;
+      }
+    } catch (_err) {
+      // ignore invalid URL
+    }
+  }
 
   async function refreshStatus() {
     const settingsResp = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
@@ -23,9 +42,15 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (healthResp?.ok) {
         const h = healthResp.data;
         const mode = h.local_only_mode ? `${h.provider_mode}/local-only` : h.provider_mode;
+        statusBox.classList.remove('is-error');
         statusBox.textContent = `Backend: OK (${mode}) | Auth: ${authLabel} | Queue: ${h.queue_depth} | Moves today: ${s.moveStats.count}/${s.dailyMoveCap}`;
+        if (!s.hasApiToken) {
+          showManualFallback(s.backendUrl);
+        } else if (manualDashboardLink) {
+          manualDashboardLink.hidden = true;
+        }
       } else {
-        statusBox.textContent = `Backend unreachable (${healthResp?.error || 'offline'}). Auth: ${authLabel} | Moves today: ${s.moveStats.count}/${s.dailyMoveCap}`;
+        setStatus(`Backend unreachable (${healthResp?.error || 'offline'}). Auth: ${authLabel} | Moves today: ${s.moveStats.count}/${s.dailyMoveCap}`, false);
       }
     }
   }
@@ -52,15 +77,18 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (openDashboardBtn) {
     openDashboardBtn.addEventListener('click', async () => {
       openDashboardBtn.disabled = true;
+      setStatus('Requesting dashboard session...', false);
       try {
         const resp = await chrome.runtime.sendMessage({ type: 'OPEN_DASHBOARD' });
         if (!resp?.ok) {
-          statusBox.textContent = `Open Dashboard failed: ${resp?.error || 'unknown error'}`;
+          setStatus(resp?.error || 'Open Dashboard failed: unexpected error.', true);
+          showManualFallback(resp?.backendUrl || backendUrlEl.value);
         } else {
           window.close();
         }
       } catch (err) {
-        statusBox.textContent = `Open Dashboard failed: ${err?.message || String(err)}`;
+        setStatus(`Open Dashboard failed: ${err?.message || String(err)}`, true);
+        showManualFallback(backendUrlEl.value);
       } finally {
         openDashboardBtn.disabled = false;
       }

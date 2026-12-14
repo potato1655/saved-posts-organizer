@@ -30,7 +30,11 @@
     <h1>Opening Local Dashboard…</h1>
     <p id="statusMsg" class="muted">Completing single-use authenticated session handoff to your local backend.</p>
     <p id="errorMsg" class="error" hidden></p>
-    <form id="handoffForm" method="POST" hidden>
+    <p id="manualWrap" class="muted" hidden>
+      <a id="manualLink" href="http://127.0.0.1:8765/dashboard" style="color:#4c8dff;">Open Dashboard Manually</a>
+      (paste your LOCAL_API_TOKEN as recovery).
+    </p>
+    <form id="handoffForm" method="POST" enctype="application/x-www-form-urlencoded" hidden>
       <input id="bootstrapTokenInput" type="hidden" name="bootstrap_token" value="" />
     </form>
   </div>
