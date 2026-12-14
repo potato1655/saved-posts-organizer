@@ -190,7 +190,10 @@ def _run_pipeline_stages(
 
     summary_text = reconciled.summary
     if media_res.unavailable_layers:
-        notice = f"[Incomplete analysis — unavailable layers: {', '.join(media_res.unavailable_layers)}]"
+        if "thumbnail_only" in media_res.unavailable_layers:
+            notice = f"[Thumbnail-only analysis — video unavailable; unavailable layers: {', '.join(media_res.unavailable_layers)}]"
+        else:
+            notice = f"[Incomplete analysis — unavailable layers: {', '.join(media_res.unavailable_layers)}]"
         if not summary_text.startswith(notice):
             summary_text = f"{notice} {summary_text}".strip()
 

@@ -206,3 +206,128 @@ def test_low_confidence_routes_to_needs_review(tmp_path: Path):
     analyzed = run_post_analysis(db, settings, router, post["id"])
     assert analyzed["confidence"] < 0.55
     assert analyzed["status"] == "needs_review"
+
+
+def _create_silent_mp4(path: Path, duration_sec: float = 2.0) -> Path:
+    fps = 5
+    total_frames = int(duration_sec * fps)
+    with av.open(str(path), mode="w") as container:
+        vstream = container.add_stream("mpeg4", rate=fps)
+        vstream.width = 96
+        vstream.height = 96
+        vstream.pix_fmt = "yuv420p"
+        for i in range(total_frames):
+            img = Image.new("RGB", (96, 96), color=(i * 20 % 255, 140, 200))
+            frame = av.VideoFrame.from_image(img)
+            for pkt in vstream.encode(frame):
+                container.mux(pkt)
+        for pkt in vstream.encode():
+            container.mux(pkt)
+    return path
+
+
+def test_reel_and_image_unavailable_layer_detection(tmp_path: Path):
+    db = Database(tmp_path / "layers.db")
+    db.init_schema()
+    cache_dir = tmp_path / "media_cache"
+    settings = Settings(
+        db_path=str(tmp_path / "layers.db"),
+        media_cache_dir=str(cache_dir),
+        debug_output_dir=str(tmp_path / "dbg"),
+        trusted_local_media_roots=[str(tmp_path)],
+        llm_provider="mock",
+        embedding_backend="hash",
+    )
+    router = ProviderRouter(settings=settings, db=db)
+
+    thumb_path = tmp_path / "thumb.jpg"
+    Image.new("RGB", (64, 64), color=(50, 120, 200)).save(thumb_path, format="JPEG")
+
+    # 1. Reel with thumbnail only
+    p_thumb, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/reel/REEL_THUMB_ONLY/",
+            caption="Quick cooking recipe reel",
+            media_urls=[{"url": str(thumb_path), "kind": "image", "index": 0}],
+            unsupported_media=[{"kind": "video", "scheme": "blob"}],
+            media_type="reel",
+        )
+    )
+    res_thumb = run_post_analysis(db, settings, router, p_thumb["id"], ocr_fn=lambda _p: "THUMB OCR")
+    assert len(res_thumb["visual_descriptions"]) >= 1
+    assert res_thumb["ocr_text"] == "THUMB OCR"
+    assert res_thumb["audio_classification"] == "unavailable"
+    assert set(res_thumb["unavailable_layers"]) == {
+        "thumbnail_only",
+        "video_frames",
+        "audio_classification",
+        "audio_transcription",
+    }
+    assert "Thumbnail-only analysis" in res_thumb["ai_summary"]
+
+    # 2. Reel with video and audio
+    mp4_av = _create_synthetic_mp4(tmp_path / "reel_av.mp4", duration_sec=2.0, speech_like=True)
+    p_av, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/reel/REEL_AV/",
+            caption="Reel with speech",
+            media_urls=[{"url": str(mp4_av), "kind": "video", "index": 0}],
+            media_type="reel",
+        )
+    )
+    res_av = run_post_analysis(
+        db,
+        settings,
+        router,
+        p_av["id"],
+        ocr_fn=lambda _p: "",
+        transcribe_fn=lambda _p: "Spoken words",
+    )
+    assert res_av["unavailable_layers"] == []
+    assert res_av["transcript"] == "Spoken words"
+
+    # 3. Reel with video but legitimately no audio track
+    mp4_silent = _create_silent_mp4(tmp_path / "reel_silent.mp4", duration_sec=2.0)
+    p_silent, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/reel/REEL_SILENT/",
+            caption="Silent timelapse reel",
+            media_urls=[{"url": str(mp4_silent), "kind": "video", "index": 0}],
+            media_type="reel",
+        )
+    )
+    res_silent = run_post_analysis(db, settings, router, p_silent["id"], ocr_fn=lambda _p: "")
+    assert res_silent["unavailable_layers"] == []
+    assert res_silent["audio_classification"] == "none"
+
+    # 4. Reel with no available media
+    p_none, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/reel/REEL_NO_MEDIA/",
+            caption="Reel with no media",
+            media_urls=[],
+            media_type="reel",
+        )
+    )
+    res_none = run_post_analysis(db, settings, router, p_none["id"])
+    assert set(res_none["unavailable_layers"]) == {
+        "visual_analysis",
+        "ocr",
+        "video_frames",
+        "audio_classification",
+        "audio_transcription",
+    }
+    assert res_none["audio_classification"] == "unavailable"
+
+    # 5. Regular image post is not marked as missing video
+    p_img, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/p/IMG_ONLY/",
+            caption="Regular photo post",
+            media_urls=[{"url": str(thumb_path), "kind": "image", "index": 0}],
+            media_type="image",
+        )
+    )
+    res_img = run_post_analysis(db, settings, router, p_img["id"], ocr_fn=lambda _p: "")
+    assert res_img["unavailable_layers"] == []
+    assert len(res_img["visual_descriptions"]) >= 1

@@ -33,7 +33,8 @@ Defined in `backend/app/db.py`:
 
 1. **Media Caching & Decoding (`backend/app/pipeline/media.py`)**
    - Reuses validated existing cached files in `MEDIA_CACHE_DIR/{post_id}/` when present; in `LOCAL_ONLY_MODE=true`, never performs outbound HTTP downloads and records missing/invalid layers in `unavailable_layers`.
-   - When downloading remote media, enforces `MEDIA_ALLOWED_HOST_SUFFIXES`, public-IP DNS validation, `PinnedPublicIPBackend` connection-level IP pinning (preventing DNS rebinding TOCTOU while keeping TLS SNI/Host verification), per-redirect validation, byte size caps, and `Content-Type` + magic-byte signature validation.
+   - Browser-only `blob:` / `data:` references (such as Reel MSE streams) are filtered at capture time and recorded in `raw_captured.unsupported_media`; when a Reel has only a thumbnail and no video file, `thumbnail_only`, `video_frames`, `audio_classification`, and `audio_transcription` are marked unavailable while thumbnail OCR/vision proceeds. (A video file that legitimately has no audio stream is not marked unavailable.)
+   - When downloading remote media, enforces fail-closed `MEDIA_ALLOWED_HOST_SUFFIXES`, public-IP DNS validation, `PinnedHTTPTransport` (`httpcore.ConnectionPool` + `PinnedPublicIPBackend` connection-level IP pinning preserving TLS SNI/certificate verification and `Host` headers), per-redirect validation, byte size caps, and `Content-Type` + magic-byte signature validation.
    - For videos/Reels, uses PyAV (`av`) to sample `FRAME_SAMPLE_MIN..FRAME_SAMPLE_MAX` frames scaled by duration and extract a 16kHz mono WAV track.
    - For carousels, includes every captured slide image.
 2. **On-Screen Text OCR (`backend/app/pipeline/ocr.py`)**

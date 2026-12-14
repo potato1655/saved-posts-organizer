@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -42,6 +42,14 @@ class Settings(BaseSettings):
             "instagram.com",
         ]
     )
+
+    @field_validator("media_allowed_host_suffixes")
+    @classmethod
+    def _validate_media_host_suffixes(cls, value: list[str]) -> list[str]:
+        cleaned = [s.strip().lower().lstrip(".").rstrip(".") for s in value if s and s.strip()]
+        if not cleaned:
+            raise ValueError("media_allowed_host_suffixes cannot be empty (fail-closed CDN allowlist required).")
+        return cleaned
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.8-flash"

@@ -5,6 +5,22 @@
 window.SPOExtractor = (() => {
   const S = () => window.INSTAGRAM_SELECTORS;
 
+  function isHttpUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    try {
+      const parsed = new URL(rawUrl.trim());
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function getUrlScheme(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return 'unknown';
+    const match = rawUrl.trim().match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+    return match ? match[1].toLowerCase() : 'relative';
+  }
+
   function normalizePostUrl(rawHref) {
     if (!rawHref) return window.location.href.split('?')[0].replace(/\/+$/, '');
     try {
@@ -77,36 +93,45 @@ window.SPOExtractor = (() => {
 
   function extractMediaUrls(root, postUrl) {
     const media = [];
+    const unsupportedMedia = [];
     const seen = new Set();
+    let sawVideoElement = false;
 
     root.querySelectorAll(S().video).forEach((v) => {
+      sawVideoElement = true;
       const src = v.getAttribute('src') || v.currentSrc;
-      if (src && !seen.has(src)) {
-        seen.add(src);
+      if (!src || seen.has(src)) return;
+      seen.add(src);
+      if (isHttpUrl(src)) {
         media.push({ url: src, kind: 'video', index: media.length });
+      } else {
+        unsupportedMedia.push({ kind: 'video', scheme: getUrlScheme(src) });
       }
     });
 
     root.querySelectorAll(S().image).forEach((img) => {
       const src = img.getAttribute('src') || img.currentSrc;
-      if (src && !seen.has(src) && !src.includes('s150x150')) {
-        seen.add(src);
+      if (!src || seen.has(src) || src.includes('s150x150')) return;
+      seen.add(src);
+      if (isHttpUrl(src)) {
         media.push({ url: src, kind: 'image', index: media.length });
+      } else {
+        unsupportedMedia.push({ kind: 'image', scheme: getUrlScheme(src) });
       }
     });
 
     let mediaType = 'unknown';
     if (String(postUrl).includes('/reel/')) {
       mediaType = 'reel';
-    } else if (media.length > 1) {
+    } else if (media.length + unsupportedMedia.length > 1) {
       mediaType = 'carousel';
-    } else if (media.some((m) => m.kind === 'video')) {
+    } else if (sawVideoElement || media.some((m) => m.kind === 'video')) {
       mediaType = 'video';
     } else if (media.some((m) => m.kind === 'image')) {
       mediaType = 'image';
     }
 
-    return { mediaUrls: media, mediaType };
+    return { mediaUrls: media, unsupportedMedia, mediaType };
   }
 
   function extractExistingCollectionsFromPage() {
@@ -130,7 +155,7 @@ window.SPOExtractor = (() => {
     const { caption, hashtags } = extractCaptionAndHashtags(articleEl);
     const posted_at = extractTimestamp(articleEl);
     const top_comments = extractTopComments(articleEl);
-    const { mediaUrls, mediaType } = extractMediaUrls(articleEl, url);
+    const { mediaUrls, unsupportedMedia, mediaType } = extractMediaUrls(articleEl, url);
     const existing_collections = extractExistingCollectionsFromPage();
 
     return {
@@ -143,13 +168,15 @@ window.SPOExtractor = (() => {
       posted_at,
       top_comments,
       media_urls: mediaUrls,
+      unsupported_media: unsupportedMedia,
       media_type: mediaType,
       existing_collections,
       source,
       raw_captured: {
         page_url: window.location.href,
         captured_at: new Date().toISOString(),
-        source
+        source,
+        unsupported_media: unsupportedMedia
       }
     };
   }
@@ -158,7 +185,10 @@ window.SPOExtractor = (() => {
     const url = normalizePostUrl(linkEl.getAttribute('href'));
     const shortcode = extractShortcode(url);
     const img = linkEl.querySelector('img');
-    const media_urls = img?.src ? [{ url: img.src, kind: 'image', index: 0 }] : [];
+    const rawImgSrc = img?.src || img?.getAttribute('src') || '';
+    const media_urls = rawImgSrc && isHttpUrl(rawImgSrc) ? [{ url: rawImgSrc, kind: 'image', index: 0 }] : [];
+    const unsupported_media =
+      rawImgSrc && !isHttpUrl(rawImgSrc) ? [{ kind: 'image', scheme: getUrlScheme(rawImgSrc) }] : [];
     const alt = img?.getAttribute('alt') || null;
     const media_type = String(url).includes('/reel/') ? 'reel' : media_urls.length ? 'image' : 'unknown';
 
@@ -172,20 +202,29 @@ window.SPOExtractor = (() => {
       posted_at: null,
       top_comments: [],
       media_urls,
+      unsupported_media,
       media_type,
       existing_collections: extractExistingCollectionsFromPage(),
       source: 'saved_tab',
       raw_captured: {
         page_url: window.location.href,
         captured_at: new Date().toISOString(),
-        from_grid_tile: true
+        from_grid_tile: true,
+        unsupported_media
       }
     };
   }
 
-  return {
+  const api = {
+    isHttpUrl,
+    getUrlScheme,
     normalizePostUrl,
+    extractMediaUrls,
     extractFromArticle,
     extractFromSavedGridLink
   };
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
+  return api;
 })();

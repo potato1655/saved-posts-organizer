@@ -45,6 +45,7 @@ class PostCaptureRequest(BaseModel):
     posted_at: str | None = None
     top_comments: list[CommentItem | dict[str, Any] | str] = Field(default_factory=list)
     media_urls: list[str | MediaItem | dict[str, Any]] = Field(default_factory=list)
+    unsupported_media: list[dict[str, Any]] = Field(default_factory=list)
     media_type: str = "unknown"
     existing_collections: list[str] = Field(default_factory=list)
     source: str = "saved_tab"  # saved_tab | save_click | fixture | manual

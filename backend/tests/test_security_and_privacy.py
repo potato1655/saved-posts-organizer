@@ -23,9 +23,12 @@ from app.pipeline.embeddings import compute_embedding
 from app.pipeline.factcheck import run_fact_check_pass
 from app.pipeline.media import (
     MediaSecurityError,
+    PinnedHTTPTransport,
     PinnedPublicIPBackend,
+    build_pinned_http_client,
     cache_media_items,
     download_media_safely,
+    is_allowed_media_host,
     prepare_post_media,
     validate_media_url,
 )
@@ -686,3 +689,338 @@ def test_local_only_mode_missing_and_invalid_cache_records_unavailable_layers(tm
     assert media_res.media_paths == []
     assert media_res.invalid_media_count == 1
     assert set(media_res.unavailable_layers) == {"visual_analysis", "ocr"}
+
+
+# --- Phase 1.2: blob capture resilience, composed transport IP-pinning & TLS, fail-closed allowlist ---
+
+
+def test_capture_preserves_metadata_when_blob_or_data_media_urls_present(tmp_path: Path):
+    settings = Settings(
+        db_path=str(tmp_path / "blob.db"),
+        media_cache_dir=str(tmp_path / "media_cache"),
+        debug_output_dir=str(tmp_path / "dbg"),
+        llm_provider="mock",
+        embedding_backend="hash",
+        local_only_mode=True,
+        enable_background_worker=False,
+        api_token="tok-blob-test",
+    )
+    app = create_app(settings)
+    with TestClient(app, headers={"Authorization": "Bearer tok-blob-test"}) as api_client:
+        resp = api_client.post(
+            "/posts/capture",
+            json={
+                "url": "https://www.instagram.com/reel/BLOB_REEL_1/",
+                "author": "chef_reel",
+                "caption": "Quick sourdough recipe video #sourdough #recipe",
+                "hashtags": ["sourdough", "recipe"],
+                "top_comments": [{"author": "baker1", "text": "Great crumb!", "likes": 4}],
+                "media_urls": [
+                    {"url": "blob:https://www.instagram.com/1111-2222-3333", "kind": "video", "index": 0},
+                    {"url": "https://scontent.cdninstagram.com/v/thumb.jpg", "kind": "image", "index": 1},
+                    {"url": "data:image/gif;base64,R0lGODlhAQABAAAAACw=", "kind": "image", "index": 2},
+                ],
+                "media_type": "reel",
+                "source": "save_click",
+            },
+        )
+        assert resp.status_code == 201
+        created = resp.json()
+        assert created["caption"] == "Quick sourdough recipe video #sourdough #recipe"
+        assert created["author"] == "chef_reel"
+        assert len(created["media_urls"]) == 1
+        assert created["media_urls"][0]["url"] == "https://scontent.cdninstagram.com/v/thumb.jpg"
+
+        stored = app.state.db.get_post(created["id"])
+        assert stored["raw_captured"]["unsupported_media"] == [
+            {"kind": "video", "scheme": "blob"},
+            {"kind": "image", "scheme": "data"},
+        ]
+
+        # Pre-cache the thumbnail and run local analysis: thumbnail succeeds, video layers marked unavailable
+        thumb_dir = tmp_path / "media_cache" / created["id"]
+        thumb_dir.mkdir(parents=True, exist_ok=True)
+        (thumb_dir / "item_0.jpg").write_bytes(_make_jpeg_bytes())
+
+        router = ProviderRouter(settings=settings, db=app.state.db)
+        analyzed = run_post_analysis(app.state.db, settings, router, created["id"], ocr_fn=lambda _p: "RECIPE")
+        assert analyzed["status"] == "analyzed"
+        assert analyzed["ocr_text"] == "RECIPE"
+        assert len(analyzed["visual_descriptions"]) >= 1
+        assert analyzed["audio_classification"] == "unavailable"
+        assert set(analyzed["unavailable_layers"]) == {
+            "thumbnail_only",
+            "video_frames",
+            "audio_classification",
+            "audio_transcription",
+        }
+        assert "Thumbnail-only analysis" in analyzed["ai_summary"]
+
+
+def test_extension_extractor_filters_blob_urls_via_node():
+    script = r"""
+    const assert = require('assert');
+    global.window = { location: { href: 'https://www.instagram.com/reel/XYZ/', pathname: '/reel/XYZ/' } };
+    require('./extension/config/selectors.js');
+    const extractor = require('./extension/content/extractor.js');
+
+    const fakeArticle = {
+      querySelector(sel) {
+        if (sel.includes('a[href*="/p/"]')) return { getAttribute: () => '/reel/XYZ/' };
+        if (sel.includes('header')) return { textContent: 'chef_demo', getAttribute: () => '/chef_demo/' };
+        if (sel.includes('time')) return { getAttribute: () => '2026-12-01T10:00:00Z' };
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'h1') return [{ textContent: 'Sourdough reel caption #baking' }];
+        if (sel.includes('explore/tags')) return [{ textContent: '#baking' }];
+        if (sel.includes('video')) {
+          return [{ getAttribute: () => null, currentSrc: 'blob:https://www.instagram.com/uuid-123' }];
+        }
+        if (sel.includes('img')) {
+          return [{ getAttribute: () => 'https://scontent.cdninstagram.com/v/thumb.jpg', currentSrc: '' }];
+        }
+        return [];
+      }
+    };
+
+    const res = extractor.extractFromArticle(fakeArticle, 'save_click');
+    assert.strictEqual(res.media_type, 'reel');
+    assert.strictEqual(res.media_urls.length, 1);
+    assert.strictEqual(res.media_urls[0].url, 'https://scontent.cdninstagram.com/v/thumb.jpg');
+    assert.deepStrictEqual(res.unsupported_media, [{ kind: 'video', scheme: 'blob' }]);
+    assert.deepStrictEqual(res.raw_captured.unsupported_media, [{ kind: 'video', scheme: 'blob' }]);
+    console.log('EXTRACTOR_BLOB_FILTER_OK');
+    """
+    proc = subprocess.run(
+        ["node", "-e", script],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "EXTRACTOR_BLOB_FILTER_OK" in proc.stdout
+
+
+def test_fail_closed_empty_cdn_allowlist():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Settings(media_allowed_host_suffixes=[])
+    with pytest.raises(ValidationError):
+        Settings(media_allowed_host_suffixes=["", "  "])
+
+    assert is_allowed_media_host("scontent.cdninstagram.com", []) is False
+    with pytest.raises(MediaSecurityError, match="fail-closed"):
+        validate_media_url("https://scontent.cdninstagram.com/pic.jpg", allowed_host_suffixes=[])
+
+
+def test_composed_pinned_http_client_wire_and_rebinding(monkeypatch):
+    import http.server
+    import threading
+    import httpcore
+
+    jpeg = _make_jpeg_bytes()
+    observed_hosts: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            observed_hosts.append(self.headers.get("Host", ""))
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(jpeg)))
+            self.end_headers()
+            self.wfile.write(jpeg)
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        # 1. Composed build_pinned_http_client exercises PinnedHTTPTransport -> ConnectionPool -> PinnedPublicIPBackend
+        orig_connect = httpcore.SyncBackend.connect_tcp
+        pinned_targets: list[str] = []
+
+        def routed_connect(self, host, target_port, timeout=None, local_address=None, socket_options=None):
+            pinned_targets.append(host)
+            # Route the validated public IP onto our local test server socket
+            actual_host = "127.0.0.1" if host == "93.184.216.34" else host
+            return orig_connect(
+                self,
+                actual_host,
+                target_port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+
+        monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", routed_connect)
+
+        with build_pinned_http_client(resolve_dns=lambda _h, _p: ["93.184.216.34"]) as composed_client:
+            assert isinstance(composed_client._transport, PinnedHTTPTransport)
+            data, kind, ext = download_media_safely(
+                f"http://scontent.cdninstagram.com:{port}/photo.jpg",
+                resolve_dns=lambda _h, _p: ["93.184.216.34"],
+                client=composed_client,
+            )
+
+        assert data == jpeg
+        assert kind == "image"
+        assert ext == ".jpg"
+        assert pinned_targets == ["93.184.216.34"]
+        assert observed_hosts == [f"scontent.cdninstagram.com:{port}"]
+
+        # 2. DNS rebinding caught inside the composed transport before TCP connect
+        dns_calls = {"n": 0}
+
+        def rebind_dns(_h: str, _p: int) -> list[str]:
+            dns_calls["n"] += 1
+            return ["93.184.216.34"] if dns_calls["n"] == 1 else ["127.0.0.1"]
+
+        with build_pinned_http_client(resolve_dns=rebind_dns) as rebind_client:
+            with pytest.raises(MediaSecurityError, match="non-public IP"):
+                download_media_safely(
+                    f"http://scontent.cdninstagram.com:{port}/photo.jpg",
+                    resolve_dns=rebind_dns,
+                    client=rebind_client,
+                )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_composed_pinned_http_client_real_tls_sni_and_cert_verification(tmp_path: Path, monkeypatch):
+    import http.server
+    import shutil
+    import ssl
+    import threading
+    import httpcore
+
+    openssl_bin = shutil.which("openssl")
+    if not openssl_bin:
+        pytest.skip("openssl binary not installed; skipping live TLS SNI handshake test")
+
+    jpeg = _make_jpeg_bytes()
+
+    def _gen_cert(cn_host: str, prefix: str) -> tuple[Path, Path]:
+        key_p = tmp_path / f"{prefix}.key"
+        crt_p = tmp_path / f"{prefix}.crt"
+        cnf_p = tmp_path / f"{prefix}.cnf"
+        cnf_p.write_text(
+            f"[req]\n"
+            f"distinguished_name=dn\n"
+            f"x509_extensions=v3\n"
+            f"prompt=no\n"
+            f"[dn]\nCN={cn_host}\n"
+            f"[v3]\nsubjectAltName=DNS:{cn_host}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                openssl_bin,
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                str(key_p),
+                "-out",
+                str(crt_p),
+                "-days",
+                "1",
+                "-config",
+                str(cnf_p),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return crt_p, key_p
+
+    valid_crt, valid_key = _gen_cert("scontent.cdninstagram.com", "valid")
+    wrong_crt, wrong_key = _gen_cert("wrong.example.com", "wrong")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(jpeg)))
+            self.end_headers()
+            self.wfile.write(jpeg)
+
+        def log_message(self, *_args):
+            pass
+
+    orig_connect = httpcore.SyncBackend.connect_tcp
+
+    def routed_connect(self, host, target_port, timeout=None, local_address=None, socket_options=None):
+        actual_host = "127.0.0.1" if host == "93.184.216.34" else host
+        return orig_connect(
+            self,
+            actual_host,
+            target_port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", routed_connect)
+
+    # Start valid TLS server for scontent.cdninstagram.com
+    srv_ok = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    srv_ctx_ok = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx_ok.load_cert_chain(certfile=str(valid_crt), keyfile=str(valid_key))
+    srv_ok.socket = srv_ctx_ok.wrap_socket(srv_ok.socket, server_side=True)
+    port_ok = srv_ok.server_address[1]
+    t_ok = threading.Thread(target=srv_ok.serve_forever, daemon=True)
+    t_ok.start()
+
+    # Start mismatched TLS server for wrong.example.com
+    srv_bad = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    srv_ctx_bad = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx_bad.load_cert_chain(certfile=str(wrong_crt), keyfile=str(wrong_key))
+    srv_bad.socket = srv_ctx_bad.wrap_socket(srv_bad.socket, server_side=True)
+    port_bad = srv_bad.server_address[1]
+    t_bad = threading.Thread(target=srv_bad.serve_forever, daemon=True)
+    t_bad.start()
+
+    try:
+        client_ctx = ssl.create_default_context(cafile=str(valid_crt))
+        client_ctx.check_hostname = True
+        client_ctx.verify_mode = ssl.CERT_REQUIRED
+
+        with build_pinned_http_client(
+            resolve_dns=lambda _h, _p: ["93.184.216.34"],
+            ssl_context=client_ctx,
+        ) as tls_client:
+            data, kind, _ = download_media_safely(
+                f"https://scontent.cdninstagram.com:{port_ok}/reel.jpg",
+                resolve_dns=lambda _h, _p: ["93.184.216.34"],
+                client=tls_client,
+            )
+            assert data == jpeg
+            assert kind == "image"
+
+        # Mismatched certificate hostname must fail strict TLS verification even when pinned IP matches
+        bad_client_ctx = ssl.create_default_context(cafile=str(wrong_crt))
+        bad_client_ctx.check_hostname = True
+        bad_client_ctx.verify_mode = ssl.CERT_REQUIRED
+        with build_pinned_http_client(
+            resolve_dns=lambda _h, _p: ["93.184.216.34"],
+            ssl_context=bad_client_ctx,
+        ) as bad_tls_client:
+            with pytest.raises((ssl.SSLError, httpcore.ConnectError)):
+                download_media_safely(
+                    f"https://scontent.cdninstagram.com:{port_bad}/reel.jpg",
+                    resolve_dns=lambda _h, _p: ["93.184.216.34"],
+                    client=bad_tls_client,
+                )
+    finally:
+        srv_ok.shutdown()
+        srv_ok.server_close()
+        srv_bad.shutdown()
+        srv_bad.server_close()

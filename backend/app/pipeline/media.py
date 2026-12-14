@@ -8,10 +8,11 @@ import math
 import re
 import shutil
 import socket
+import ssl
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 from urllib.parse import urljoin, urlsplit
 
 import httpcore
@@ -78,9 +79,9 @@ def is_public_ip(ip_str: str) -> bool:
 
 
 def is_allowed_media_host(hostname: str, allowed_host_suffixes: Sequence[str]) -> bool:
-    """Matches hostname against configured domain suffixes on exact DNS label boundaries."""
+    """Matches hostname against configured domain suffixes on exact DNS label boundaries (fails closed)."""
     if not allowed_host_suffixes:
-        return True
+        return False
     host = hostname.strip().lower().rstrip(".")
     if not host:
         return False
@@ -129,7 +130,10 @@ def validate_media_url(
 
     port = parts.port or (443 if scheme == "https" else 80)
 
-    # Reject literal IPs if non-public or when hostname suffix allowlist is enforced
+    if allowed_host_suffixes is None or not any(s.strip() for s in allowed_host_suffixes):
+        raise MediaSecurityError("Media host allowlist is empty; refusing download (fail-closed).")
+
+    # Reject literal IPs (even public ones) when CDN hostname allowlist is enforced
     is_ip_literal = False
     try:
         ipaddress.ip_address(hostname.split("%", 1)[0])
@@ -140,11 +144,9 @@ def validate_media_url(
     if is_ip_literal:
         if not is_public_ip(hostname):
             raise MediaSecurityError(f"Blocked non-public IP address: {hostname}")
-        if allowed_host_suffixes:
-            raise MediaSecurityError(f"IP literal media host '{hostname}' is not in allowed CDN suffixes")
-        return raw, [hostname]
+        raise MediaSecurityError(f"IP literal media host '{hostname}' is not in allowed CDN suffixes")
 
-    if allowed_host_suffixes and not is_allowed_media_host(hostname, allowed_host_suffixes):
+    if not is_allowed_media_host(hostname, allowed_host_suffixes):
         raise MediaSecurityError(f"Media host '{hostname}' is outside allowed CDN suffixes")
 
     resolver = resolve_dns or default_dns_resolver
@@ -218,14 +220,75 @@ class PinnedPublicIPBackend(httpcore.SyncBackend):
         raise last_exc or MediaSecurityError(f"Failed TCP connection to validated IPs for {clean_host}")
 
 
+class _PoolResponseStream(httpx.SyncByteStream):
+    """Adapts an httpcore response stream to httpx.SyncByteStream."""
+
+    def __init__(self, core_response: httpcore.Response) -> None:
+        self._core_response = core_response
+
+    def __iter__(self) -> Iterator[bytes]:
+        assert isinstance(self._core_response.stream, Iterator) or hasattr(self._core_response.stream, "__iter__")
+        for chunk in self._core_response.stream:
+            yield chunk
+
+    def close(self) -> None:
+        self._core_response.close()
+
+
+class PinnedHTTPTransport(httpx.BaseTransport):
+    """
+    Supported httpx.BaseTransport wrapping httpcore.ConnectionPool with a public
+    network_backend parameter (PinnedPublicIPBackend), TLS verification enabled,
+    and env proxies disabled.
+    """
+
+    def __init__(
+        self,
+        *,
+        resolve_dns: Callable[[str, int], list[str]] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        self.backend = PinnedPublicIPBackend(resolve_dns=resolve_dns)
+        ctx = ssl_context or ssl.create_default_context()
+        self._pool = httpcore.ConnectionPool(
+            ssl_context=ctx,
+            network_backend=self.backend,
+            retries=0,
+        )
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        core_req = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme,
+                host=request.url.raw_host,
+                port=request.url.port,
+                target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,
+            extensions=request.extensions,
+        )
+        core_resp = self._pool.handle_request(core_req)
+        return httpx.Response(
+            status_code=core_resp.status,
+            headers=core_resp.headers,
+            stream=_PoolResponseStream(core_resp),
+            extensions=core_resp.extensions,
+        )
+
+    def close(self) -> None:
+        self._pool.close()
+
+
 def build_pinned_http_client(
     *,
     timeout_seconds: float = 20.0,
     resolve_dns: Callable[[str, int], list[str]] | None = None,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> httpx.Client:
-    """Constructs an httpx.Client with TLS verification enabled, env proxies disabled, and IP pinning."""
-    transport = httpx.HTTPTransport(verify=True, trust_env=False, retries=0)
-    transport._pool._network_backend = PinnedPublicIPBackend(resolve_dns=resolve_dns)
+    """Constructs an httpx.Client using PinnedHTTPTransport with TLS verification and IP pinning."""
+    transport = PinnedHTTPTransport(resolve_dns=resolve_dns, ssl_context=ssl_context)
     return httpx.Client(
         transport=transport,
         timeout=timeout_seconds,
@@ -743,22 +806,33 @@ def prepare_post_media(
             result.image_paths.append(path)
 
     unavailable: list[str] = []
-    expects_video = media_type in ("video", "reel") or any(
-        isinstance(m, dict) and str(m.get("kind") or "").lower() == "video" for m in media_urls
+    raw_captured = post.get("raw_captured") or {}
+    unsupported_media = list(post.get("unsupported_media") or raw_captured.get("unsupported_media") or [])
+    expects_video = (
+        media_type in ("video", "reel")
+        or any(isinstance(m, dict) and str(m.get("kind") or "").lower() == "video" for m in media_urls)
+        or any(isinstance(u, dict) and str(u.get("kind") or "").lower() == "video" for u in unsupported_media)
     )
-    expects_any_media = bool(media_urls) or media_type in ("image", "carousel", "video", "reel")
+    expects_any_media = bool(media_urls) or bool(unsupported_media) or media_type in ("image", "carousel", "video", "reel")
 
-    if expects_any_media and not result.image_paths:
-        unavailable.extend(["visual_analysis", "ocr"])
-        if expects_video:
-            unavailable.extend(["video_frames", "audio_classification", "audio_transcription"])
-    elif counts["missing"] > 0 or counts["invalid"] > 0:
-        unavailable.append("partial_media_extraction")
-        if expects_video and not result.video_paths:
-            unavailable.extend(["video_frames", "audio_classification", "audio_transcription"])
-    elif result.video_paths and result.audio_path is None and expects_video:
-        # Video file had no decoded audio stream
-        pass
+    if expects_video:
+        if not result.video_paths:
+            if result.image_paths:
+                # Thumbnail/preview image obtained, but video stream is missing/unavailable (e.g. blob: URL)
+                unavailable.extend(["thumbnail_only", "video_frames", "audio_classification", "audio_transcription"])
+            else:
+                unavailable.extend(["visual_analysis", "ocr", "video_frames", "audio_classification", "audio_transcription"])
+        else:
+            # Video file was obtained and decoded; silent video (audio_path is None) is valid, not unavailable
+            if not result.image_paths:
+                unavailable.extend(["visual_analysis", "ocr", "video_frames"])
+            if counts["missing"] > 0 or counts["invalid"] > 0 or unsupported_media:
+                unavailable.append("partial_media_extraction")
+    elif expects_any_media:
+        if not result.image_paths:
+            unavailable.extend(["visual_analysis", "ocr"])
+        elif counts["missing"] > 0 or counts["invalid"] > 0 or unsupported_media:
+            unavailable.append("partial_media_extraction")
 
     result.unavailable_layers = list(dict.fromkeys(unavailable))
     return result

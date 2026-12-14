@@ -69,14 +69,39 @@ def _to_post_response(post: dict[str, Any]) -> PostResponse:
 @router.post("/capture", response_model=PostResponse, status_code=201)
 def capture_post(payload: PostCaptureRequest, request: Request) -> PostResponse:
     """Stores raw post immediately before any analysis, then enqueues analysis job."""
+    filtered_media: list[Any] = []
+    unsupported_media: list[dict[str, Any]] = list(payload.unsupported_media)
+
     for item in payload.media_urls:
         raw_u = item if isinstance(item, str) else item.url if hasattr(item, "url") else str(item.get("url") or "")
+        item_kind = "unknown" if isinstance(item, str) else (item.kind if hasattr(item, "kind") else str(item.get("kind") or "unknown"))
         scheme = urlsplit(raw_u.strip()).scheme.lower()
-        if scheme not in ("http", "https"):
+        if scheme in ("http", "https"):
+            filtered_media.append(item)
+        elif scheme in ("blob", "data"):
+            # Browser-only inline/MSE URLs (e.g. Instagram Reel blob: streams) cannot be fetched
+            # by Python, so strip them from downloadable media_urls while preserving the post capture.
+            unsupported_media.append({"kind": item_kind, "scheme": scheme})
+        else:
             raise HTTPException(
                 status_code=422,
                 detail=f"Only http/https media URLs are accepted via API (rejected scheme: {scheme or 'local_path'}).",
             )
+
+    if unsupported_media or len(filtered_media) != len(payload.media_urls):
+        merged_raw = dict(payload.raw_captured or {})
+        existing_unsupported = list(merged_raw.get("unsupported_media") or [])
+        for entry in unsupported_media:
+            if entry not in existing_unsupported:
+                existing_unsupported.append(entry)
+        merged_raw["unsupported_media"] = existing_unsupported
+        payload = payload.model_copy(
+            update={
+                "media_urls": filtered_media,
+                "unsupported_media": existing_unsupported,
+                "raw_captured": merged_raw,
+            }
+        )
 
     db = request.app.state.db
     settings = request.app.state.settings
