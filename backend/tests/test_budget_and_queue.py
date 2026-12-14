@@ -84,7 +84,8 @@ def test_stats_and_debug_endpoints_and_fixtures(tmp_path):
         debug_output_dir=str(tmp_path / "dbg"),
         llm_provider="mock",
         embedding_backend="hash",
-        enable_background_worker=False,
+        enable_background_worker=True,
+        queue_poll_interval_seconds=60.0,
         debug_mode=True,
         api_token="test-debug-token",
     )

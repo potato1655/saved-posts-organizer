@@ -6,10 +6,33 @@ import json
 import re
 from typing import Any, Callable
 
+from app.containment import AnalysisDispatchBlockedError, ensure_analysis_dispatch_allowed
 from app.db import utc_now_iso
 from app.logging_setup import get_stage_logger
-from app.providers.base import extract_json_from_text
+from app.providers.base import (
+    BudgetExceededError,
+    ProviderError,
+    ProviderUnavailableError,
+    RateLimitError,
+    classify_provider_failure,
+    extract_json_from_text,
+)
 from app.providers.router import ProviderRouter
+
+
+_PROPAGATING_CATEGORIES = frozenset(
+    {
+        "daily_quota_exhausted",
+        "quota_exhausted",
+        "rate_limit",
+        "auth_error",
+        "billing_or_permission",
+        "model_invalid",
+        "service_overload",
+        "budget_exceeded",
+        "timeout_or_network",
+    }
+)
 
 OPINION_MARKERS = (
     "i think",
@@ -75,17 +98,26 @@ def run_fact_check_pass(
         return [], "skipped_local_only"
 
     searcher = search_fn or search_web_ddgs
-    results: list[dict[str, Any]] = []
-    had_error = False
+    ensure_analysis_dispatch_allowed(router.db, router.settings, operation="factcheck_pass")
 
-    for claim in checkable[:5]:
+    results: list[dict[str, Any]] = []
+    success_count = 0
+    failed_count = 0
+    search_failed_count = 0
+
+    for idx, claim in enumerate(checkable[:5]):
         try:
             sources = searcher(claim)
         except Exception as exc:
-            log.warning("Web search failed for claim", extra={"claim": claim, "error": str(exc)})
-            sources = []
+            search_failed_count += 1
+            log.warning(
+                "Web search failed for claim",
+                extra={"claim_index": idx, "error_type": type(exc).__name__},
+            )
+            continue
 
         if not sources:
+            success_count += 1
             results.append(
                 {
                     "claim": claim,
@@ -122,17 +154,48 @@ def run_fact_check_pass(
                 expect_json=True,
                 temperature=0.0,
             )
-            parsed = resp.parsed_json if isinstance(resp.parsed_json, dict) else extract_json_from_text(resp.text)
-            verdict = str((parsed or {}).get("verdict") or "unverifiable").lower().strip()
-            if verdict not in ("supported", "disputed", "unverifiable"):
-                verdict = "unverifiable"
-            explanation = str((parsed or {}).get("explanation") or "")
+        except (AnalysisDispatchBlockedError, RateLimitError, BudgetExceededError, ProviderUnavailableError) as exc:
+            log.warning(
+                "Fact-check aborted on provider/containment error",
+                extra={"claim_index": idx, "error_type": type(exc).__name__, "error_category": getattr(exc, "error_category", None)},
+            )
+            raise
+        except ProviderError as exc:
+            cat = str(classify_provider_failure(exc)["category"])
+            if cat in _PROPAGATING_CATEGORIES or getattr(exc, "requires_manual_action", False):
+                log.warning(
+                    "Fact-check aborted on provider containment error",
+                    extra={"claim_index": idx, "error_category": cat},
+                )
+                raise
+            failed_count += 1
+            log.warning(
+                "Fact-check provider request failed",
+                extra={"claim_index": idx, "error_category": cat},
+            )
+            continue
         except Exception as exc:
-            had_error = True
-            log.warning("LLM fact-check evaluation failed", extra={"claim": claim, "error": str(exc)})
-            verdict = "unverifiable"
-            explanation = f"Fact-check evaluation failed: {exc}"
+            failed_count += 1
+            log.warning(
+                "LLM fact-check evaluation failed",
+                extra={"claim_index": idx, "error_type": type(exc).__name__},
+            )
+            continue
 
+        parsed = resp.parsed_json if isinstance(resp.parsed_json, dict) else extract_json_from_text(resp.text)
+        if not isinstance(parsed, dict) or not parsed.get("verdict"):
+            failed_count += 1
+            log.warning("Malformed JSON response from fact-check provider", extra={"claim_index": idx})
+            continue
+
+        verdict = str(parsed.get("verdict") or "").lower().strip()
+        if verdict not in ("supported", "disputed", "unverifiable"):
+            failed_count += 1
+            log.warning("Invalid verdict value from fact-check provider", extra={"claim_index": idx})
+            continue
+
+        explanation = str(parsed.get("explanation") or "")
+        success_count += 1
         results.append(
             {
                 "claim": claim,
@@ -150,6 +213,23 @@ def run_fact_check_pass(
             }
         )
 
-    status = "error" if had_error and not results else "checked"
-    log.info("Fact-check pass complete", extra={"claims_checked": len(results), "status": status})
+    total_failures = failed_count + search_failed_count
+    if success_count == 0 and search_failed_count > 0 and failed_count == 0:
+        status = "unavailable"
+    elif success_count == 0 and total_failures > 0:
+        status = "failed"
+    elif total_failures > 0 and success_count > 0:
+        status = "partially_checked"
+    else:
+        status = "checked"
+
+    log.info(
+        "Fact-check pass complete",
+        extra={
+            "claims_succeeded": success_count,
+            "claims_failed": failed_count,
+            "search_failed": search_failed_count,
+            "status": status,
+        },
+    )
     return results, status

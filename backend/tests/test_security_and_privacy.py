@@ -337,8 +337,9 @@ def test_gemini_uses_header_and_sanitizes_errors_in_db_and_debug(tmp_path: Path)
     post, _ = db.upsert_captured_post(PostCaptureRequest(url="https://www.instagram.com/p/GERR1/", caption="Test"))
     db.enqueue_job(post["id"], max_attempts=1)
 
-    router = ProviderRouter(settings=settings, db=db, gemini=gemini)
-    process_one_job(db, settings, router)
+    run_settings = settings.model_copy(update={"enable_background_worker": True})
+    router = ProviderRouter(settings=run_settings, db=db, gemini=gemini)
+    process_one_job(db, run_settings, router)
 
     with TestClient(app, headers={"Authorization": "Bearer tok-123456"}) as api_client:
         dbg = api_client.get(f"/debug/post/{post['id']}")
@@ -743,8 +744,9 @@ def test_capture_preserves_metadata_when_blob_or_data_media_urls_present(tmp_pat
         thumb_dir.mkdir(parents=True, exist_ok=True)
         (thumb_dir / "item_0.jpg").write_bytes(_make_jpeg_bytes())
 
-        router = ProviderRouter(settings=settings, db=app.state.db)
-        analyzed = run_post_analysis(app.state.db, settings, router, created["id"], ocr_fn=lambda _p: "RECIPE")
+        run_settings = settings.model_copy(update={"enable_background_worker": True})
+        router = ProviderRouter(settings=run_settings, db=app.state.db)
+        analyzed = run_post_analysis(app.state.db, run_settings, router, created["id"], ocr_fn=lambda _p: "RECIPE")
         assert analyzed["status"] == "analyzed"
         assert analyzed["ocr_text"] == "RECIPE"
         assert len(analyzed["visual_descriptions"]) >= 1

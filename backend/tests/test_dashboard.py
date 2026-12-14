@@ -389,7 +389,7 @@ def test_pipeline_progress_stages_complete_local_only_partial_and_failure(tmp_pa
         debug_output_dir=str(tmp_path / "debug"),
         llm_provider="mock",
         local_only_mode=True,
-        enable_background_worker=False,
+        enable_background_worker=True,
     )
     router = ProviderRouter(settings_local, db, mock=MockProvider())
 
@@ -813,6 +813,18 @@ def test_provider_observability_events_limits_fallback_and_cooldowns(tmp_path: P
     )
 
     with TestClient(app, headers={"Authorization": "Bearer obs-tok"}) as client:
+        active_settings = settings.model_copy(update={"enable_background_worker": True})
+        active_router = ProviderRouter(
+            active_settings,
+            db,
+            gemini=GeminiProvider(api_key=secret_key, model="gemini-3.8-flash", client=gemini_client),
+            ollama=OllamaProvider(
+                base_url="http://127.0.0.1:11434",
+                vision_model="qwen2.5vl:7b",
+                text_model="qwen2.5:7b",
+                client=ollama_client,
+            ),
+        )
         post_id = _capture_sample(
             client,
             "https://www.instagram.com/p/OBS1/",
@@ -821,7 +833,7 @@ def test_provider_observability_events_limits_fallback_and_cooldowns(tmp_path: P
         )
         db.update_post_fields(post_id, {"user_note": private_note})
 
-        assert process_one_job(db, settings, router) is True
+        assert process_one_job(db, active_settings, active_router) is True
 
         # Simulate a second post queued and rate-limited by both Gemini and Ollama to test cooldown view
         post2_id = _capture_sample(
@@ -834,12 +846,12 @@ def test_provider_observability_events_limits_fallback_and_cooldowns(tmp_path: P
             transport=httpx.MockTransport(lambda req: (_ for _ in ()).throw(httpx.ConnectError("down")))
         )
         cooldown_router = ProviderRouter(
-            settings,
+            active_settings,
             db,
             gemini=GeminiProvider(api_key=secret_key, model="gemini-3.8-flash", client=gemini_client),
             ollama=OllamaProvider(base_url="http://127.0.0.1:11434", client=offline_ollama),
         )
-        assert process_one_job(db, settings, cooldown_router) is True
+        assert process_one_job(db, active_settings, cooldown_router) is True
 
         summary = client.get("/dashboard/api/summary").json()
         prov = summary["providers"]
@@ -884,7 +896,7 @@ def test_provider_observability_events_limits_fallback_and_cooldowns(tmp_path: P
         # Exceeding app budget records a 'deferred' event
         db.record_usage("gemini", "gemini-3.8-flash", tokens_used=settings.monthly_token_budget, requests_count=1)
         try:
-            router.generate("test deferred prompt", post_id=post2_id, operation="reconciliation")
+            active_router.generate("test deferred prompt", post_id=post2_id, operation="reconciliation")
             assert False, "Expected BudgetExceededError"
         except Exception:
             pass

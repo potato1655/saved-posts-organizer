@@ -154,9 +154,11 @@ def test_default_provider_is_gemini_and_never_calls_ollama(tmp_path: Path):
         router_default.generate("Analyze caption")
 
     # 2. Legacy auto mode with default ollama_fallback_enabled=False also never touches Ollama
+    db2 = Database(tmp_path / "default_auto.db")
+    db2.init_schema()
     router_auto_disabled = ProviderRouter(
         settings=fresh.model_copy(update={"gemini_api_key": "test-key", "llm_provider": "auto"}),
-        db=db,
+        db=db2,
         gemini=gemini,
         ollama=forbidden_ollama,
     )

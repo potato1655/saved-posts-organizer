@@ -18,6 +18,11 @@ FactCheckStatus = Literal[
     "not_applicable",
     "pending",
     "checked",
+    "partially_checked",
+    "unavailable",
+    "deferred",
+    "failed",
+    "skipped",
     "skipped_local_only",
     "error",
 ]

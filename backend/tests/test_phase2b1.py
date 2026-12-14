@@ -436,8 +436,8 @@ def test_leases_stale_job_recovery_and_duplicate_job_prevention(tmp_path: Path):
     assert claimed is not None
     assert claimed["worker_id"] == "live-worker-1"
     assert claimed["lease_expires_at"] is not None
-    assert db.renew_job_lease(claimed["id"], "live-worker-1", lease_seconds=240) is True
-    assert db.renew_job_lease(claimed["id"], "wrong-worker", lease_seconds=240) is False
+    assert db.renew_job_lease(claimed["id"], "live-worker-1", lease_seconds=240, claim_token=claimed["claim_token"]) is True
+    assert db.renew_job_lease(claimed["id"], "wrong-worker", lease_seconds=240, claim_token=claimed["claim_token"]) is False
 
     # Seed expired lease on p_stale and stranded legacy NULL-lease on p_legacy
     j_stale = db.enqueue_job(p_stale["id"])
@@ -765,7 +765,7 @@ def test_migration_idempotency_conflict_safety_and_recovery_dry_run_api(tmp_path
         assert c.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         assert c.execute("PRAGMA foreign_key_check").fetchall() == []
         migs = [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert migs == [1, 2]
+        assert migs == [1, 2, 3]
         assert db.get_post("p1")["user_note"] == "keep note"
         assert db.get_post("p1")["platform_post_id"] == "OLD1"
 
