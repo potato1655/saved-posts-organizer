@@ -83,7 +83,7 @@ Key `.env` options:
 - `DAILY_MOVE_CAP`: Daily confirm-to-move limit (default `25`).
 - `DEBUG_MODE`: `false` (default). Set to `true` only when troubleshooting to save intermediate frames, OCR text, transcript, and raw LLM JSON under `backend/data/debug_output/{post_id}/`.
 
-Run the local backend:
+Run the local backend (or double-click [start-backend.bat](start-backend.bat)):
 
 ```powershell
 cd backend

@@ -45,7 +45,7 @@ def test_gemini_provider_text_and_vision(tmp_path: Path):
         )
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    provider = GeminiProvider(api_key="test-key", model="gemini-2.5-flash", client=client)
+    provider = GeminiProvider(api_key="test-key", model="gemini-3.8-flash", client=client)
 
     img_path = _make_sample_image(tmp_path / "sample.jpg")
     resp = provider.generate("Describe this image", image_paths=[img_path], expect_json=True)
