@@ -1,19 +1,40 @@
-"""Local observability dashboard static serving and protected API endpoints."""
+"""Local observability dashboard UI, session bootstrap auth, and protected API endpoints."""
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+import json
 import math
 from pathlib import Path
+import secrets
 from typing import Any
+from urllib.parse import parse_qs
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
-from app.auth import require_api_token
+from app.auth import (
+    DASHBOARD_COOKIE_NAME,
+    authenticate_dashboard_request,
+    hash_token,
+    is_allowed_dashboard_origin,
+    is_valid_local_host,
+    require_api_token,
+    require_dashboard_auth,
+    require_dashboard_auth_mutating,
+)
 from app.budget import get_budget_status
-from app.pipeline.media import IMAGE_EXTENSIONS, MediaSecurityError, _safe_post_cache_dir, validate_cached_media_file
+from app.pipeline.media import (
+    IMAGE_EXTENSIONS,
+    MediaSecurityError,
+    _safe_post_cache_dir,
+    validate_cached_media_file,
+)
+from app.pipeline.progress import build_initial_progress
 
 DASHBOARD_DIR = Path(__file__).resolve().parent.parent / "dashboard"
+BOOTSTRAP_TTL_SECONDS = 60
+SESSION_TTL_HOURS = 12
 
 ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
     "dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
@@ -22,44 +43,133 @@ ALLOWED_ASSETS: dict[str, tuple[str, str]] = {
 }
 
 ui_router = APIRouter(tags=["dashboard-ui"])
-api_router = APIRouter(prefix="/dashboard/api", tags=["dashboard-api"], dependencies=[Depends(require_api_token)])
+api_router = APIRouter(
+    prefix="/dashboard/api",
+    tags=["dashboard-api"],
+    dependencies=[Depends(require_dashboard_auth)],
+)
 
 
-def _find_valid_thumbnail(cache_root: Path, post_id: str) -> Path | None:
+def _find_valid_thumbnail(cache_root: Path, post_id: str) -> tuple[Path | None, str | None]:
+    """Returns (thumbnail_path, source_kind) where source_kind is 'image' or 'video_frame'."""
     try:
         post_dir = _safe_post_cache_dir(cache_root, post_id)
     except MediaSecurityError:
-        return None
+        return None, None
     if not post_dir.exists():
-        return None
+        return None, None
 
-    # Prefer cached post images first, then extracted video frames
-    candidates: list[Path] = []
-    candidates.extend(sorted(p for p in post_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS))
-    frames_dir = post_dir / "frames"
-    if frames_dir.exists():
-        candidates.extend(sorted(p for p in frames_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS))
-
-    for cand in candidates:
+    direct_images = sorted(p for p in post_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+    for cand in direct_images:
         try:
             kind, _ext = validate_cached_media_file(cand)
             if kind == "image":
-                return cand
+                return cand, "image"
         except MediaSecurityError:
             continue
-    return None
+
+    frames_dir = post_dir / "frames"
+    if frames_dir.exists():
+        for cand in sorted(p for p in frames_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS):
+            try:
+                kind, _ext = validate_cached_media_file(cand)
+                if kind == "image":
+                    return cand, "video_frame"
+            except MediaSecurityError:
+                continue
+    return None, None
+
+
+def _count_extracted_frames(cache_root: Path, post_id: str) -> int:
+    try:
+        post_dir = _safe_post_cache_dir(cache_root, post_id)
+    except MediaSecurityError:
+        return 0
+    frames_dir = post_dir / "frames"
+    if not frames_dir.exists() or not frames_dir.is_dir():
+        return 0
+    return sum(1 for p in frames_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+
+
+def _build_media_evidence(cache_root: Path, post: dict[str, Any]) -> dict[str, Any]:
+    post_id = str(post["id"])
+    thumb_path, thumb_source = _find_valid_thumbnail(cache_root, post_id)
+    frames_count = _count_extracted_frames(cache_root, post_id)
+    unavailable = set(post.get("unavailable_layers") or [])
+    media_type = str(post.get("media_type") or "unknown").lower()
+    is_video_like = media_type in ("video", "reel")
+    thumbnail_only = "thumbnail_only" in unavailable or (
+        is_video_like and frames_count == 0 and thumb_path is not None and "video_frames" in unavailable
+    )
+
+    if frames_count > 0:
+        kind = "video_frames"
+        label = f"{frames_count} extracted video frame(s)"
+    elif thumbnail_only:
+        kind = "thumbnail_only"
+        label = "Thumbnail only (video frames unavailable)"
+    elif thumb_path is not None:
+        kind = "images"
+        label = "Cached post image preview"
+    else:
+        kind = "none"
+        label = "No cached visual media"
+
+    return {
+        "has_thumbnail": thumb_path is not None,
+        "thumbnail_source": thumb_source,
+        "thumbnail_only": thumbnail_only,
+        "frames_extracted_count": frames_count,
+        "kind": kind,
+        "label": label,
+    }
+
+
+def _resolve_post_llm_usage(post: dict[str, Any], llm_entry: dict[str, Any] | None) -> dict[str, Any]:
+    if llm_entry is not None:
+        return llm_entry
+
+    status_val = str(post.get("status") or "pending_analysis")
+    has_prior_analysis = bool(
+        post.get("analyzed_at")
+        or post.get("ai_summary")
+        or status_val in ("analyzed", "needs_review")
+    )
+    if has_prior_analysis:
+        label = "Historical usage unavailable"
+    elif status_val == "failed":
+        label = "Unavailable / Failed"
+    else:
+        label = "Pending / Not called"
+
+    return {
+        "providers": [],
+        "models": [],
+        "total_calls": 0,
+        "success_calls": 0,
+        "actual_tokens": 0,
+        "fallback_used": False,
+        "mode_label": label,
+    }
 
 
 @ui_router.get("/dashboard", response_class=HTMLResponse)
-def dashboard_index() -> Response:
+def dashboard_index(request: Request) -> Response:
+    if not is_valid_local_host(request.headers.get("Host", "")):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid Host header")
     index_path = DASHBOARD_DIR / "index.html"
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="Dashboard UI not found")
-    return HTMLResponse(content=index_path.read_text(encoding="utf-8"))
+    return HTMLResponse(
+        content=index_path.read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
 
 
 @ui_router.get("/dashboard/assets/{asset_name}")
-def dashboard_asset(asset_name: str) -> Response:
+def dashboard_asset(asset_name: str, request: Request) -> Response:
+    if not is_valid_local_host(request.headers.get("Host", "")):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid Host header")
     entry = ALLOWED_ASSETS.get(asset_name)
     if not entry:
         raise HTTPException(status_code=404, detail="Asset not found")
@@ -70,10 +180,153 @@ def dashboard_asset(asset_name: str) -> Response:
     return Response(content=target.read_text(encoding="utf-8"), media_type=media_type)
 
 
+@ui_router.post("/dashboard/auth/bootstrap", dependencies=[Depends(require_api_token)])
+def dashboard_auth_bootstrap(request: Request) -> dict[str, Any]:
+    """
+    Issues a single-use, short-lived bootstrap credential to an already Bearer-authenticated
+    extension or local client. Never exposes the permanent API token.
+    """
+    host_header = request.headers.get("Host", "")
+    if not is_valid_local_host(host_header):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid Host header")
+
+    settings = request.app.state.settings
+    origin = (request.headers.get("Origin") or "").strip().rstrip("/")
+    if origin and not is_allowed_dashboard_origin(origin, settings, request_host=host_header):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Disallowed bootstrap Origin")
+
+    bootstrap_token = secrets.token_urlsafe(32)
+    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=BOOTSTRAP_TTL_SECONDS)).isoformat()
+    request.app.state.db.create_dashboard_bootstrap_token(
+        token_hash=hash_token(bootstrap_token),
+        origin=origin,
+        expires_at=expires_at,
+    )
+    return {
+        "bootstrap_token": bootstrap_token,
+        "expires_in_seconds": BOOTSTRAP_TTL_SECONDS,
+        "expires_at": expires_at,
+        "exchange_path": "/dashboard/auth/exchange",
+    }
+
+
+@ui_router.post("/dashboard/auth/exchange")
+async def dashboard_auth_exchange(request: Request) -> Response:
+    """
+    Atomically consumes a single-use bootstrap token and establishes an HttpOnly,
+    SameSite=Lax, Path=/dashboard session cookie.
+    """
+    host_header = request.headers.get("Host", "")
+    if not is_valid_local_host(host_header):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid Host header")
+
+    settings = request.app.state.settings
+    origin = (request.headers.get("Origin") or "").strip().rstrip("/")
+    if not is_allowed_dashboard_origin(origin, settings, request_host=host_header):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing or disallowed Origin for dashboard session exchange.",
+        )
+
+    content_type = (request.headers.get("Content-Type") or "").lower()
+    raw_token = ""
+    is_form_submit = "application/x-www-form-urlencoded" in content_type
+    raw_bytes = await request.body()
+    if len(raw_bytes) > 16384:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Exchange payload too large.")
+    body_text = raw_bytes.decode("utf-8", errors="replace")
+    if "application/json" in content_type:
+        try:
+            body = json.loads(body_text or "{}")
+            raw_token = str((body or {}).get("bootstrap_token") or "").strip()
+        except Exception:
+            raw_token = ""
+    else:
+        parsed_form = parse_qs(body_text, keep_blank_values=False)
+        vals = parsed_form.get("bootstrap_token") or []
+        raw_token = str(vals[0] if vals else "").strip()
+
+    if not raw_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bootstrap token.")
+
+    consumed = request.app.state.db.consume_dashboard_bootstrap_token(hash_token(raw_token))
+    if not consumed:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid, expired, or already-used bootstrap token.",
+        )
+
+    bound_origin = str(consumed.get("origin") or "").strip().rstrip("/")
+    if bound_origin and origin != bound_origin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bootstrap token Origin mismatch.",
+        )
+
+    session_token = secrets.token_urlsafe(32)
+    csrf_token = secrets.token_urlsafe(24)
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=SESSION_TTL_HOURS)).isoformat()
+    request.app.state.db.create_dashboard_session(
+        session_hash=hash_token(session_token),
+        csrf_token=csrf_token,
+        origin=origin,
+        expires_at=expires_at,
+    )
+
+    if is_form_submit or "text/html" in (request.headers.get("Accept") or "").lower():
+        resp: Response = RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
+    else:
+        resp = JSONResponse(
+            content={"authenticated": True, "auth_method": "session_cookie", "expires_at": expires_at}
+        )
+
+    resp.headers["Cache-Control"] = "no-store"
+    resp.set_cookie(
+        key=DASHBOARD_COOKIE_NAME,
+        value=session_token,
+        max_age=SESSION_TTL_HOURS * 3600,
+        path="/dashboard",
+        httponly=True,
+        samesite="lax",
+        secure=False,
+    )
+    return resp
+
+
+@ui_router.get("/dashboard/api/auth/session")
+def dashboard_session_status(request: Request) -> JSONResponse:
+    """Checks whether the current browser has an active dashboard cookie session or Bearer auth."""
+    if not is_valid_local_host(request.headers.get("Host", "")):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid Host header")
+    try:
+        auth_ctx = authenticate_dashboard_request(request, require_csrf=False)
+        session = auth_ctx.get("session") or {}
+        payload = {
+            "authenticated": True,
+            "auth_method": auth_ctx["auth_method"],
+            "csrf_token": auth_ctx.get("csrf_token"),
+            "expires_at": session.get("expires_at"),
+        }
+    except HTTPException:
+        payload = {"authenticated": False, "auth_method": None, "csrf_token": None, "expires_at": None}
+    return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
+
+
+@ui_router.post("/dashboard/auth/logout", dependencies=[Depends(require_dashboard_auth_mutating)])
+def dashboard_logout(request: Request) -> Response:
+    raw_cookie = (request.cookies.get(DASHBOARD_COOKIE_NAME) or "").strip()
+    if raw_cookie:
+        request.app.state.db.revoke_dashboard_session(hash_token(raw_cookie))
+    resp = JSONResponse(content={"ok": True}, headers={"Cache-Control": "no-store"})
+    resp.delete_cookie(key=DASHBOARD_COOKIE_NAME, path="/dashboard")
+    return resp
+
+
 @api_router.get("/summary")
 def dashboard_summary(request: Request) -> dict[str, Any]:
     db = request.app.state.db
     settings = request.app.state.settings
+    cache_root = settings.resolve_path(settings.media_cache_dir)
     counts = db.get_dashboard_counts()
     budget = get_budget_status(db, settings)
 
@@ -95,6 +348,11 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
         budget_warning = None
 
     recent_posts, _ = db.list_post_summaries(limit=5, offset=0)
+    recent_llm = db.summarize_post_llm_usage([p["id"] for p in recent_posts])
+    for item in recent_posts:
+        item["llm_usage"] = _resolve_post_llm_usage(item, recent_llm.get(item["id"]))
+        item["media_evidence"] = _build_media_evidence(cache_root, item)
+
     recent_completed_jobs, _ = db.list_jobs_paginated(status="completed", limit=5, offset=0)
     recent_failures = db.list_recent_failures(limit=5)
     provider_obs = db.get_provider_observability(recent_limit=20)
@@ -152,7 +410,7 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
                 "rpm_limit": settings.gemini_rpm_limit,
                 "tpm_limit": settings.gemini_tpm_limit,
                 "rpd_limit": settings.gemini_rpd_limit,
-                "note": "User-entered Google AI Studio limits only; leave unset if unknown (never estimated or invented).",
+                "note": "User-entered Google AI Studio limits only; unset values are never invented.",
             },
             "observed_usage": provider_obs["observed_windows"],
             "per_provider_model": provider_obs["per_provider_model"],
@@ -191,20 +449,11 @@ def dashboard_posts(
 
     llm_map = db.summarize_post_llm_usage([item["id"] for item in items])
     for item in items:
-        has_thumb = _find_valid_thumbnail(cache_root, item["id"]) is not None
-        item["has_thumbnail"] = has_thumb
-        item["thumbnail_url"] = f"/dashboard/api/posts/{item['id']}/thumbnail" if has_thumb else None
-        item["llm_usage"] = llm_map.get(
-            item["id"],
-            {
-                "providers": [],
-                "models": [],
-                "total_calls": 0,
-                "actual_tokens": 0,
-                "fallback_used": False,
-                "mode_label": "No LLM",
-            },
-        )
+        evidence = _build_media_evidence(cache_root, item)
+        item["has_thumbnail"] = evidence["has_thumbnail"]
+        item["thumbnail_url"] = f"/dashboard/api/posts/{item['id']}/thumbnail" if evidence["has_thumbnail"] else None
+        item["media_evidence"] = evidence
+        item["llm_usage"] = _resolve_post_llm_usage(item, llm_map.get(item["id"]))
 
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
     return {
@@ -225,28 +474,43 @@ def dashboard_post_detail(post_id: str, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Post not found")
 
     cache_root = settings.resolve_path(settings.media_cache_dir)
-    has_thumb = _find_valid_thumbnail(cache_root, post_id) is not None
+    evidence = _build_media_evidence(cache_root, post)
     jobs, _ = db.list_jobs_paginated(limit=100, offset=0)
     post_jobs = [j for j in jobs if j["post_id"] == post_id]
+    llm_map = db.summarize_post_llm_usage([post_id])
 
     detail = dict(post)
     detail.pop("embedding", None)
-    detail["has_thumbnail"] = has_thumb
-    detail["thumbnail_url"] = f"/dashboard/api/posts/{post_id}/thumbnail" if has_thumb else None
+    detail["has_thumbnail"] = evidence["has_thumbnail"]
+    detail["thumbnail_url"] = f"/dashboard/api/posts/{post_id}/thumbnail" if evidence["has_thumbnail"] else None
+    detail["media_evidence"] = evidence
     detail["jobs"] = post_jobs
-    detail["llm_usage"] = db.summarize_post_llm_usage([post_id]).get(
-        post_id,
-        {
-            "providers": [],
-            "models": [],
-            "total_calls": 0,
-            "actual_tokens": 0,
-            "fallback_used": False,
-            "mode_label": "No LLM",
-        },
-    )
+    detail["llm_usage"] = _resolve_post_llm_usage(post, llm_map.get(post_id))
     detail["provider_events"] = db.get_post_provider_events(post_id, limit=30)
     return detail
+
+
+@api_router.post("/posts/{post_id}/reanalyze", dependencies=[Depends(require_dashboard_auth_mutating)])
+def dashboard_reanalyze_post(post_id: str, request: Request) -> dict[str, Any]:
+    db = request.app.state.db
+    existing = db.get_post(post_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    queued_progress = build_initial_progress(
+        captured_at=existing.get("created_at"),
+        capture_detail="Re-analysis queued from local dashboard.",
+    )
+    updated = db.update_post_fields(
+        post_id,
+        {
+            "status": "pending_analysis",
+            "last_error": None,
+            "analysis_progress": queued_progress,
+        },
+    )
+    job_id = db.enqueue_job(post_id, job_type="reanalysis")
+    return {"ok": True, "post_id": post_id, "job_id": job_id, "status": (updated or existing)["status"]}
 
 
 @api_router.get("/posts/{post_id}/thumbnail")
@@ -256,7 +520,7 @@ def dashboard_post_thumbnail(post_id: str, request: Request) -> Response:
     if not db.get_post(post_id):
         raise HTTPException(status_code=404, detail="Post not found")
     cache_root = settings.resolve_path(settings.media_cache_dir)
-    thumb = _find_valid_thumbnail(cache_root, post_id)
+    thumb, _source = _find_valid_thumbnail(cache_root, post_id)
     if not thumb:
         raise HTTPException(status_code=404, detail="No cached thumbnail available")
     return FileResponse(path=str(thumb))

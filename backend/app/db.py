@@ -182,6 +182,23 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_provider_events_created ON provider_call_events(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_provider_events_post ON provider_call_events(post_id);
                 CREATE INDEX IF NOT EXISTS idx_provider_events_provider ON provider_call_events(provider, outcome);
+
+                CREATE TABLE IF NOT EXISTS dashboard_bootstrap_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    origin TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    used_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS dashboard_sessions (
+                    session_hash TEXT PRIMARY KEY,
+                    csrf_token TEXT NOT NULL,
+                    origin TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    revoked_at TEXT,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(posts)").fetchall()}
@@ -995,7 +1012,7 @@ class Database:
         for entry in grouped.values():
             provs = entry["providers"]
             if not provs:
-                entry["mode_label"] = "No LLM"
+                entry["mode_label"] = "No successful LLM call" if entry["total_calls"] > 0 else "Pending / Not called"
             elif provs == ["mock"]:
                 entry["mode_label"] = "Mock (offline)"
             elif "gemini" in provs and "ollama" in provs:
@@ -1117,6 +1134,10 @@ class Database:
                 FROM analysis_jobs j
                 LEFT JOIN posts p ON p.id = j.post_id
                 WHERE j.status = 'retry_wait'
+                  AND (
+                    j.last_error LIKE 'RateLimitError:%'
+                    OR j.last_error LIKE 'BudgetExceededError:%'
+                  )
                 ORDER BY j.next_run_at ASC
                 LIMIT 10
                 """
@@ -1183,3 +1204,89 @@ class Database:
             "active_cooldowns": active_cooldowns,
             "recent_events": recent_events,
         }
+
+    # --- Dashboard Bootstrap & Session Auth ---
+    def create_dashboard_bootstrap_token(
+        self,
+        *,
+        token_hash: str,
+        origin: str,
+        expires_at: str,
+    ) -> None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM dashboard_bootstrap_tokens WHERE expires_at <= ? OR used_at IS NOT NULL",
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO dashboard_bootstrap_tokens (token_hash, origin, expires_at, used_at, created_at)
+                VALUES (?, ?, ?, NULL, ?)
+                """,
+                (token_hash, origin, expires_at, now),
+            )
+
+    def consume_dashboard_bootstrap_token(self, token_hash: str) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                UPDATE dashboard_bootstrap_tokens
+                SET used_at = ?
+                WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
+                RETURNING token_hash, origin, expires_at, created_at
+                """,
+                (now, token_hash, now),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def create_dashboard_session(
+        self,
+        *,
+        session_hash: str,
+        csrf_token: str,
+        origin: str,
+        expires_at: str,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM dashboard_sessions WHERE expires_at <= ? OR revoked_at IS NOT NULL",
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO dashboard_sessions (session_hash, csrf_token, origin, expires_at, revoked_at, created_at)
+                VALUES (?, ?, ?, ?, NULL, ?)
+                """,
+                (session_hash, csrf_token, origin, expires_at, now),
+            )
+        return {
+            "csrf_token": csrf_token,
+            "origin": origin,
+            "expires_at": expires_at,
+            "created_at": now,
+        }
+
+    def get_dashboard_session(self, session_hash: str) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT session_hash, csrf_token, origin, expires_at, revoked_at, created_at
+                FROM dashboard_sessions
+                WHERE session_hash = ? AND revoked_at IS NULL AND expires_at > ?
+                """,
+                (session_hash, now),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def revoke_dashboard_session(self, session_hash: str) -> bool:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE dashboard_sessions SET revoked_at = ? WHERE session_hash = ? AND revoked_at IS NULL",
+                (now, session_hash),
+            )
+            return cur.rowcount > 0

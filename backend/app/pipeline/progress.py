@@ -67,6 +67,8 @@ def build_initial_progress(
     return {
         "current_stage": "queued",
         "updated_at": now,
+        "legacy_inferred": False,
+        "reusable_checkpoints_enabled": False,
         "stages": stages,
     }
 
@@ -78,7 +80,10 @@ def normalize_analysis_progress(post: dict[str, Any]) -> dict[str, Any]:
     """
     raw = post.get("analysis_progress")
     if isinstance(raw, dict) and isinstance(raw.get("stages"), list) and raw["stages"]:
-        return raw
+        res = dict(raw)
+        res.setdefault("legacy_inferred", False)
+        res.setdefault("reusable_checkpoints_enabled", False)
+        return res
 
     status = str(post.get("status") or "pending_analysis")
     created_at = post.get("created_at")
@@ -111,6 +116,8 @@ def normalize_analysis_progress(post: dict[str, Any]) -> dict[str, Any]:
     # Legacy analyzed / needs_review post without stored stage map
     progress["current_stage"] = "needs_review" if status == "needs_review" else "completed"
     progress["updated_at"] = analyzed_at or updated_at
+    progress["legacy_inferred"] = True
+    progress["reusable_checkpoints_enabled"] = False
     has_media = bool(post.get("media_paths"))
     for st in progress["stages"]:
         key = st["key"]
@@ -181,7 +188,7 @@ def normalize_analysis_progress(post: dict[str, Any]) -> dict[str, Any]:
                 st["detail"] = f"Checked {len(post.get('fact_check_results') or [])} claim(s)."
         else:
             st["status"] = "completed"
-            st["detail"] = "Completed."
+            st["detail"] = "Inferred from historical record (pre-stage-telemetry; no reusable checkpoint)."
     return progress
 
 

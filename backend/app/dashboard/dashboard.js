@@ -67,9 +67,15 @@
       searchDebounce: null,
       connected: false,
       lastRefreshIso: null,
+      authMethod: null,
+      csrfToken: null,
       blobUrls: new Map(),
       latestSummary: null,
     };
+
+    function hasAuth() {
+      return Boolean(state.authMethod === "session_cookie" || tokenStore.hasToken());
+    }
 
     const $ = (id) => doc.getElementById(id);
 
@@ -143,20 +149,30 @@
     }
 
     async function apiFetchJson(path, options) {
-      const token = tokenStore.get();
-      if (!token) {
-        const authErr = new Error("Missing API token");
+      if (!hasAuth()) {
+        const authErr = new Error("Dashboard authentication required");
         authErr.status = 401;
         throw authErr;
       }
-      const opts = Object.assign({}, options || {});
-      opts.headers = Object.assign({}, opts.headers || {}, {
-        Authorization: `Bearer ${token}`,
-      });
+      const opts = Object.assign({ credentials: "same-origin" }, options || {});
+      const headers = Object.assign({}, opts.headers || {});
+      const token = tokenStore.get();
+      if (state.authMethod !== "session_cookie" && token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      const method = String(opts.method || "GET").toUpperCase();
+      if (
+        state.authMethod === "session_cookie" &&
+        state.csrfToken &&
+        ["POST", "PATCH", "PUT", "DELETE"].includes(method)
+      ) {
+        headers["X-CSRF-Token"] = state.csrfToken;
+      }
+      opts.headers = headers;
 
       const response = await fetchFn(path, opts);
       if (response.status === 401 || response.status === 403) {
-        const err = new Error("Unauthorized: invalid or expired LOCAL_API_TOKEN.");
+        const err = new Error("Unauthorized or CSRF validation failed.");
         err.status = response.status;
         throw err;
       }
@@ -175,16 +191,39 @@
       return response.json();
     }
 
+    async function checkSessionStatus() {
+      try {
+        const resp = await fetchFn("/dashboard/api/auth/session", {
+          credentials: "same-origin",
+        });
+        if (!resp.ok) return false;
+        const data = await resp.json();
+        if (data && data.authenticated) {
+          state.authMethod = data.auth_method || "session_cookie";
+          state.csrfToken = data.csrf_token || null;
+          return true;
+        }
+      } catch (_err) {
+        // offline or unavailable
+      }
+      return false;
+    }
+
     async function loadThumbnailIntoImg(postId, imgEl) {
-      const token = tokenStore.get();
-      if (!token || !imgEl) return;
+      if (!hasAuth() || !imgEl) return;
       if (state.blobUrls.has(postId)) {
         imgEl.src = state.blobUrls.get(postId);
         return;
       }
       try {
+        const headers = {};
+        const token = tokenStore.get();
+        if (state.authMethod !== "session_cookie" && token) {
+          headers.Authorization = `Bearer ${token}`;
+        }
         const resp = await fetchFn(`/dashboard/api/posts/${encodeURIComponent(postId)}/thumbnail`, {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "same-origin",
+          headers,
         });
         if (!resp.ok) return;
         const blob = await resp.blob();
@@ -748,21 +787,25 @@
           });
 
           const warnings = Array.isArray(post.unavailable_layers) ? post.unavailable_layers : [];
+          const evidence = post.media_evidence || {};
           const mediaCell = Utils.createEl(doc, "td", {
             children: [
               Utils.createEl(doc, "div", {
                 text: `${Utils.formatPlatform(post.platform)} • ${post.media_type || "unknown"}`,
               }),
+              evidence.label
+                ? Utils.createEl(doc, "div", {
+                    className: "muted-meta",
+                    text: evidence.label,
+                  })
+                : null,
               warnings.length
                 ? Utils.createEl(doc, "span", {
                     className: "status-pill status-warn",
                     text: `Incomplete (${warnings.length})`,
                     attrs: { title: warnings.join(", ") },
                   })
-                : Utils.createEl(doc, "span", {
-                    className: "muted-meta",
-                    text: "Media available",
-                  }),
+                : null,
             ],
           });
 
@@ -779,7 +822,7 @@
               }),
               Utils.createEl(doc, "div", {
                 className: "muted-meta",
-                text: `LLM: ${llmInfo.mode_label || "No LLM"} • Conf: ${Utils.formatConfidence(post.confidence)}`,
+                text: `LLM: ${llmInfo.mode_label || "Pending / Not called"} • Conf: ${Utils.formatConfidence(post.confidence)}`,
               }),
             ],
           });
@@ -921,7 +964,12 @@
                 children: [
                   Utils.createEl(doc, "span", {
                     className: statusPillClass(job.status),
-                    text: job.is_cooldown ? "Cooldown / Deferred" : job.status,
+                    text:
+                      job.status === "retry_wait"
+                        ? job.is_cooldown
+                          ? "Cooldown / Quota Deferred"
+                          : "Retry Wait (Error Backoff)"
+                        : job.status,
                   }),
                   Utils.createEl(doc, "div", {
                     className: "muted-meta",
@@ -1068,13 +1116,26 @@
       const capturePanel = $("inspector-capture-panel");
       if (capturePanel) {
         capturePanel.textContent = "";
+        const ev = post.media_evidence || {};
         if (post.has_thumbnail) {
           const img = Utils.createEl(doc, "img", {
             className: "inspector-thumb",
-            attrs: { alt: "Cached post thumbnail" },
+            attrs: {
+              alt: ev.thumbnail_source === "video_frame"
+                ? "Sampled video frame preview"
+                : "Cached thumbnail preview (not analyzed video frames)",
+            },
           });
           loadThumbnailIntoImg(post.id, img);
           capturePanel.appendChild(img);
+          capturePanel.appendChild(
+            Utils.createEl(doc, "span", {
+              className: "muted-meta",
+              text: ev.label || (ev.thumbnail_only ? "Thumbnail only (video frames unavailable)" : "Cached preview image"),
+            })
+          );
+        } else if (ev.label) {
+          appendField(capturePanel, "Visual Evidence Coverage", ev.label);
         }
         appendField(capturePanel, "Caption", post.caption);
         appendField(
@@ -1217,7 +1278,7 @@
 
     async function refreshAll(options) {
       const opts = options || {};
-      if (!tokenStore.hasToken()) {
+      if (!hasAuth()) {
         showAuthGate();
         return;
       }
@@ -1275,7 +1336,9 @@
       } catch (err) {
         if (err && (err.status === 401 || err.status === 403)) {
           tokenStore.clear();
-          showAuthGate("Invalid or rejected LOCAL_API_TOKEN. Please enter the current token.");
+          state.authMethod = null;
+          state.csrfToken = null;
+          showAuthGate("Session expired or invalid credentials. Click Open Dashboard in the extension or paste LOCAL_API_TOKEN.");
         } else {
           state.connected = false;
           setConnectionStatus("status-danger", "Disconnected");
@@ -1308,13 +1371,15 @@
       const btn = $("inspector-reanalyze-btn");
       if (btn) btn.disabled = true;
       try {
-        await apiFetchJson(`/posts/${encodeURIComponent(state.selectedPostId)}/reanalyze`, {
+        await apiFetchJson(`/dashboard/api/posts/${encodeURIComponent(state.selectedPostId)}/reanalyze`, {
           method: "POST",
         });
         await refreshAll({ showLoading: false });
       } catch (err) {
         if (err && (err.status === 401 || err.status === 403)) {
           tokenStore.clear();
+          state.authMethod = null;
+          state.csrfToken = null;
           showAuthGate("Authentication failed while queueing re-analysis.");
         } else {
           setOfflineBanner(true, `Failed to queue re-analysis: ${err && err.message ? err.message : "error"}`);
@@ -1326,7 +1391,7 @@
 
     function startPolling() {
       stopPolling();
-      if (!tokenStore.hasToken()) return;
+      if (!hasAuth()) return;
       state.pollTimer = win.setInterval(() => {
         if (doc.hidden) return;
         refreshAll({ showLoading: false });
@@ -1348,13 +1413,15 @@
           const input = $("token-input");
           const raw = input ? input.value.trim() : "";
           if (!raw) {
-            showAuthGate("Please paste your LOCAL_API_TOKEN.");
+            showAuthGate("Please paste your LOCAL_API_TOKEN or use Open Dashboard from the extension.");
             return;
           }
+          state.authMethod = "bearer";
+          state.csrfToken = null;
           tokenStore.set(raw);
           if (input) input.value = "";
           await refreshAll({ showLoading: true });
-          if (tokenStore.hasToken()) {
+          if (hasAuth()) {
             startPolling();
           }
         });
@@ -1362,8 +1429,21 @@
 
       const logoutBtn = $("logout-btn");
       if (logoutBtn) {
-        logoutBtn.addEventListener("click", () => {
+        logoutBtn.addEventListener("click", async () => {
+          if (state.authMethod === "session_cookie") {
+            try {
+              await fetchFn("/dashboard/auth/logout", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: state.csrfToken ? { "X-CSRF-Token": state.csrfToken } : {},
+              });
+            } catch (_err) {
+              // ignore network errors during local logout
+            }
+          }
           tokenStore.clear();
+          state.authMethod = null;
+          state.csrfToken = null;
           state.selectedPostId = null;
           showAuthGate();
         });
@@ -1497,7 +1577,7 @@
       }
 
       doc.addEventListener("visibilitychange", () => {
-        if (!doc.hidden && tokenStore.hasToken()) {
+        if (!doc.hidden && hasAuth()) {
           refreshAll({ showLoading: false });
         }
       });
@@ -1506,9 +1586,13 @@
     async function init() {
       bindEvents();
       setActiveView("overview");
-      if (tokenStore.hasToken()) {
+      const hasCookieSession = await checkSessionStatus();
+      if (hasCookieSession || tokenStore.hasToken()) {
+        if (!hasCookieSession && tokenStore.hasToken()) {
+          state.authMethod = "bearer";
+        }
         await refreshAll({ showLoading: true });
-        if (tokenStore.hasToken()) {
+        if (hasAuth()) {
           startPolling();
         }
       } else {
@@ -1520,6 +1604,7 @@
       state,
       tokenStore,
       init,
+      checkSessionStatus,
       refreshAll,
       openInspector,
       setActiveView,

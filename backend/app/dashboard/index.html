@@ -28,7 +28,7 @@
         <span id="connection-badge" class="status-pill status-neutral">Connecting…</span>
         <span id="last-refresh-label" class="muted-meta" title="Last successful refresh">Not synced</span>
         <button type="button" id="refresh-btn" class="btn btn-secondary">Refresh</button>
-        <button type="button" id="logout-btn" class="btn btn-ghost" hidden>Forget Token</button>
+        <button type="button" id="logout-btn" class="btn btn-ghost" hidden>Log Out</button>
       </div>
     </header>
 
@@ -39,11 +39,12 @@
 
     <main class="main-content">
       <section id="auth-panel" class="card auth-card" aria-labelledby="auth-heading" hidden>
-        <h2 id="auth-heading">Connect to Local Backend</h2>
+        <h2 id="auth-heading">Dashboard Authentication</h2>
         <p class="muted-text">
-          Enter your <code>LOCAL_API_TOKEN</code> from <code>.env</code>. The token stays in
-          <code>sessionStorage</code> for this browser tab only and is never written to URLs, logs, or
-          <code>localStorage</code>.
+          For passwordless local sign-in via an <code>HttpOnly</code> session cookie, click
+          <strong>Open Dashboard</strong> inside the Chrome extension popup. Or use manual recovery
+          below by entering <code>LOCAL_API_TOKEN</code> (kept only in tab-scoped
+          <code>sessionStorage</code>).
         </p>
         <form id="auth-form" class="auth-form">
           <label for="token-input" class="sr-only">Local API Token</label>
@@ -301,7 +302,7 @@
             <section class="card pipeline-card">
               <div class="card-header">
                 <h2>Persisted Analysis Pipeline Map</h2>
-                <span class="muted-meta">Real-time persisted stage execution record</span>
+                <span class="muted-meta">Stage execution telemetry (reusable checkpoints planned in Phase 2B.1)</span>
               </div>
               <div id="inspector-pipeline-map"></div>
             </section>

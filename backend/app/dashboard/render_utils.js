@@ -301,6 +301,10 @@
       return;
     }
 
+    const sourceNote = progress.legacy_inferred
+      ? "Legacy DB inference (no stage execution log or Phase 2B.1 checkpoint)"
+      : "Stage execution log (reusable checkpoints planned in Phase 2B.1)";
+
     const header = createEl(doc, "div", {
       className: "pipeline-header",
       children: [
@@ -310,7 +314,7 @@
         }),
         createEl(doc, "span", {
           className: "pipeline-updated",
-          text: `Updated ${formatTimestamp(progress.updated_at)}`,
+          text: `${sourceNote} • Updated ${formatTimestamp(progress.updated_at)}`,
         }),
       ],
     });
