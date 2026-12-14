@@ -25,6 +25,7 @@ from app.auth import (
 )
 from app.budget import get_budget_status
 from app.containment import evaluate_analysis_dispatch
+from app.db import AnalysisOwnershipConflictError
 from app.queue import get_effective_processing_state
 from app.pipeline.media import (
     IMAGE_EXTENSIONS,
@@ -554,7 +555,7 @@ def dashboard_post_detail(post_id: str, request: Request) -> dict[str, Any]:
 
 
 @api_router.post("/posts/{post_id}/reanalyze", dependencies=[Depends(require_dashboard_auth_mutating)])
-def dashboard_reanalyze_post(post_id: str, request: Request) -> dict[str, Any]:
+def dashboard_reanalyze_post(post_id: str, request: Request) -> Any:
     db = request.app.state.db
     settings = request.app.state.settings
     existing = db.get_post(post_id)
@@ -565,8 +566,23 @@ def dashboard_reanalyze_post(post_id: str, request: Request) -> dict[str, Any]:
         captured_at=existing.get("created_at"),
         capture_detail="Re-analysis queued from local dashboard.",
     )
-    updated = db.begin_reanalysis_snapshot(post_id, progress=queued_progress)
-    job_id = db.enqueue_job(post_id, job_type="reanalysis", max_attempts=settings.queue_max_retries)
+    try:
+        job_id, updated = db.enqueue_reanalysis_safely(
+            post_id,
+            job_type="reanalysis",
+            max_attempts=settings.queue_max_retries,
+            progress=queued_progress,
+        )
+    except AnalysisOwnershipConflictError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "code": "analysis_in_progress",
+                "post_id": post_id,
+                "conflicting_job_id": exc.job_id,
+            },
+        )
     processing = evaluate_analysis_dispatch(db, settings)
     msg = (
         "Re-analysis queued."

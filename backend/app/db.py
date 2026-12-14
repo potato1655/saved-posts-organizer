@@ -20,6 +20,26 @@ class StaleLeaseError(RuntimeError):
     """Raised when a worker attempts a state or result write after losing lease ownership."""
 
 
+class AnalysisOwnershipConflictError(RuntimeError):
+    """Raised when an analysis entry point conflicts with an active per-post execution lease."""
+
+    def __init__(
+        self,
+        post_id: str,
+        *,
+        job_id: int | None = None,
+        owner: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        self.post_id = post_id
+        self.job_id = job_id
+        self.owner = owner
+        super().__init__(
+            detail
+            or f"Post {post_id} already has an active running analysis job (job_id={job_id}, owner={owner or 'unknown'})."
+        )
+
+
 @dataclass(frozen=True)
 class JobLeaseContext:
     job_id: int
@@ -27,6 +47,7 @@ class JobLeaseContext:
     worker_id: str
     claim_token: str
     claim_generation: int
+    created_for_direct_run: bool = False
 
 
 EPHEMERAL_CDN_QUERY_PARAMS = frozenset(
@@ -101,8 +122,9 @@ class Database:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000;")
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA journal_mode = WAL;")
         try:
@@ -580,6 +602,33 @@ class Database:
         return out
 
     @classmethod
+    def _prefer_higher_fidelity_item(cls, base_item: Any, incoming_item: Any, *, preserve_index: bool = True) -> Any:
+        if incoming_item is None:
+            return base_item
+        old_kind = cls._media_item_kind(base_item)
+        new_kind = cls._media_item_kind(incoming_item)
+        # Never downgrade higher-fidelity video to image/unknown
+        if old_kind == "video" and new_kind != "video":
+            return base_item
+        if isinstance(base_item, dict) and isinstance(incoming_item, dict):
+            merged_item = dict(base_item)
+            merged_item["url"] = cls._media_item_url(incoming_item) or merged_item.get("url", "")
+            if new_kind != "unknown":
+                merged_item["kind"] = new_kind
+            if preserve_index:
+                if "index" in base_item:
+                    merged_item["index"] = base_item["index"]
+            else:
+                merged_item.pop("index", None)
+            return merged_item
+        if isinstance(incoming_item, dict):
+            res = dict(incoming_item)
+            if not preserve_index:
+                res.pop("index", None)
+            return res
+        return incoming_item
+
+    @classmethod
     def _refresh_signed_urls(cls, base_items: list[Any], incoming_items: list[Any]) -> list[Any]:
         incoming_by_key = {
             cls._media_identity_key(it): it
@@ -591,27 +640,222 @@ class Database:
             key = cls._media_identity_key(item)
             inc = incoming_by_key.get(key)
             if inc is not None:
-                old_kind = cls._media_item_kind(item)
-                new_kind = cls._media_item_kind(inc)
-                # Keep higher-fidelity item (never downgrade video to image)
-                if old_kind == "video" and new_kind != "video":
-                    refreshed.append(item)
-                else:
-                    if isinstance(inc, dict) and isinstance(item, dict):
-                        merged_item = dict(item)
-                        merged_item["url"] = cls._media_item_url(inc)
-                        if new_kind != "unknown":
-                            merged_item["kind"] = new_kind
-                        if "index" in item:
-                            merged_item["index"] = item["index"]
-                        else:
-                            merged_item.setdefault("index", idx)
-                        refreshed.append(merged_item)
-                    else:
-                        refreshed.append(inc)
+                merged_item = cls._prefer_higher_fidelity_item(item, inc, preserve_index=True)
+                if isinstance(merged_item, dict) and "index" not in merged_item:
+                    merged_item["index"] = idx
+                refreshed.append(merged_item)
             else:
                 refreshed.append(item)
         return refreshed
+
+    @classmethod
+    def _merge_captured_media_with_meta(
+        cls,
+        existing_media: list[Any],
+        existing_type: str,
+        new_media: list[Any],
+        new_type: str,
+        *,
+        existing_source: str | None,
+        new_source: str | None,
+        capture_complete: bool = False,
+    ) -> tuple[list[Any], str, dict[str, Any]]:
+        old_clean = cls._dedupe_media_items(existing_media)
+        new_clean = cls._dedupe_media_items(new_media)
+        if not new_clean:
+            return (
+                old_clean,
+                (new_type if existing_type == "unknown" and new_type != "unknown" else existing_type),
+                {"status": "preserved_prior_empty_incoming", "order_ambiguous": False},
+            )
+        if not old_clean:
+            return (
+                new_clean,
+                (new_type if new_type != "unknown" else existing_type),
+                {"status": "initial_capture", "order_ambiguous": False},
+            )
+
+        def _has_video(items: list[Any]) -> bool:
+            return any(cls._media_item_kind(it) == "video" for it in items)
+
+        def _as_ambiguous_item(item: Any) -> Any:
+            if isinstance(item, dict):
+                copy_item = dict(item)
+                copy_item.pop("index", None)
+                copy_item["order_confirmed"] = False
+                return copy_item
+            return item
+
+        old_has_video = _has_video(old_clean) or existing_type in ("video", "reel")
+        new_has_video = _has_video(new_clean) or new_type in ("video", "reel")
+        old_rank = cls._capture_source_rank(existing_source)
+        new_rank = cls._capture_source_rank(new_source)
+        is_grid = str(new_source or "").lower() == "saved_tab"
+
+        # 1. Grid captures must never degrade or pollute richer existing evidence
+        if is_grid and (old_rank > 1 or len(old_clean) > 1 or old_has_video):
+            return (
+                cls._refresh_signed_urls(old_clean, new_clean),
+                existing_type,
+                {"status": "preserved_prior_over_grid", "order_ambiguous": False},
+            )
+
+        old_keys = [cls._media_identity_key(x) for x in old_clean]
+        new_keys = [cls._media_identity_key(x) for x in new_clean]
+        old_set = set(old_keys)
+        new_set = set(new_keys)
+        overlap_set = old_set & new_set
+        new_by_key = {k: it for k, it in zip(new_keys, new_clean)}
+        old_by_key = {k: it for k, it in zip(old_keys, old_clean)}
+
+        # 2. Video/Reel evidence must never be downgraded to thumbnail-only
+        if old_has_video and not _has_video(new_clean):
+            if existing_type in ("reel", "video") or not overlap_set:
+                return (
+                    cls._refresh_signed_urls(old_clean, new_clean),
+                    existing_type,
+                    {"status": "preserved_video_over_thumbnail", "order_ambiguous": False},
+                )
+
+        # 3. Confirmed complete replacement (explicit completeness flag or grid-tile -> authoritative detail/save_click upgrade)
+        explicit_complete = bool(capture_complete) and not is_grid and new_rank >= old_rank
+        grid_tile_upgrade = (
+            str(existing_source or "").lower() == "saved_tab"
+            and new_rank > old_rank
+            and len(old_clean) <= 1
+            and existing_type in ("unknown", "image")
+        )
+        if explicit_complete or grid_tile_upgrade:
+            replaced: list[Any] = []
+            for idx, item in enumerate(new_clean):
+                key = cls._media_identity_key(item)
+                prev = old_by_key.get(key)
+                merged_item = cls._prefer_higher_fidelity_item(prev, item, preserve_index=False) if prev is not None else item
+                if isinstance(merged_item, dict) and "index" not in merged_item:
+                    merged_item["index"] = idx
+                replaced.append(merged_item)
+            merged_type = new_type if new_type != "unknown" else existing_type
+            if len(replaced) > 1 and merged_type in ("unknown", "image"):
+                merged_type = "carousel"
+            elif new_has_video and not old_has_video and new_type in ("video", "reel"):
+                merged_type = new_type
+            return replaced, merged_type, {"status": "confirmed_complete_replacement", "order_ambiguous": False}
+
+        # 4. Exact identity set -> signed URL refresh / fidelity upgrade in existing order
+        if old_set == new_set:
+            same_order = old_keys == new_keys
+            merged_type = new_type if (existing_type == "unknown" and new_type != "unknown") else existing_type
+            if new_has_video and not old_has_video and new_type in ("video", "reel"):
+                merged_type = new_type
+            return (
+                cls._refresh_signed_urls(old_clean, new_clean),
+                merged_type,
+                {"status": "signed_url_refresh", "order_ambiguous": not same_order},
+            )
+
+        # 5. Incoming is a strict subset of already-captured items (e.g. 2->1, 3->2, 5->2)
+        if new_set < old_set:
+            return (
+                cls._refresh_signed_urls(old_clean, new_clean),
+                existing_type,
+                {"status": "preserved_prior_over_subset", "order_ambiguous": False},
+            )
+
+        # 6. Incoming is a strict superset containing ALL prior items plus unseen items (e.g. [A,B] -> [A,B,C,D])
+        if old_set < new_set:
+            preserved_rel_order = [k for k in new_keys if k in old_set] == old_keys
+            upgraded: list[Any] = []
+            for idx, item in enumerate(new_clean):
+                key = cls._media_identity_key(item)
+                prev = old_by_key.get(key)
+                merged_item = (
+                    cls._prefer_higher_fidelity_item(prev, item, preserve_index=preserved_rel_order)
+                    if prev is not None
+                    else item
+                )
+                if isinstance(merged_item, dict):
+                    if preserved_rel_order:
+                        merged_item.setdefault("index", idx)
+                    else:
+                        merged_item = _as_ambiguous_item(merged_item)
+                upgraded.append(merged_item)
+            merged_type = new_type if new_type != "unknown" else existing_type
+            if len(upgraded) > 1 and existing_type != "reel" and merged_type in ("unknown", "image"):
+                merged_type = "carousel"
+            return (
+                upgraded,
+                merged_type,
+                {
+                    "status": "superset_expansion",
+                    "order_ambiguous": not preserved_rel_order,
+                    "old_count": len(old_clean),
+                    "new_count": len(new_clean),
+                    "merged_count": len(upgraded),
+                },
+            )
+
+        # 7. Overlapping partial captures (e.g. [A,B] -> [B,C,D], [B,C,D] -> [A,B], [A,B,C] -> [C,D,E,F])
+        if overlap_set:
+            refreshed_old = cls._refresh_signed_urls(old_clean, new_clean)
+            suffix_overlap = 0
+            for k in range(min(len(old_keys), len(new_keys)), 0, -1):
+                if old_keys[-k:] == new_keys[:k]:
+                    suffix_overlap = k
+                    break
+            prefix_overlap = 0
+            if suffix_overlap == 0:
+                for k in range(min(len(old_keys), len(new_keys)), 0, -1):
+                    if new_keys[-k:] == old_keys[:k]:
+                        prefix_overlap = k
+                        break
+
+            if suffix_overlap > 0:
+                raw_merged = refreshed_old + [
+                    it for k_it, it in zip(new_keys[suffix_overlap:], new_clean[suffix_overlap:]) if k_it not in old_set
+                ]
+            elif prefix_overlap > 0:
+                prefix_new = [
+                    it for k_it, it in zip(new_keys[:-prefix_overlap], new_clean[:-prefix_overlap]) if k_it not in old_set
+                ]
+                raw_merged = prefix_new + refreshed_old
+            else:
+                raw_merged = refreshed_old + [
+                    it for k_it, it in zip(new_keys, new_clean) if k_it not in old_set
+                ]
+
+            deduped = cls._dedupe_media_items(raw_merged)
+            # Never invent a definitive carousel ordering across partial windows
+            ambiguous_merged = [_as_ambiguous_item(it) for it in deduped]
+            merged_type = existing_type if existing_type != "unknown" else new_type
+            if len(ambiguous_merged) > 1 and existing_type != "reel" and (merged_type in ("unknown", "image") or new_type == "carousel"):
+                merged_type = "carousel"
+            elif new_has_video and merged_type in ("unknown", "image"):
+                merged_type = new_type if new_type in ("video", "reel") else merged_type
+            return (
+                ambiguous_merged,
+                merged_type,
+                {
+                    "status": "merged_partial_overlap",
+                    "order_ambiguous": True,
+                    "old_count": len(old_clean),
+                    "new_count": len(new_clean),
+                    "merged_count": len(ambiguous_merged),
+                    "overlap_count": len(overlap_set),
+                },
+            )
+
+        # 8. Completely disjoint partial captures without completeness proof:
+        # Preserve prior media rather than assuming larger incoming count is complete or concatenating blindly.
+        return (
+            old_clean,
+            existing_type,
+            {
+                "status": "preserved_prior_disjoint_partial",
+                "order_ambiguous": True,
+                "old_count": len(old_clean),
+                "rejected_incoming_count": len(new_clean),
+            },
+        )
 
     @classmethod
     def _merge_captured_media(
@@ -623,68 +867,58 @@ class Database:
         *,
         existing_source: str | None,
         new_source: str | None,
+        capture_complete: bool = False,
     ) -> tuple[list[Any], str]:
-        old_clean = cls._dedupe_media_items(existing_media)
-        new_clean = cls._dedupe_media_items(new_media)
-        if not new_clean:
-            return old_clean, (new_type if existing_type == "unknown" and new_type != "unknown" else existing_type)
-        if not old_clean:
-            return new_clean, (new_type if new_type != "unknown" else existing_type)
-
-        def _has_video(items: list[Any]) -> bool:
-            return any(cls._media_item_kind(it) == "video" for it in items)
-
-        old_has_video = _has_video(old_clean) or existing_type in ("video", "reel")
-        new_has_video = _has_video(new_clean) or new_type in ("video", "reel")
-        old_rank = cls._capture_source_rank(existing_source)
-        new_rank = cls._capture_source_rank(new_source)
-        is_grid = str(new_source or "").lower() == "saved_tab"
-
-        # Grid captures must never degrade or pollute richer existing evidence
-        if is_grid and (old_rank > 1 or len(old_clean) > 1 or old_has_video):
-            return cls._refresh_signed_urls(old_clean, new_clean), existing_type
-
-        # Video evidence must never be downgraded to thumbnail-only
-        if old_has_video and not _has_video(new_clean):
-            return cls._refresh_signed_urls(old_clean, new_clean), existing_type
-
-        # Strictly fewer items (e.g. 2->1, 3->2, 5->2) must never discard prior slides
-        if len(new_clean) < len(old_clean):
-            return cls._refresh_signed_urls(old_clean, new_clean), existing_type
-
-        # Equal count: refresh if identical identity set, or upgrade only if provenance/video is strictly better
-        if len(new_clean) == len(old_clean):
-            old_keys = [cls._media_identity_key(x) for x in old_clean]
-            new_keys = [cls._media_identity_key(x) for x in new_clean]
-            if old_keys == new_keys:
-                return cls._refresh_signed_urls(old_clean, new_clean), (
-                    new_type if (existing_type == "unknown" and new_type != "unknown") else existing_type
-                )
-            if (new_has_video and not old_has_video) or (new_rank > old_rank):
-                merged_type = new_type if new_type != "unknown" else existing_type
-                if len(new_clean) > 1 and merged_type in ("unknown", "image"):
-                    merged_type = "carousel"
-                return new_clean, merged_type
-            # Ambiguous equal-count partial capture: preserve existing evidence without concatenating blindly
-            return cls._refresh_signed_urls(old_clean, new_clean), existing_type
-
-        # Strictly more items from non-grid source -> upgrade to more complete recapture
-        merged_type = new_type if new_type != "unknown" else existing_type
-        if len(new_clean) > 1 and merged_type in ("unknown", "image"):
-            merged_type = "carousel"
-        return new_clean, merged_type
+        merged_media, merged_type, _meta = cls._merge_captured_media_with_meta(
+            existing_media,
+            existing_type,
+            new_media,
+            new_type,
+            existing_source=existing_source,
+            new_source=new_source,
+            capture_complete=capture_complete,
+        )
+        return merged_media, merged_type
 
     @classmethod
-    def _merge_captured_comments(cls, existing_comments: list[Any], new_comments: list[Any]) -> list[Any]:
+    def _merge_captured_comments(
+        cls,
+        existing_comments: list[Any],
+        new_comments: list[Any],
+        *,
+        existing_source: str | None = None,
+        new_source: str | None = None,
+        capture_complete: bool = False,
+    ) -> list[Any]:
         if not new_comments:
             return existing_comments
         if not existing_comments:
             return new_comments
+        old_rank = cls._capture_source_rank(existing_source)
+        new_rank = cls._capture_source_rank(new_source)
+        # Never let low-trust saved_tab grid tiles overwrite or pollute detail/manual comments
+        if str(new_source or "").lower() == "saved_tab" and old_rank > 1:
+            return existing_comments
 
         def _comment_key(c: Any) -> tuple[str, str]:
             if isinstance(c, dict):
-                return (str(c.get("author") or "").strip().lower(), str(c.get("text") or "").strip())
-            return ("", str(c or "").strip())
+                norm_text = " ".join(str(c.get("text") or "").split())
+                return (str(c.get("author") or "").strip().lower(), norm_text)
+            return ("", " ".join(str(c or "").split()))
+
+        existing_keys = {_comment_key(c) for c in existing_comments if _comment_key(c)[1]}
+        new_keys = {_comment_key(c) for c in new_comments if _comment_key(c)[1]}
+        # If incoming is disjoint from existing at equal/lower trust without completeness confirmation,
+        # avoid blindly concatenating potentially unrelated DOM comments when prior set is already substantive.
+        if (
+            not capture_complete
+            and new_rank <= old_rank
+            and existing_keys
+            and new_keys
+            and not (existing_keys & new_keys)
+            and len(existing_comments) >= 2
+        ):
+            return existing_comments
 
         merged: list[Any] = []
         index_by_key: dict[tuple[str, str], int] = {}
@@ -769,6 +1003,13 @@ class Database:
             post_id = existing["id"]
             old_raw = _json_loads(existing["raw_captured_json"], {})
             old_source = old_raw.get("source")
+            old_rank = self._capture_source_rank(old_source)
+            new_rank = self._capture_source_rank(payload.source)
+            capture_complete = bool(
+                getattr(payload, "capture_complete", None)
+                or (payload.raw_captured or {}).get("capture_complete")
+                or (payload.raw_captured or {}).get("media_complete")
+            )
             old_caption = existing["caption"] or ""
             new_caption = (payload.caption or "").strip()
             merged_caption: str | None = existing["caption"]
@@ -776,12 +1017,12 @@ class Database:
                 old_s = old_caption.strip()
                 new_trunc = self._is_caption_truncated(new_caption)
                 old_trunc = self._is_caption_truncated(old_s)
-                old_rank = self._capture_source_rank(old_source)
-                new_rank = self._capture_source_rank(payload.source)
                 if not old_s:
                     merged_caption = payload.caption
                 elif new_caption == old_s:
                     merged_caption = existing["caption"]
+                elif capture_complete and not new_trunc and new_rank >= old_rank:
+                    merged_caption = payload.caption
                 elif new_trunc and not old_trunc:
                     merged_caption = existing["caption"]
                 elif not new_trunc and old_trunc:
@@ -790,8 +1031,12 @@ class Database:
                     merged_caption = payload.caption if len(new_caption) >= len(old_s) else existing["caption"]
                 elif new_rank < old_rank and len(new_caption) < len(old_s):
                     merged_caption = existing["caption"]
-                elif len(new_caption) < len(old_s) and (old_s.startswith(new_caption) or new_caption in old_s):
-                    # Shorter substring/partial DOM snippet from equivalent source must not truncate full caption
+                elif len(new_caption) < len(old_s) and (
+                    old_s.startswith(new_caption)
+                    or new_caption in old_s
+                    or (not capture_complete and len(old_s) > 40 and len(new_caption) < len(old_s) * 0.5)
+                ):
+                    # Shorter snippet/partial capture without completeness confirmation must not replace richer caption
                     merged_caption = existing["caption"]
                 elif new_rank >= old_rank:
                     merged_caption = payload.caption
@@ -799,25 +1044,35 @@ class Database:
                     merged_caption = existing["caption"]
 
             old_tags = _json_loads(existing["hashtags_json"], [])
-            merged_hashtags = list(old_tags)
-            seen_tags = {str(t).lower() for t in merged_hashtags}
-            for tag in payload.hashtags:
-                t_str = str(tag)
-                if t_str and t_str.lower() not in seen_tags:
-                    merged_hashtags.append(t_str)
-                    seen_tags.add(t_str.lower())
+            if str(payload.source or "").lower() == "saved_tab" and old_rank > 1 and old_tags:
+                merged_hashtags = list(old_tags)
+            else:
+                merged_hashtags = list(old_tags)
+                seen_tags = {str(t).lower() for t in merged_hashtags}
+                for tag in payload.hashtags:
+                    t_str = str(tag)
+                    if t_str and t_str.lower() not in seen_tags:
+                        merged_hashtags.append(t_str)
+                        seen_tags.add(t_str.lower())
 
             old_comments = _json_loads(existing["top_comments_json"], [])
-            merged_comments = self._merge_captured_comments(old_comments, new_comments)
+            merged_comments = self._merge_captured_comments(
+                old_comments,
+                new_comments,
+                existing_source=old_source,
+                new_source=payload.source,
+                capture_complete=capture_complete,
+            )
 
             old_media = _json_loads(existing["media_urls_json"], [])
-            merged_media, merged_media_type = self._merge_captured_media(
+            merged_media, merged_media_type, media_merge_meta = self._merge_captured_media_with_meta(
                 old_media,
                 existing["media_type"] or "unknown",
                 new_media,
                 payload.media_type or "unknown",
                 existing_source=old_source,
                 new_source=payload.source,
+                capture_complete=capture_complete,
             )
 
             merged_raw = dict(old_raw)
@@ -828,17 +1083,35 @@ class Database:
                         if entry not in prior_unsup:
                             prior_unsup.append(entry)
                     merged_raw["unsupported_media"] = prior_unsup
+                elif key == "source":
+                    if new_rank >= old_rank and val:
+                        merged_raw["source"] = val
+                elif key == "from_grid_tile":
+                    if old_rank <= 1:
+                        merged_raw["from_grid_tile"] = val
                 elif val not in (None, "", [], {}):
                     if key == "caption" and merged_caption:
                         merged_raw["caption"] = merged_caption
-                    elif key == "media_urls" and merged_media:
+                    elif key == "media_urls":
                         merged_raw["media_urls"] = merged_media
+                    elif key == "top_comments":
+                        merged_raw["top_comments"] = merged_comments
+                    elif key == "hashtags":
+                        merged_raw["hashtags"] = merged_hashtags
+                    elif key == "media_type":
+                        merged_raw["media_type"] = merged_media_type
                     else:
                         merged_raw[key] = val
+            merged_raw["media_urls"] = merged_media
+            merged_raw["media_type"] = merged_media_type
+            merged_raw["top_comments"] = merged_comments
+            merged_raw["hashtags"] = merged_hashtags
+            if media_merge_meta:
+                merged_raw["media_merge"] = media_merge_meta
 
             merged_author = existing["author"]
             if payload.author and payload.author.strip():
-                if not merged_author or self._capture_source_rank(payload.source) >= self._capture_source_rank(old_source):
+                if not merged_author or new_rank >= old_rank:
                     merged_author = payload.author.strip()
 
             conn.execute(
@@ -1148,6 +1421,246 @@ class Database:
             (job_id, token, gen, gen, now),
         ).fetchone()
         return row is not None
+
+    def _claim_or_create_running_job_conn(
+        self,
+        conn: sqlite3.Connection,
+        post_id: str,
+        *,
+        worker_id: str,
+        job_type: str,
+        now_iso: str,
+        lease_expires_iso: str,
+        max_attempts: int = 5,
+    ) -> JobLeaseContext:
+        post_exists = conn.execute("SELECT 1 FROM posts WHERE id = ?", (post_id,)).fetchone()
+        if not post_exists:
+            raise ValueError(f"Post {post_id} not found")
+
+        active = conn.execute(
+            """
+            SELECT id, status, worker_id, claim_generation
+            FROM analysis_jobs
+            WHERE post_id = ? AND status IN ('queued', 'retry_wait', 'running')
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (post_id,),
+        ).fetchone()
+
+        claim_token = uuid.uuid4().hex
+        if active is not None:
+            if active["status"] == "running":
+                raise AnalysisOwnershipConflictError(
+                    post_id,
+                    job_id=int(active["id"]),
+                    owner=active["worker_id"],
+                )
+            prev_gen = int(active["claim_generation"] or 0)
+            cur = conn.execute(
+                """
+                UPDATE analysis_jobs
+                SET status = 'running',
+                    job_type = ?,
+                    attempts = attempts + 1,
+                    worker_id = ?,
+                    claim_token = ?,
+                    claim_generation = COALESCE(claim_generation, 0) + 1,
+                    heartbeat_at = ?,
+                    lease_expires_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                  AND status IN ('queued', 'retry_wait')
+                  AND COALESCE(claim_generation, 0) = ?
+                """,
+                (job_type, worker_id, claim_token, now_iso, lease_expires_iso, now_iso, active["id"], prev_gen),
+            )
+            if cur.rowcount == 0:
+                raise AnalysisOwnershipConflictError(post_id, job_id=int(active["id"]))
+            return JobLeaseContext(
+                job_id=int(active["id"]),
+                post_id=post_id,
+                worker_id=worker_id,
+                claim_token=claim_token,
+                claim_generation=prev_gen + 1,
+                created_for_direct_run=False,
+            )
+
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO analysis_jobs (
+                    post_id, job_type, status, attempts, max_attempts, next_run_at, payload_json,
+                    worker_id, claim_token, claim_generation, heartbeat_at, lease_expires_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, 'running', 1, ?, ?, '{}', ?, ?, 1, ?, ?, ?, ?)
+                """,
+                (
+                    post_id,
+                    job_type,
+                    max_attempts,
+                    now_iso,
+                    worker_id,
+                    claim_token,
+                    now_iso,
+                    lease_expires_iso,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise AnalysisOwnershipConflictError(post_id) from exc
+
+        return JobLeaseContext(
+            job_id=int(cur.lastrowid),
+            post_id=post_id,
+            worker_id=worker_id,
+            claim_token=claim_token,
+            claim_generation=1,
+            created_for_direct_run=True,
+        )
+
+    def acquire_direct_job_lease(
+        self,
+        post_id: str,
+        *,
+        worker_id: str | None = None,
+        job_type: str = "reanalyze",
+        lease_seconds: int = 300,
+        max_attempts: int = 5,
+    ) -> JobLeaseContext:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_expires = (now_dt + timedelta(seconds=max(1, int(lease_seconds)))).isoformat()
+        owner = (worker_id or f"direct-{uuid.uuid4().hex[:8]}").strip()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._claim_or_create_running_job_conn(
+                conn,
+                post_id,
+                worker_id=owner,
+                job_type=job_type,
+                now_iso=now,
+                lease_expires_iso=lease_expires,
+                max_attempts=max_attempts,
+            )
+
+    def acquire_direct_job_leases_batch(
+        self,
+        post_ids: list[str],
+        *,
+        worker_id: str | None = None,
+        job_type: str = "fixture_analysis",
+        lease_seconds: int = 300,
+        max_attempts: int = 5,
+    ) -> list[JobLeaseContext]:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_expires = (now_dt + timedelta(seconds=max(1, int(lease_seconds)))).isoformat()
+        owner = (worker_id or f"batch-{uuid.uuid4().hex[:8]}").strip()
+        seen: set[str] = set()
+        leases: list[JobLeaseContext] = []
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for pid in post_ids:
+                if pid in seen:
+                    raise AnalysisOwnershipConflictError(pid, detail=f"Duplicate post {pid} in synchronous analysis batch.")
+                seen.add(pid)
+                leases.append(
+                    self._claim_or_create_running_job_conn(
+                        conn,
+                        pid,
+                        worker_id=owner,
+                        job_type=job_type,
+                        now_iso=now,
+                        lease_expires_iso=lease_expires,
+                        max_attempts=max_attempts,
+                    )
+                )
+        return leases
+
+    def release_unstarted_direct_leases(self, leases: list[JobLeaseContext]) -> None:
+        if not leases:
+            return
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for lease in leases:
+                if lease.created_for_direct_run:
+                    conn.execute(
+                        """
+                        DELETE FROM analysis_jobs
+                        WHERE id = ?
+                          AND status = 'running'
+                          AND claim_token = ?
+                          AND COALESCE(claim_generation, 0) = ?
+                        """,
+                        (lease.job_id, lease.claim_token, lease.claim_generation),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE analysis_jobs
+                        SET status = 'queued',
+                            attempts = MAX(0, attempts - 1),
+                            worker_id = NULL,
+                            claim_token = NULL,
+                            lease_expires_at = NULL,
+                            heartbeat_at = NULL,
+                            updated_at = ?
+                        WHERE id = ?
+                          AND status = 'running'
+                          AND claim_token = ?
+                          AND COALESCE(claim_generation, 0) = ?
+                        """,
+                        (now, lease.job_id, lease.claim_token, lease.claim_generation),
+                    )
+
+    def enqueue_reanalysis_safely(
+        self,
+        post_id: str,
+        *,
+        job_type: str = "reanalyze",
+        max_attempts: int = 5,
+        progress: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any] | None]:
+        """Atomically validates no job is actively running, snapshots prior analysis, and enqueues reanalysis."""
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            active = conn.execute(
+                """
+                SELECT id, status, worker_id FROM analysis_jobs
+                WHERE post_id = ? AND status IN ('queued', 'retry_wait', 'running')
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (post_id,),
+            ).fetchone()
+            if active is not None and active["status"] == "running":
+                raise AnalysisOwnershipConflictError(
+                    post_id,
+                    job_id=int(active["id"]),
+                    owner=active["worker_id"],
+                )
+            updated = self._begin_reanalysis_snapshot_conn(conn, post_id, now=now, progress=progress)
+            if updated is None:
+                return 0, None
+            if active is not None:
+                conn.execute(
+                    "UPDATE analysis_jobs SET job_type = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+                    (job_type, now, now, active["id"]),
+                )
+                return int(active["id"]), updated
+            cur = conn.execute(
+                """
+                INSERT INTO analysis_jobs (
+                    post_id, job_type, status, attempts, max_attempts, next_run_at, payload_json, created_at, updated_at
+                ) VALUES (?, ?, 'queued', 0, ?, ?, '{}', ?, ?)
+                """,
+                (post_id, job_type, max_attempts, now, now, now),
+            )
+            return int(cur.lastrowid), updated
 
     def is_job_lease_valid(self, job_lease: JobLeaseContext | dict[str, Any]) -> bool:
         with self.connect() as conn:
@@ -2613,6 +3126,57 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def _begin_reanalysis_snapshot_conn(
+        self,
+        conn: sqlite3.Connection,
+        post_id: str,
+        *,
+        now: str,
+        progress: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+        if not row:
+            return None
+        has_prior = bool(
+            row["status"] in ("analyzed", "needs_review")
+            or (row["ai_summary"] and row["analyzed_at"])
+        )
+        snapshot_json = row["previous_analysis_json"]
+        if has_prior and not snapshot_json:
+            snapshot = {
+                "status": row["status"],
+                "ai_summary": row["ai_summary"],
+                "about": row["about"],
+                "tags": _json_loads(row["tags_json"], []),
+                "content_type": row["content_type"],
+                "why_saved": row["why_saved"],
+                "claims": _json_loads(row["claims_json"], []),
+                "fact_check_results": _json_loads(row["fact_check_json"], []),
+                "fact_check_status": row["fact_check_status"],
+                "signals_mismatch": bool(row["signals_mismatch"]),
+                "signals_mismatch_reason": row["signals_mismatch_reason"],
+                "confidence": row["confidence"],
+                "suggested_collection": row["suggested_collection"],
+                "analyzed_at": row["analyzed_at"],
+            }
+            snapshot_json = _json_dumps(snapshot)
+
+        conn.execute(
+            """
+            UPDATE posts
+            SET previous_analysis_json = COALESCE(?, previous_analysis_json),
+                reanalysis_in_progress = 1,
+                reanalysis_last_error = NULL,
+                status = CASE WHEN ? IS NOT NULL THEN status ELSE 'pending_analysis' END,
+                analysis_progress_json = COALESCE(?, analysis_progress_json),
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (snapshot_json, snapshot_json, _json_dumps(progress) if progress is not None else None, now, post_id),
+        )
+        updated = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+        return self.row_to_post_dict(updated) if updated else None
+
     def begin_reanalysis_snapshot(
         self,
         post_id: str,
@@ -2626,48 +3190,7 @@ class Database:
                 conn.execute("BEGIN IMMEDIATE")
                 if not self._verify_job_lease_conn(conn, job_lease, now_iso=now):
                     raise StaleLeaseError(f"Stale or expired lease blocked begin_reanalysis_snapshot for post {post_id}")
-            row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
-            if not row:
-                return None
-            has_prior = bool(
-                row["status"] in ("analyzed", "needs_review")
-                or (row["ai_summary"] and row["analyzed_at"])
-            )
-            snapshot_json = row["previous_analysis_json"]
-            if has_prior and not snapshot_json:
-                snapshot = {
-                    "status": row["status"],
-                    "ai_summary": row["ai_summary"],
-                    "about": row["about"],
-                    "tags": _json_loads(row["tags_json"], []),
-                    "content_type": row["content_type"],
-                    "why_saved": row["why_saved"],
-                    "claims": _json_loads(row["claims_json"], []),
-                    "fact_check_results": _json_loads(row["fact_check_json"], []),
-                    "fact_check_status": row["fact_check_status"],
-                    "signals_mismatch": bool(row["signals_mismatch"]),
-                    "signals_mismatch_reason": row["signals_mismatch_reason"],
-                    "confidence": row["confidence"],
-                    "suggested_collection": row["suggested_collection"],
-                    "analyzed_at": row["analyzed_at"],
-                }
-                snapshot_json = _json_dumps(snapshot)
-
-            conn.execute(
-                """
-                UPDATE posts
-                SET previous_analysis_json = COALESCE(?, previous_analysis_json),
-                    reanalysis_in_progress = 1,
-                    reanalysis_last_error = NULL,
-                    status = CASE WHEN ? IS NOT NULL THEN status ELSE 'pending_analysis' END,
-                    analysis_progress_json = COALESCE(?, analysis_progress_json),
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (snapshot_json, snapshot_json, _json_dumps(progress) if progress is not None else None, now, post_id),
-            )
-            updated = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
-            return self.row_to_post_dict(updated)
+            return self._begin_reanalysis_snapshot_conn(conn, post_id, now=now, progress=progress)
 
     def publish_analysis_atomically(
         self,

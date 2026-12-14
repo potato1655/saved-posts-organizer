@@ -19,7 +19,7 @@ from app.containment import (
 )
 from app.db import Database, JobLeaseContext, StaleLeaseError
 from app.logging_setup import get_stage_logger
-from app.pipeline.runner import run_post_analysis
+from app.pipeline.runner import run_post_analysis, start_lease_heartbeat
 from app.providers.base import (
     BudgetExceededError,
     ProviderUnavailableError,
@@ -86,25 +86,7 @@ def process_one_job(
     )
     log = get_stage_logger("queue_worker", post_id=post_id)
 
-    heartbeat_stop = threading.Event()
-
-    def _heartbeat_loop() -> None:
-        interval = max(10.0, float(lease_seconds) / 3.0)
-        while not heartbeat_stop.wait(interval):
-            try:
-                if not db.renew_job_lease(
-                    job_id,
-                    owner,
-                    lease_seconds=lease_seconds,
-                    claim_token=lease.claim_token,
-                    claim_generation=lease.claim_generation,
-                ):
-                    break
-            except Exception:
-                break
-
-    hb_thread = threading.Thread(target=_heartbeat_loop, name=f"lease-hb-{job_id}", daemon=True)
-    hb_thread.start()
+    heartbeat_stop, hb_thread = start_lease_heartbeat(db, lease, lease_seconds=lease_seconds)
 
     try:
         if analysis_fn is None:

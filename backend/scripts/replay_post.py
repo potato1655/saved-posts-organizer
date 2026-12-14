@@ -13,10 +13,10 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.config import get_settings
 from app.containment import AnalysisDispatchBlockedError
-from app.db import Database
+from app.db import AnalysisOwnershipConflictError, Database, StaleLeaseError
 from app.logging_setup import setup_logging
 from app.models import PostCaptureRequest
-from app.pipeline.runner import run_post_analysis
+from app.pipeline.runner import run_post_analysis, run_post_analysis_batch
 from app.providers.router import ProviderRouter
 
 
@@ -40,15 +40,21 @@ def main() -> int:
     if args.load_fixtures:
         fixture_path = BACKEND_DIR / "fixtures" / "sample_posts.json"
         items = json.loads(fixture_path.read_text(encoding="utf-8"))
+        loaded_ids: list[str] = []
         for item in items:
             post, _ = db.upsert_captured_post(PostCaptureRequest(**item))
+            loaded_ids.append(post["id"])
             print(f"Loaded fixture post: {post['id']} ({post['url']})")
-            if args.analyze_all:
-                try:
-                    res = run_post_analysis(db, settings, router, post["id"])
-                except AnalysisDispatchBlockedError as exc:
-                    print(json.dumps({"error": str(exc), "state": exc.state}, indent=2))
-                    return 2
+        if args.analyze_all:
+            try:
+                results = run_post_analysis_batch(db, settings, router, loaded_ids, job_type="fixture_analysis")
+            except AnalysisDispatchBlockedError as exc:
+                print(json.dumps({"error": str(exc), "state": exc.state}, indent=2))
+                return 2
+            except (AnalysisOwnershipConflictError, StaleLeaseError) as exc:
+                print(json.dumps({"error": str(exc), "code": "analysis_in_progress"}, indent=2))
+                return 3
+            for res in results:
                 print(
                     json.dumps(
                         {
@@ -65,10 +71,13 @@ def main() -> int:
 
     if args.post_id:
         try:
-            res = run_post_analysis(db, settings, router, args.post_id)
+            res = run_post_analysis(db, settings, router, args.post_id, direct_job_type="reanalyze")
         except AnalysisDispatchBlockedError as exc:
             print(json.dumps({"error": str(exc), "state": exc.state}, indent=2))
             return 2
+        except (AnalysisOwnershipConflictError, StaleLeaseError) as exc:
+            print(json.dumps({"error": str(exc), "code": "analysis_in_progress"}, indent=2))
+            return 3
         print(json.dumps(res, indent=2, default=str))
 
     if not args.load_fixtures and not args.post_id:

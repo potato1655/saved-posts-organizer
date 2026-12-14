@@ -55,6 +55,7 @@ class PostCaptureRequest(BaseModel):
     media_type: str = "unknown"
     existing_collections: list[str] = Field(default_factory=list)
     source: str = "saved_tab"  # saved_tab | save_click | fixture | manual
+    capture_complete: bool | None = None
     raw_captured: dict[str, Any] = Field(default_factory=dict)
 
 

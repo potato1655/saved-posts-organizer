@@ -5,10 +5,11 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 from app.budget import get_budget_status
 from app.containment import evaluate_analysis_dispatch
-from app.db import utc_now_iso
+from app.db import AnalysisOwnershipConflictError, utc_now_iso
 from app.logging_setup import get_stage_logger
 from app.models import (
     ConfirmMoveRequest,
@@ -213,35 +214,59 @@ def update_post(post_id: str, payload: PostUpdateRequest, request: Request) -> P
         )
 
     if payload.reanalyze:
-        db.begin_reanalysis_snapshot(
-            post_id,
-            progress=build_initial_progress(
-                captured_at=existing.get("created_at"),
-                capture_detail="Post queued for re-analysis.",
-            ),
-        )
-        db.enqueue_job(post_id, job_type="reanalyze", max_attempts=settings.queue_max_retries)
+        try:
+            db.enqueue_reanalysis_safely(
+                post_id,
+                job_type="reanalyze",
+                max_attempts=settings.queue_max_retries,
+                progress=build_initial_progress(
+                    captured_at=existing.get("created_at"),
+                    capture_detail="Post queued for re-analysis.",
+                ),
+            )
+        except AnalysisOwnershipConflictError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "code": "analysis_in_progress",
+                    "post_id": post_id,
+                    "conflicting_job_id": exc.job_id,
+                },
+            )
 
     refreshed = db.get_post(post_id) or updated_post
     return _to_post_response(refreshed)
 
 
 @router.post("/{post_id}/reanalyze", response_model=PostResponse)
-def reanalyze_post(post_id: str, request: Request, response: Response) -> PostResponse:
+def reanalyze_post(post_id: str, request: Request, response: Response) -> Any:
     db = request.app.state.db
     settings = request.app.state.settings
     existing = db.get_post(post_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Post not found")
 
-    db.begin_reanalysis_snapshot(
-        post_id,
-        progress=build_initial_progress(
-            captured_at=existing.get("created_at"),
-            capture_detail="Post queued for re-analysis.",
-        ),
-    )
-    db.enqueue_job(post_id, job_type="reanalyze", max_attempts=settings.queue_max_retries)
+    try:
+        db.enqueue_reanalysis_safely(
+            post_id,
+            job_type="reanalyze",
+            max_attempts=settings.queue_max_retries,
+            progress=build_initial_progress(
+                captured_at=existing.get("created_at"),
+                capture_detail="Post queued for re-analysis.",
+            ),
+        )
+    except AnalysisOwnershipConflictError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "code": "analysis_in_progress",
+                "post_id": post_id,
+                "conflicting_job_id": exc.job_id,
+            },
+        )
     processing = evaluate_analysis_dispatch(db, settings)
     response.headers["X-Analysis-Dispatch-State"] = str(processing["state"])
     response.headers["X-Analysis-Dispatch-Allowed"] = "true" if processing["dispatch_allowed"] else "false"

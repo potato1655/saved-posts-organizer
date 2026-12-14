@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import shutil
+import threading
 from typing import Any, Callable
+import uuid
 
 from app.config import Settings
 from app.containment import AnalysisDispatchBlockedError, ensure_analysis_dispatch_allowed
-from app.db import Database, JobLeaseContext, StaleLeaseError, utc_now_iso
+from app.db import AnalysisOwnershipConflictError, Database, JobLeaseContext, StaleLeaseError, utc_now_iso
 from app.logging_setup import get_stage_logger
 from app.pipeline.audio import AudioAnalysisResult, analyze_post_audio
 from app.pipeline.checkpoints import (
@@ -34,7 +38,7 @@ from app.pipeline.media import (
 from app.pipeline.ocr import OCRResult, extract_ocr_from_images
 from app.pipeline.progress import PipelineProgressTracker
 from app.pipeline.reconcile import ReconciledAnalysis, describe_visuals, reconcile_post_signals
-from app.providers.base import sanitize_error_message
+from app.providers.base import classify_provider_failure, sanitize_error_message
 from app.providers.router import ProviderRouter
 
 
@@ -49,6 +53,35 @@ def _write_debug_artifacts(settings: Settings, post_id: str, artifacts: dict[str
             target.write_text(content, encoding="utf-8")
         else:
             target.write_text(json.dumps(content, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+
+
+def start_lease_heartbeat(
+    db: Database,
+    lease: JobLeaseContext,
+    *,
+    lease_seconds: int = 300,
+) -> tuple[threading.Event, threading.Thread]:
+    """Starts a daemon heartbeat thread renewing lease ownership until stop_event is set."""
+    stop_event = threading.Event()
+
+    def _heartbeat_loop() -> None:
+        interval = max(10.0, float(lease_seconds) / 3.0)
+        while not stop_event.wait(interval):
+            try:
+                if not db.renew_job_lease(
+                    lease.job_id,
+                    lease.worker_id,
+                    lease_seconds=lease_seconds,
+                    claim_token=lease.claim_token,
+                    claim_generation=lease.claim_generation,
+                ):
+                    break
+            except Exception:
+                break
+
+    hb_thread = threading.Thread(target=_heartbeat_loop, name=f"lease-hb-{lease.job_id}", daemon=True)
+    hb_thread.start()
+    return stop_event, hb_thread
 
 
 def _assert_lease_if_bound(db: Database, job_lease: JobLeaseContext | None, post_id: str) -> None:
@@ -70,75 +103,226 @@ def run_post_analysis(
     embedding_updater_fn: Callable[[dict[str, Any]], None] | None = None,
     force_full_reanalysis: bool = False,
     job_lease: JobLeaseContext | None = None,
+    direct_job_type: str = "reanalyze",
 ) -> dict[str, Any]:
-    """Executes all pipeline layers separately with stage checkpoints, then reconciles, groups, and fact-checks."""
+    """Executes all pipeline layers separately with per-post ownership fencing and stage checkpoints."""
     log = get_stage_logger("pipeline", post_id=post_id)
     ensure_analysis_dispatch_allowed(db, settings, operation="pipeline_execution")
-    _assert_lease_if_bound(db, job_lease, post_id)
 
-    post = db.get_post(post_id)
-    if not post:
-        raise ValueError(f"Post {post_id} not found")
+    owned_lease: JobLeaseContext | None = None
+    if job_lease is None:
+        owned_lease = db.acquire_direct_job_lease(
+            post_id,
+            worker_id=f"direct-{os.getpid()}-{uuid.uuid4().hex[:6]}",
+            job_type=direct_job_type,
+            lease_seconds=300,
+            max_attempts=settings.queue_max_retries,
+        )
+        active_lease = owned_lease
+    else:
+        active_lease = job_lease
+        _assert_lease_if_bound(db, active_lease, post_id)
 
-    expected_edit_revision = int(post.get("edit_revision") or 0)
-    has_prior = bool(post.get("previous_analysis")) or (
-        post.get("status") in ("analyzed", "needs_review")
-        and bool(post.get("ai_summary"))
-        and bool(post.get("analyzed_at"))
-    )
-    if has_prior and not post.get("reanalysis_in_progress"):
-        post = db.begin_reanalysis_snapshot(post_id, job_lease=job_lease) or post
-    elif not has_prior:
-        db.update_post_fields(post_id, {"status": "analyzing", "last_error": None}, job_lease=job_lease)
-
-    log.info(
-        "Starting analysis pipeline",
-        extra={
-            "media_type": post.get("media_type"),
-            "url": post.get("url"),
-            "force_full": force_full_reanalysis,
-            "reanalysis": has_prior,
-        },
-    )
-    tracker = PipelineProgressTracker(db, post_id, captured_at=post.get("created_at"), job_lease=job_lease)
+    hb_stop: threading.Event | None = None
+    hb_thread: threading.Thread | None = None
+    if owned_lease is not None:
+        hb_stop, hb_thread = start_lease_heartbeat(db, owned_lease, lease_seconds=300)
 
     try:
-        return _run_pipeline_stages(
-            db,
-            settings,
-            router,
-            post,
-            tracker=tracker,
-            ocr_fn=ocr_fn,
-            transcribe_fn=transcribe_fn,
-            similar_posts_fn=similar_posts_fn,
-            collection_suggester_fn=collection_suggester_fn,
-            fact_checker_fn=fact_checker_fn,
-            embedding_updater_fn=embedding_updater_fn,
-            force_full_reanalysis=force_full_reanalysis,
-            expected_edit_revision=expected_edit_revision,
-            job_lease=job_lease,
-            log=log,
+        ensure_analysis_dispatch_allowed(db, settings, operation="pipeline_execution")
+        post = db.get_post(post_id)
+        if not post:
+            raise ValueError(f"Post {post_id} not found")
+
+        expected_edit_revision = int(post.get("edit_revision") or 0)
+        has_prior = bool(post.get("previous_analysis")) or (
+            post.get("status") in ("analyzed", "needs_review")
+            and bool(post.get("ai_summary"))
+            and bool(post.get("analyzed_at"))
         )
-    except StaleLeaseError:
-        log.warning("Stopping stale worker cooperatively after lease loss")
-        raise
+        if has_prior and not post.get("reanalysis_in_progress"):
+            post = db.begin_reanalysis_snapshot(post_id, job_lease=active_lease) or post
+        elif not has_prior:
+            db.update_post_fields(post_id, {"status": "analyzing", "last_error": None}, job_lease=active_lease)
+
+        log.info(
+            "Starting analysis pipeline",
+            extra={
+                "media_type": post.get("media_type"),
+                "url": post.get("url"),
+                "force_full": force_full_reanalysis,
+                "reanalysis": has_prior,
+            },
+        )
+        tracker = PipelineProgressTracker(db, post_id, captured_at=post.get("created_at"), job_lease=active_lease)
+
+        try:
+            result = _run_pipeline_stages(
+                db,
+                settings,
+                router,
+                post,
+                tracker=tracker,
+                ocr_fn=ocr_fn,
+                transcribe_fn=transcribe_fn,
+                similar_posts_fn=similar_posts_fn,
+                collection_suggester_fn=collection_suggester_fn,
+                fact_checker_fn=fact_checker_fn,
+                embedding_updater_fn=embedding_updater_fn,
+                force_full_reanalysis=force_full_reanalysis,
+                expected_edit_revision=expected_edit_revision,
+                job_lease=active_lease,
+                log=log,
+            )
+            if owned_lease is not None:
+                committed = db.complete_job(
+                    owned_lease.job_id,
+                    claim_token=owned_lease.claim_token,
+                    claim_generation=owned_lease.claim_generation,
+                )
+                if not committed:
+                    raise StaleLeaseError(f"Lost lease ownership before direct completion for post {post_id}")
+            return result
+        except StaleLeaseError:
+            log.warning("Stopping stale worker cooperatively after lease loss")
+            raise
+        except AnalysisDispatchBlockedError as exc:
+            safe_err = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
+            try:
+                tracker.fail_active_stage(safe_err)
+                db.preserve_previous_analysis_on_failure(post_id, safe_err, final_failure=False, job_lease=active_lease)
+            except StaleLeaseError:
+                pass
+            if owned_lease is not None:
+                retry_after = float(exc.retry_after) if exc.retry_after is not None else 60.0
+                next_run = (datetime.now(timezone.utc) + timedelta(seconds=retry_after)).isoformat()
+                db.reschedule_job(
+                    owned_lease.job_id,
+                    next_run,
+                    safe_err,
+                    is_quota_deferral=True,
+                    error_category=exc.error_category or exc.state,
+                    claim_token=owned_lease.claim_token,
+                    claim_generation=owned_lease.claim_generation,
+                )
+            raise
+        except Exception as exc:
+            safe_err = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
+            try:
+                tracker.fail_active_stage(safe_err)
+                db.preserve_previous_analysis_on_failure(post_id, safe_err, final_failure=True, job_lease=active_lease)
+            except StaleLeaseError:
+                pass
+            if owned_lease is not None:
+                failure = classify_provider_failure(exc)
+                is_q = bool(failure["is_quota_deferral"])
+                delay = float(failure["retry_after_seconds"] or 60.0) if is_q else 0.0
+                next_run = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+                db.reschedule_job(
+                    owned_lease.job_id,
+                    next_run,
+                    safe_err,
+                    failed_permanently=not is_q,
+                    is_quota_deferral=is_q,
+                    error_category=str(failure["category"]),
+                    claim_token=owned_lease.claim_token,
+                    claim_generation=owned_lease.claim_generation,
+                )
+            raise
     except AnalysisDispatchBlockedError as exc:
-        safe_err = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
-        try:
-            tracker.fail_active_stage(safe_err)
-            db.preserve_previous_analysis_on_failure(post_id, safe_err, final_failure=False, job_lease=job_lease)
-        except StaleLeaseError:
-            pass
+        if owned_lease is not None:
+            safe_err = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
+            retry_after = float(exc.retry_after) if exc.retry_after is not None else 60.0
+            next_run = (datetime.now(timezone.utc) + timedelta(seconds=retry_after)).isoformat()
+            db.reschedule_job(
+                owned_lease.job_id,
+                next_run,
+                safe_err,
+                is_quota_deferral=True,
+                error_category=exc.error_category or exc.state,
+                claim_token=owned_lease.claim_token,
+                claim_generation=owned_lease.claim_generation,
+            )
         raise
-    except Exception as exc:
-        safe_err = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
+    finally:
+        if hb_stop is not None:
+            hb_stop.set()
+        if hb_thread is not None:
+            hb_thread.join(timeout=1.0)
+
+
+def run_post_analysis_batch(
+    db: Database,
+    settings: Settings,
+    router: ProviderRouter,
+    post_ids: list[str],
+    *,
+    job_type: str = "fixture_analysis",
+) -> list[dict[str, Any]]:
+    """Atomically claims fenced leases for every post in the batch before executing any provider work."""
+    ensure_analysis_dispatch_allowed(db, settings, operation=job_type)
+    if not post_ids:
+        return []
+    leases = db.acquire_direct_job_leases_batch(
+        post_ids,
+        worker_id=f"batch-{os.getpid()}-{uuid.uuid4().hex[:6]}",
+        job_type=job_type,
+        lease_seconds=300,
+        max_attempts=settings.queue_max_retries,
+    )
+    results: list[dict[str, Any]] = []
+    for idx, (pid, lease) in enumerate(zip(post_ids, leases)):
+        hb_stop, hb_thread = start_lease_heartbeat(db, lease, lease_seconds=300)
         try:
-            tracker.fail_active_stage(safe_err)
-            db.preserve_previous_analysis_on_failure(post_id, safe_err, final_failure=True, job_lease=job_lease)
+            res = run_post_analysis(db, settings, router, pid, job_lease=lease)
+            committed = db.complete_job(
+                lease.job_id,
+                claim_token=lease.claim_token,
+                claim_generation=lease.claim_generation,
+            )
+            if not committed:
+                raise StaleLeaseError(f"Lost lease ownership completing batch job for post {pid}")
+            results.append(res)
         except StaleLeaseError:
-            pass
-        raise
+            db.release_unstarted_direct_leases(leases[idx + 1 :])
+            raise
+        except AnalysisDispatchBlockedError as exc:
+            safe_err = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
+            retry_after = float(exc.retry_after) if exc.retry_after is not None else 60.0
+            next_run = (datetime.now(timezone.utc) + timedelta(seconds=retry_after)).isoformat()
+            db.reschedule_job(
+                lease.job_id,
+                next_run,
+                safe_err,
+                is_quota_deferral=True,
+                error_category=exc.error_category or exc.state,
+                claim_token=lease.claim_token,
+                claim_generation=lease.claim_generation,
+            )
+            db.release_unstarted_direct_leases(leases[idx + 1 :])
+            raise
+        except Exception as exc:
+            safe_err = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
+            failure = classify_provider_failure(exc)
+            is_q = bool(failure["is_quota_deferral"])
+            delay = float(failure["retry_after_seconds"] or 60.0) if is_q else 0.0
+            next_run = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+            db.reschedule_job(
+                lease.job_id,
+                next_run,
+                safe_err,
+                failed_permanently=not is_q,
+                is_quota_deferral=is_q,
+                error_category=str(failure["category"]),
+                claim_token=lease.claim_token,
+                claim_generation=lease.claim_generation,
+            )
+            db.release_unstarted_direct_leases(leases[idx + 1 :])
+            raise
+        finally:
+            hb_stop.set()
+            hb_thread.join(timeout=1.0)
+    return results
 
 
 def _prepare_media_with_checkpoints(

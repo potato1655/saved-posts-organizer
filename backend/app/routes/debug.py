@@ -11,8 +11,9 @@ from fastapi.responses import JSONResponse
 
 from app.config import BACKEND_DIR
 from app.containment import AnalysisDispatchBlockedError, ensure_analysis_dispatch_allowed
+from app.db import AnalysisOwnershipConflictError, StaleLeaseError
 from app.models import PostCaptureRequest
-from app.pipeline.runner import run_post_analysis
+from app.pipeline.runner import run_post_analysis, run_post_analysis_batch
 from app.providers.router import ProviderRouter
 
 router = APIRouter(prefix="/debug", tags=["debug"])
@@ -66,7 +67,7 @@ def debug_replay_post(post_id: str, request: Request) -> Any:
     try:
         ensure_analysis_dispatch_allowed(db, settings, operation="debug_replay")
         router_inst = ProviderRouter(settings=settings, db=db)
-        run_post_analysis(db, settings, router_inst, post_id)
+        run_post_analysis(db, settings, router_inst, post_id, direct_job_type="reanalyze")
     except AnalysisDispatchBlockedError as exc:
         return JSONResponse(
             status_code=409,
@@ -75,6 +76,25 @@ def debug_replay_post(post_id: str, request: Request) -> Any:
                 "code": "analysis_dispatch_blocked",
                 "state": exc.state,
                 "processing": exc.processing,
+            },
+        )
+    except AnalysisOwnershipConflictError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "code": "analysis_in_progress",
+                "post_id": exc.post_id,
+                "conflicting_job_id": exc.job_id,
+            },
+        )
+    except StaleLeaseError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "code": "analysis_lease_conflict",
+                "post_id": post_id,
             },
         )
     return debug_post(post_id, request)
@@ -110,21 +130,41 @@ def load_sample_fixtures(request: Request, analyze: bool = False) -> Any:
         payload = PostCaptureRequest(**item)
         post, _ = db.upsert_captured_post(payload)
         loaded_ids.append(post["id"])
-        if analyze:
-            try:
-                run_post_analysis(db, settings, router_inst, post["id"])
-            except AnalysisDispatchBlockedError as exc:
-                return JSONResponse(
-                    status_code=409,
-                    content={
-                        "detail": str(exc),
-                        "code": "analysis_dispatch_blocked",
-                        "state": exc.state,
-                        "processing": exc.processing,
-                        "loaded_before_block": loaded_ids,
-                    },
-                )
-        else:
-            db.enqueue_job(post["id"], job_type="full_analysis", max_attempts=settings.queue_max_retries)
+
+    if analyze:
+        try:
+            run_post_analysis_batch(db, settings, router_inst, loaded_ids, job_type="fixture_analysis")
+        except AnalysisDispatchBlockedError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "code": "analysis_dispatch_blocked",
+                    "state": exc.state,
+                    "processing": exc.processing,
+                    "loaded_before_block": loaded_ids,
+                },
+            )
+        except AnalysisOwnershipConflictError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "code": "analysis_in_progress",
+                    "post_id": exc.post_id,
+                    "conflicting_job_id": exc.job_id,
+                },
+            )
+        except StaleLeaseError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "code": "analysis_lease_conflict",
+                },
+            )
+    else:
+        for pid in loaded_ids:
+            db.enqueue_job(pid, job_type="full_analysis", max_attempts=settings.queue_max_retries)
 
     return {"loaded": len(loaded_ids), "post_ids": loaded_ids, "analyzed": analyze}
