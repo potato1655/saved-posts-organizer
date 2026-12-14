@@ -39,6 +39,7 @@ class PostCaptureRequest(BaseModel):
     url: str = Field(..., min_length=1)
     platform: str = "instagram"
     shortcode: str | None = None
+    platform_post_id: str | None = None
     author: str | None = None
     caption: str | None = None
     hashtags: list[str] = Field(default_factory=list)
@@ -112,6 +113,7 @@ class PostResponse(BaseModel):
     url: str
     platform: str
     shortcode: str | None = None
+    platform_post_id: str | None = None
     author: str | None = None
     caption: str | None = None
     hashtags: list[str] = Field(default_factory=list)
@@ -145,6 +147,10 @@ class PostResponse(BaseModel):
     moved_at: str | None = None
     status: str = "pending_analysis"
     last_error: str | None = None
+    reanalysis_in_progress: bool = False
+    reanalysis_last_error: str | None = None
+    previous_analysis: dict[str, Any] | None = None
+    edit_revision: int = 0
     unavailable_layers: list[str] = Field(default_factory=list)
     analysis_progress: AnalysisProgressModel | dict[str, Any] | None = None
     created_at: str

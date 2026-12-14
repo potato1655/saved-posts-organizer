@@ -199,17 +199,191 @@ class Database:
                     revoked_at TEXT,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS worker_control_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    analysis_paused INTEGER NOT NULL DEFAULT 0,
+                    pause_reason TEXT,
+                    paused_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS provider_suspensions (
+                    provider TEXT NOT NULL,
+                    scope TEXT NOT NULL DEFAULT 'provider',
+                    model TEXT NOT NULL DEFAULT '',
+                    error_category TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    retry_after_seconds REAL,
+                    suspended_until TEXT,
+                    requires_manual_action INTEGER NOT NULL DEFAULT 0,
+                    suspended_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (provider, scope, model)
+                );
+
+                CREATE TABLE IF NOT EXISTS analysis_stage_checkpoints (
+                    post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+                    stage_key TEXT NOT NULL,
+                    input_fingerprint TEXT NOT NULL,
+                    config_fingerprint TEXT NOT NULL,
+                    algorithm_version TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    output_json TEXT NOT NULL,
+                    artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+                    provider TEXT,
+                    model TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (post_id, stage_key)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_checkpoints_post ON analysis_stage_checkpoints(post_id);
+
+                CREATE TABLE IF NOT EXISTS media_assets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    post_id TEXT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+                    asset_index INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    canonical_url_hash TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    mime_type TEXT,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    local_path TEXT NOT NULL,
+                    validated INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (post_id, asset_index, sha256)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_media_assets_post ON media_assets(post_id, asset_index);
                 """
             )
-            cols = {r["name"] for r in conn.execute("PRAGMA table_info(posts)").fetchall()}
-            if "unavailable_layers_json" not in cols:
-                conn.execute(
-                    "ALTER TABLE posts ADD COLUMN unavailable_layers_json TEXT NOT NULL DEFAULT '[]'"
-                )
-            if "analysis_progress_json" not in cols:
-                conn.execute(
-                    "ALTER TABLE posts ADD COLUMN analysis_progress_json TEXT NOT NULL DEFAULT '{}'"
-                )
+            self._run_migrations(conn)
+
+    @staticmethod
+    def _ensure_table_columns(
+        conn: sqlite3.Connection,
+        table_name: str,
+        columns: list[tuple[str, str]],
+    ) -> None:
+        existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+        for col_name, col_def in columns:
+            if col_name not in existing:
+                conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+                existing.add(col_name)
+
+    def _run_migrations(self, conn: sqlite3.Connection) -> None:
+        now = utc_now_iso()
+        # Migration 1: Phase 2A post columns
+        self._ensure_table_columns(
+            conn,
+            "posts",
+            [
+                ("unavailable_layers_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("analysis_progress_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ],
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (1, ?, ?)",
+            ("phase2a_post_columns", now),
+        )
+
+        # Migration 2: Phase 2B.1 durable controls, leases, checkpoints, provenance & media assets
+        self._ensure_table_columns(
+            conn,
+            "posts",
+            [
+                ("platform_post_id", "TEXT"),
+                ("previous_analysis_json", "TEXT"),
+                ("reanalysis_in_progress", "INTEGER NOT NULL DEFAULT 0"),
+                ("reanalysis_last_error", "TEXT"),
+                ("edit_revision", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        )
+        conn.execute(
+            """
+            UPDATE posts
+            SET platform_post_id = TRIM(shortcode)
+            WHERE (platform_post_id IS NULL OR TRIM(platform_post_id) = '')
+              AND shortcode IS NOT NULL
+              AND TRIM(shortcode) != ''
+            """
+        )
+
+        dup_post_ids = conn.execute(
+            """
+            SELECT platform, platform_post_id
+            FROM posts
+            WHERE platform_post_id IS NOT NULL AND TRIM(platform_post_id) != ''
+            GROUP BY platform, platform_post_id
+            HAVING COUNT(*) > 1
+            LIMIT 1
+            """
+        ).fetchone()
+        if dup_post_ids is None:
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_platform_post_id
+                ON posts(platform, platform_post_id)
+                WHERE platform_post_id IS NOT NULL AND TRIM(platform_post_id) != ''
+                """
+            )
+        else:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_posts_platform_post_id_nonuniq ON posts(platform, platform_post_id)"
+            )
+
+        self._ensure_table_columns(
+            conn,
+            "analysis_jobs",
+            [
+                ("worker_id", "TEXT"),
+                ("lease_expires_at", "TEXT"),
+                ("heartbeat_at", "TEXT"),
+                ("deferrals_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("deferred_reason", "TEXT"),
+                ("last_error_category", "TEXT"),
+            ],
+        )
+
+        dup_active_jobs = conn.execute(
+            """
+            SELECT post_id
+            FROM analysis_jobs
+            WHERE status IN ('queued', 'retry_wait', 'running')
+            GROUP BY post_id
+            HAVING COUNT(*) > 1
+            LIMIT 1
+            """
+        ).fetchone()
+        if dup_active_jobs is None:
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_one_active_per_post
+                ON analysis_jobs(post_id)
+                WHERE status IN ('queued', 'retry_wait', 'running')
+                """
+            )
+
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO worker_control_state (id, analysis_paused, pause_reason, paused_at, updated_at)
+            VALUES (1, 0, NULL, NULL, ?)
+            """,
+            (now,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (2, ?, ?)",
+            ("phase2b1_controls_leases_checkpoints", now),
+        )
 
     def ping(self) -> bool:
         try:
@@ -225,11 +399,13 @@ class Database:
         if include_history:
             history = self.get_correction_history(post_id)
 
+        row_keys = set(row.keys())
         post_dict = {
             "id": post_id,
             "url": row["url"],
             "platform": row["platform"],
             "shortcode": row["shortcode"],
+            "platform_post_id": row["platform_post_id"] if "platform_post_id" in row_keys else row["shortcode"],
             "author": row["author"],
             "caption": row["caption"],
             "hashtags": _json_loads(row["hashtags_json"], []),
@@ -264,6 +440,10 @@ class Database:
             "moved_at": row["moved_at"],
             "status": row["status"],
             "last_error": row["last_error"],
+            "reanalysis_in_progress": bool(row["reanalysis_in_progress"]) if "reanalysis_in_progress" in row_keys else False,
+            "reanalysis_last_error": row["reanalysis_last_error"] if "reanalysis_last_error" in row_keys else None,
+            "previous_analysis": _json_loads(row["previous_analysis_json"], None) if "previous_analysis_json" in row_keys else None,
+            "edit_revision": int(row["edit_revision"] or 0) if "edit_revision" in row_keys else 0,
             "unavailable_layers": _json_loads(row["unavailable_layers_json"], []),
             "analysis_progress": _json_loads(row["analysis_progress_json"], {}),
             "embedding": _json_loads(row["embedding_json"], None),
@@ -275,11 +455,64 @@ class Database:
         post_dict["analysis_progress"] = normalize_analysis_progress(post_dict)
         return post_dict
 
+    @staticmethod
+    def _capture_source_rank(source: str | None) -> int:
+        ranks = {
+            "fixture": 3,
+            "manual": 3,
+            "reanalyze": 3,
+            "detail": 3,
+            "save_click": 2,
+            "saved_tab": 1,
+        }
+        return ranks.get(str(source or "saved_tab").lower(), 1)
+
+    @staticmethod
+    def _is_caption_truncated(text: str) -> bool:
+        stripped = (text or "").strip()
+        return stripped.endswith("...") or stripped.endswith("…")
+
+    @classmethod
+    def _merge_captured_media(
+        cls,
+        existing_media: list[Any],
+        existing_type: str,
+        new_media: list[Any],
+        new_type: str,
+        *,
+        existing_source: str | None,
+        new_source: str | None,
+    ) -> tuple[list[Any], str]:
+        if not new_media:
+            return existing_media, (new_type if existing_type == "unknown" and new_type != "unknown" else existing_type)
+        if not existing_media:
+            return new_media, (new_type if new_type != "unknown" else existing_type)
+
+        def _has_video(items: list[Any]) -> bool:
+            for item in items:
+                if isinstance(item, dict) and str(item.get("kind") or "").lower() == "video":
+                    return True
+            return False
+
+        old_has_video = _has_video(existing_media) or existing_type in ("video", "reel")
+        new_has_video = _has_video(new_media) or new_type in ("video", "reel")
+        # Never downgrade a multi-slide carousel or video capture to a weak single-image card
+        if (len(existing_media) > 1 or old_has_video) and not new_has_video and len(new_media) <= 1:
+            if cls._capture_source_rank(new_source) <= cls._capture_source_rank(existing_source):
+                return existing_media, existing_type
+        if old_has_video and not _has_video(new_media) and _has_video(existing_media):
+            return existing_media, existing_type
+        return new_media, (new_type if new_type != "unknown" else existing_type)
+
     def upsert_captured_post(self, payload: PostCaptureRequest) -> tuple[dict[str, Any], bool]:
-        """Stores raw post immediately before any analysis. Returns (post_dict, is_new)."""
+        """Stores raw post immediately before any analysis, preserving richer prior captures."""
         now = utc_now_iso()
         normalized_url = payload.url.strip().rstrip("/")
         raw_dump = payload.model_dump()
+        platform_post_id = (getattr(payload, "platform_post_id", None) or payload.shortcode or "").strip() or None
+        new_comments = [c.model_dump() if hasattr(c, "model_dump") else c for c in payload.top_comments]
+        new_media = [m.model_dump() if hasattr(m, "model_dump") else m for m in payload.media_urls]
+
         with self.connect() as conn:
             for col_name in payload.existing_collections:
                 clean = col_name.strip()
@@ -293,28 +526,35 @@ class Database:
                     )
 
             existing = conn.execute("SELECT * FROM posts WHERE url = ?", (normalized_url,)).fetchone()
+            if existing is None and platform_post_id:
+                existing = conn.execute(
+                    "SELECT * FROM posts WHERE platform = ? AND platform_post_id = ? LIMIT 1",
+                    (payload.platform, platform_post_id),
+                ).fetchone()
+
             if existing is None:
                 post_id = str(uuid.uuid4())
                 initial_progress = build_initial_progress(captured_at=now)
                 conn.execute(
                     """
                     INSERT INTO posts (
-                        id, url, platform, shortcode, author, caption, hashtags_json,
+                        id, url, platform, shortcode, platform_post_id, author, caption, hashtags_json,
                         posted_at, top_comments_json, media_urls_json, media_type,
                         raw_captured_json, analysis_progress_json, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_analysis', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_analysis', ?, ?)
                     """,
                     (
                         post_id,
                         normalized_url,
                         payload.platform,
                         payload.shortcode,
+                        platform_post_id,
                         payload.author,
                         payload.caption,
                         _json_dumps(payload.hashtags),
                         payload.posted_at,
-                        _json_dumps([c.model_dump() if hasattr(c, "model_dump") else c for c in payload.top_comments]),
-                        _json_dumps([m.model_dump() if hasattr(m, "model_dump") else m for m in payload.media_urls]),
+                        _json_dumps(new_comments),
+                        _json_dumps(new_media),
                         payload.media_type,
                         _json_dumps(raw_dump),
                         _json_dumps(initial_progress),
@@ -325,37 +565,102 @@ class Database:
                 row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
                 return self.row_to_post_dict(row), True
 
-            # Update raw captured metadata if new fields arrived, preserving user notes and analysis
+            # Merge captured metadata using provenance/completeness rules so weaker captures
+            # (e.g. grid thumbnails or truncated snippets) never overwrite richer existing data.
             post_id = existing["id"]
+            old_raw = _json_loads(existing["raw_captured_json"], {})
+            old_source = old_raw.get("source")
+            old_caption = existing["caption"] or ""
+            new_caption = (payload.caption or "").strip()
+            merged_caption: str | None = existing["caption"]
+            if new_caption:
+                if not old_caption.strip():
+                    merged_caption = payload.caption
+                elif self._is_caption_truncated(new_caption) and not self._is_caption_truncated(old_caption):
+                    merged_caption = existing["caption"]
+                elif (
+                    self._capture_source_rank(payload.source) < self._capture_source_rank(old_source)
+                    and len(new_caption) < len(old_caption.strip())
+                ):
+                    merged_caption = existing["caption"]
+                else:
+                    merged_caption = payload.caption
+
+            old_tags = _json_loads(existing["hashtags_json"], [])
+            merged_hashtags = list(old_tags)
+            seen_tags = {str(t).lower() for t in merged_hashtags}
+            for tag in payload.hashtags:
+                t_str = str(tag)
+                if t_str and t_str.lower() not in seen_tags:
+                    merged_hashtags.append(t_str)
+                    seen_tags.add(t_str.lower())
+
+            old_comments = _json_loads(existing["top_comments_json"], [])
+            if new_comments and len(new_comments) >= len(old_comments):
+                merged_comments = new_comments
+            elif new_comments and not old_comments:
+                merged_comments = new_comments
+            else:
+                merged_comments = old_comments
+
+            old_media = _json_loads(existing["media_urls_json"], [])
+            merged_media, merged_media_type = self._merge_captured_media(
+                old_media,
+                existing["media_type"] or "unknown",
+                new_media,
+                payload.media_type or "unknown",
+                existing_source=old_source,
+                new_source=payload.source,
+            )
+
+            merged_raw = dict(old_raw)
+            for key, val in raw_dump.items():
+                if key == "unsupported_media":
+                    prior_unsup = list(merged_raw.get("unsupported_media") or [])
+                    for entry in val or []:
+                        if entry not in prior_unsup:
+                            prior_unsup.append(entry)
+                    merged_raw["unsupported_media"] = prior_unsup
+                elif val not in (None, "", [], {}):
+                    if key == "caption" and merged_caption:
+                        merged_raw["caption"] = merged_caption
+                    elif key == "media_urls" and merged_media:
+                        merged_raw["media_urls"] = merged_media
+                    else:
+                        merged_raw[key] = val
+
+            merged_author = existing["author"]
+            if payload.author and payload.author.strip():
+                if not merged_author or self._capture_source_rank(payload.source) >= self._capture_source_rank(old_source):
+                    merged_author = payload.author.strip()
+
             conn.execute(
                 """
                 UPDATE posts
                 SET shortcode = COALESCE(?, shortcode),
+                    platform_post_id = COALESCE(?, platform_post_id),
                     author = COALESCE(?, author),
-                    caption = COALESCE(?, caption),
-                    hashtags_json = CASE WHEN ? != '[]' THEN ? ELSE hashtags_json END,
+                    caption = ?,
+                    hashtags_json = ?,
                     posted_at = COALESCE(?, posted_at),
-                    top_comments_json = CASE WHEN ? != '[]' THEN ? ELSE top_comments_json END,
-                    media_urls_json = CASE WHEN ? != '[]' THEN ? ELSE media_urls_json END,
-                    media_type = CASE WHEN ? != 'unknown' THEN ? ELSE media_type END,
+                    top_comments_json = ?,
+                    media_urls_json = ?,
+                    media_type = ?,
                     raw_captured_json = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     payload.shortcode,
-                    payload.author,
-                    payload.caption,
-                    _json_dumps(payload.hashtags),
-                    _json_dumps(payload.hashtags),
+                    platform_post_id,
+                    merged_author,
+                    merged_caption,
+                    _json_dumps(merged_hashtags),
                     payload.posted_at,
-                    _json_dumps([c.model_dump() if hasattr(c, "model_dump") else c for c in payload.top_comments]),
-                    _json_dumps([c.model_dump() if hasattr(c, "model_dump") else c for c in payload.top_comments]),
-                    _json_dumps([m.model_dump() if hasattr(m, "model_dump") else m for m in payload.media_urls]),
-                    _json_dumps([m.model_dump() if hasattr(m, "model_dump") else m for m in payload.media_urls]),
-                    payload.media_type,
-                    payload.media_type,
-                    _json_dumps(raw_dump),
+                    _json_dumps(merged_comments),
+                    _json_dumps(merged_media),
+                    merged_media_type,
+                    _json_dumps(merged_raw),
                     now,
                     post_id,
                 ),
@@ -388,8 +693,14 @@ class Database:
                 ).fetchall()
             return [self.row_to_post_dict(r) for r in rows]
 
-    def update_post_fields(self, post_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
-        if not fields:
+    def update_post_fields(
+        self,
+        post_id: str,
+        fields: dict[str, Any],
+        *,
+        increment_edit_revision: bool = False,
+    ) -> dict[str, Any] | None:
+        if not fields and not increment_edit_revision:
             return self.get_post(post_id)
         json_map = {
             "hashtags": "hashtags_json",
@@ -405,6 +716,7 @@ class Database:
             "unavailable_layers": "unavailable_layers_json",
             "analysis_progress": "analysis_progress_json",
             "embedding": "embedding_json",
+            "previous_analysis": "previous_analysis_json",
         }
         assignments: list[str] = []
         values: list[Any] = []
@@ -412,15 +724,15 @@ class Database:
             if k in json_map:
                 assignments.append(f"{json_map[k]} = ?")
                 values.append(_json_dumps(v) if v is not None else None)
-            elif k == "signals_mismatch":
-                assignments.append("signals_mismatch = ?")
-                values.append(1 if v else 0)
-            elif k == "move_confirmed":
-                assignments.append("move_confirmed = ?")
+            elif k in ("signals_mismatch", "move_confirmed", "reanalysis_in_progress"):
+                assignments.append(f"{k} = ?")
                 values.append(1 if v else 0)
             else:
                 assignments.append(f"{k} = ?")
                 values.append(v)
+
+        if increment_edit_revision:
+            assignments.append("edit_revision = COALESCE(edit_revision, 0) + 1")
 
         assignments.append("updated_at = ?")
         values.append(utc_now_iso())
@@ -550,44 +862,90 @@ class Database:
     ) -> int:
         now = utc_now_iso()
         with self.connect() as conn:
-            # Avoid duplicate queued/running jobs for the same post & type
+            # Enforce at most one active job (queued/retry_wait/running) per post regardless of job_type
             existing = conn.execute(
                 """
-                SELECT id FROM analysis_jobs
-                WHERE post_id = ? AND job_type = ? AND status IN ('queued', 'retry_wait', 'running')
+                SELECT id, status, job_type FROM analysis_jobs
+                WHERE post_id = ? AND status IN ('queued', 'retry_wait', 'running')
+                ORDER BY id DESC
+                LIMIT 1
                 """,
-                (post_id, job_type),
+                (post_id,),
             ).fetchone()
             if existing:
+                if existing["status"] in ("queued", "retry_wait") and job_type == "reanalyze":
+                    conn.execute(
+                        "UPDATE analysis_jobs SET job_type = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+                        (job_type, now, now, existing["id"]),
+                    )
                 return int(existing["id"])
-            cur = conn.execute(
-                """
-                INSERT INTO analysis_jobs (
-                    post_id, job_type, status, attempts, max_attempts, next_run_at, payload_json, created_at, updated_at
-                ) VALUES (?, ?, 'queued', 0, ?, ?, ?, ?, ?)
-                """,
-                (post_id, job_type, max_attempts, now, _json_dumps(payload or {}), now, now),
-            )
-            return int(cur.lastrowid)
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO analysis_jobs (
+                        post_id, job_type, status, attempts, max_attempts, next_run_at, payload_json, created_at, updated_at
+                    ) VALUES (?, ?, 'queued', 0, ?, ?, ?, ?, ?)
+                    """,
+                    (post_id, job_type, max_attempts, now, _json_dumps(payload or {}), now, now),
+                )
+                return int(cur.lastrowid)
+            except sqlite3.IntegrityError:
+                dup = conn.execute(
+                    """
+                    SELECT id FROM analysis_jobs
+                    WHERE post_id = ? AND status IN ('queued', 'retry_wait', 'running')
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (post_id,),
+                ).fetchone()
+                if dup:
+                    return int(dup["id"])
+                raise
 
-    def fetch_due_job(self) -> dict[str, Any] | None:
-        now = utc_now_iso()
+    def fetch_due_job(
+        self,
+        worker_id: str | None = None,
+        lease_seconds: int = 300,
+    ) -> dict[str, Any] | None:
+        from datetime import timedelta
+
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_expires = (now_dt + timedelta(seconds=max(30, int(lease_seconds)))).isoformat()
+        owner = (worker_id or "default-worker").strip() or "default-worker"
         with self.connect() as conn:
             row = conn.execute(
                 """
-                SELECT * FROM analysis_jobs
-                WHERE status IN ('queued', 'retry_wait') AND next_run_at <= ?
-                ORDER BY created_at ASC
+                SELECT j.* FROM analysis_jobs j
+                WHERE j.status IN ('queued', 'retry_wait')
+                  AND j.next_run_at <= ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM analysis_jobs running
+                      WHERE running.post_id = j.post_id AND running.status = 'running'
+                  )
+                ORDER BY j.created_at ASC
                 LIMIT 1
                 """,
                 (now,),
             ).fetchone()
             if not row:
                 return None
-            conn.execute(
-                "UPDATE analysis_jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id = ?",
-                (now, row["id"]),
+            cur = conn.execute(
+                """
+                UPDATE analysis_jobs
+                SET status = 'running',
+                    attempts = attempts + 1,
+                    worker_id = ?,
+                    heartbeat_at = ?,
+                    lease_expires_at = ?,
+                    updated_at = ?
+                WHERE id = ? AND status IN ('queued', 'retry_wait')
+                """,
+                (owner, now, lease_expires, now, row["id"]),
             )
+            if cur.rowcount == 0:
+                return None
             updated = conn.execute("SELECT * FROM analysis_jobs WHERE id = ?", (row["id"],)).fetchone()
             return dict(updated)
 
@@ -595,17 +953,71 @@ class Database:
         now = utc_now_iso()
         with self.connect() as conn:
             conn.execute(
-                "UPDATE analysis_jobs SET status = 'completed', last_error = NULL, updated_at = ? WHERE id = ?",
+                """
+                UPDATE analysis_jobs
+                SET status = 'completed',
+                    last_error = NULL,
+                    deferred_reason = NULL,
+                    last_error_category = NULL,
+                    worker_id = NULL,
+                    lease_expires_at = NULL,
+                    heartbeat_at = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
                 (now, job_id),
             )
 
-    def reschedule_job(self, job_id: int, next_run_at: str, error_msg: str, failed_permanently: bool = False) -> None:
+    def reschedule_job(
+        self,
+        job_id: int,
+        next_run_at: str,
+        error_msg: str,
+        failed_permanently: bool = False,
+        *,
+        is_quota_deferral: bool = False,
+        error_category: str | None = None,
+    ) -> None:
         now = utc_now_iso()
+        if is_quota_deferral:
+            with self.connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE analysis_jobs
+                    SET status = 'retry_wait',
+                        attempts = MAX(0, attempts - 1),
+                        deferrals_count = COALESCE(deferrals_count, 0) + 1,
+                        deferred_reason = ?,
+                        last_error_category = ?,
+                        next_run_at = ?,
+                        last_error = ?,
+                        worker_id = NULL,
+                        lease_expires_at = NULL,
+                        heartbeat_at = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (error_msg, error_category, next_run_at, error_msg, now, job_id),
+                )
+            return
+
         new_status = "failed" if failed_permanently else "retry_wait"
         with self.connect() as conn:
             conn.execute(
-                "UPDATE analysis_jobs SET status = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
-                (new_status, next_run_at, error_msg, now, job_id),
+                """
+                UPDATE analysis_jobs
+                SET status = ?,
+                    deferred_reason = NULL,
+                    last_error_category = ?,
+                    next_run_at = ?,
+                    last_error = ?,
+                    worker_id = NULL,
+                    lease_expires_at = NULL,
+                    heartbeat_at = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (new_status, error_category, next_run_at, error_msg, now, job_id),
             )
 
     def queue_depth(self) -> int:
@@ -635,10 +1047,19 @@ class Database:
             "queued": 0,
             "running": 0,
             "retry_wait": 0,
+            "deferred": 0,
             "completed": 0,
             "failed": 0,
+            "recoverable_failed": 0,
+            "stale_running": 0,
+            "total_deferrals": 0,
             "queue_depth": 0,
         }
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        from datetime import timedelta
+
+        legacy_cutoff = (now_dt - timedelta(seconds=300)).isoformat()
         with self.connect() as conn:
             for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM posts GROUP BY status").fetchall():
                 cnt = int(r["cnt"])
@@ -661,6 +1082,38 @@ class Database:
                 if st in job_counts:
                     job_counts[st] = cnt
             job_counts["queue_depth"] = job_counts["queued"] + job_counts["running"] + job_counts["retry_wait"]
+            def_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM analysis_jobs WHERE status = 'retry_wait' AND deferred_reason IS NOT NULL"
+            ).fetchone()
+            job_counts["deferred"] = int(def_row["cnt"]) if def_row else 0
+            tot_def_row = conn.execute(
+                "SELECT COALESCE(SUM(deferrals_count), 0) AS cnt FROM analysis_jobs"
+            ).fetchone()
+            job_counts["total_deferrals"] = int(tot_def_row["cnt"]) if tot_def_row else 0
+            rec_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM analysis_jobs
+                WHERE status = 'failed' AND (
+                    last_error_category IN (
+                        'daily_quota_exhausted', 'quota_exhausted', 'rate_limit',
+                        'service_overload', 'timeout_or_network', 'auth_error', 'billing_or_permission'
+                    )
+                    OR LOWER(COALESCE(last_error, '')) LIKE '%429%'
+                    OR LOWER(COALESCE(last_error, '')) LIKE '%quota%'
+                )
+                """
+            ).fetchone()
+            job_counts["recoverable_failed"] = int(rec_row["cnt"]) if rec_row else 0
+            stale_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM analysis_jobs
+                WHERE status = 'running'
+                  AND ((lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+                       OR (lease_expires_at IS NULL AND updated_at <= ?))
+                """,
+                (now, legacy_cutoff),
+            ).fetchone()
+            job_counts["stale_running"] = int(stale_row["cnt"]) if stale_row else 0
         return {"posts": post_counts, "jobs": job_counts, "platforms": platform_counts}
 
     def list_post_summaries(
@@ -704,10 +1157,11 @@ class Database:
 
         where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
         select_cols = """
-            id, url, platform, shortcode, author, caption, media_type, media_paths_json,
+            id, url, platform, shortcode, platform_post_id, author, caption, media_type, media_paths_json,
             tags_json, user_tags_json, ai_summary, suggested_collection, final_collection,
             confidence, fact_check_status, signals_mismatch, unavailable_layers_json,
-            analysis_progress_json, status, last_error, created_at, updated_at, analyzed_at
+            analysis_progress_json, status, last_error, reanalysis_in_progress, reanalysis_last_error,
+            created_at, updated_at, analyzed_at
         """
         with self.connect() as conn:
             total_row = conn.execute(f"SELECT COUNT(*) AS cnt FROM posts {where_sql}", params).fetchone()
@@ -753,6 +1207,8 @@ class Database:
                     "current_stage": progress.get("current_stage", "queued"),
                     "status": row["status"],
                     "last_error": row["last_error"],
+                    "reanalysis_in_progress": bool(row["reanalysis_in_progress"]),
+                    "reanalysis_last_error": row["reanalysis_last_error"],
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
                     "analyzed_at": row["analyzed_at"],
@@ -1290,3 +1746,703 @@ class Database:
                 (now, session_hash),
             )
             return cur.rowcount > 0
+
+    # --- Phase 2B.1 Worker Controls, Provider Suspensions, Leases & Checkpoints ---
+    def get_worker_control_state(self) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO worker_control_state (id, analysis_paused, pause_reason, paused_at, updated_at)
+                VALUES (1, 0, NULL, NULL, ?)
+                """,
+                (now,),
+            )
+            row = conn.execute("SELECT * FROM worker_control_state WHERE id = 1").fetchone()
+            return {
+                "analysis_paused": bool(row["analysis_paused"]),
+                "pause_reason": row["pause_reason"],
+                "paused_at": row["paused_at"],
+                "updated_at": row["updated_at"],
+            }
+
+    def set_analysis_paused(self, paused: bool, reason: str | None = None) -> dict[str, Any]:
+        now = utc_now_iso()
+        clean_reason = (reason or "").strip() or ("Paused by user from dashboard" if paused else None)
+        paused_at = now if paused else None
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO worker_control_state (id, analysis_paused, pause_reason, paused_at, updated_at)
+                VALUES (1, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    analysis_paused = excluded.analysis_paused,
+                    pause_reason = excluded.pause_reason,
+                    paused_at = excluded.paused_at,
+                    updated_at = excluded.updated_at
+                """,
+                (1 if paused else 0, clean_reason if paused else None, paused_at, now),
+            )
+        return self.get_worker_control_state()
+
+    def upsert_provider_suspension(
+        self,
+        *,
+        provider: str,
+        error_category: str,
+        reason: str,
+        scope: str = "provider",
+        model: str = "",
+        retry_after_seconds: float | None = None,
+        suspended_until: str | None = None,
+        requires_manual_action: bool = False,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        clean_reason = (reason or "")[:300]
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO provider_suspensions (
+                    provider, scope, model, error_category, reason,
+                    retry_after_seconds, suspended_until, requires_manual_action,
+                    suspended_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider, scope, model) DO UPDATE SET
+                    error_category = excluded.error_category,
+                    reason = excluded.reason,
+                    retry_after_seconds = excluded.retry_after_seconds,
+                    suspended_until = excluded.suspended_until,
+                    requires_manual_action = excluded.requires_manual_action,
+                    suspended_at = excluded.suspended_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    provider,
+                    scope or "provider",
+                    model or "",
+                    error_category,
+                    clean_reason,
+                    retry_after_seconds,
+                    suspended_until,
+                    1 if requires_manual_action else 0,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM provider_suspensions WHERE provider = ? AND scope = ? AND model = ?",
+                (provider, scope or "provider", model or ""),
+            ).fetchone()
+            return self._row_to_suspension(row)
+
+    def clear_provider_suspension(self, provider: str, *, scope: str | None = None, model: str | None = None) -> int:
+        with self.connect() as conn:
+            if scope is not None and model is not None:
+                cur = conn.execute(
+                    "DELETE FROM provider_suspensions WHERE provider = ? AND scope = ? AND model = ?",
+                    (provider, scope, model),
+                )
+            elif scope is not None:
+                cur = conn.execute(
+                    "DELETE FROM provider_suspensions WHERE provider = ? AND scope = ?",
+                    (provider, scope),
+                )
+            else:
+                cur = conn.execute("DELETE FROM provider_suspensions WHERE provider = ?", (provider,))
+            return int(cur.rowcount)
+
+    @staticmethod
+    def _row_to_suspension(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "provider": row["provider"],
+            "scope": row["scope"],
+            "model": row["model"] or None,
+            "error_category": row["error_category"],
+            "reason": row["reason"],
+            "retry_after_seconds": row["retry_after_seconds"],
+            "suspended_until": row["suspended_until"],
+            "requires_manual_action": bool(row["requires_manual_action"]),
+            "suspended_at": row["suspended_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_active_provider_suspensions(self, now_iso: str | None = None) -> list[dict[str, Any]]:
+        now = now_iso or utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                DELETE FROM provider_suspensions
+                WHERE requires_manual_action = 0
+                  AND suspended_until IS NOT NULL
+                  AND suspended_until <= ?
+                """,
+                (now,),
+            )
+            rows = conn.execute(
+                "SELECT * FROM provider_suspensions ORDER BY updated_at DESC"
+            ).fetchall()
+            return [self._row_to_suspension(r) for r in rows]
+
+    def get_blocking_suspension(
+        self,
+        provider: str,
+        model: str | None = None,
+        *,
+        now_iso: str | None = None,
+    ) -> dict[str, Any] | None:
+        active = self.list_active_provider_suspensions(now_iso=now_iso)
+        for item in active:
+            if item["provider"] != provider:
+                continue
+            if item["scope"] == "provider":
+                return item
+            if model and item["model"] == model:
+                return item
+        return None
+
+    def renew_job_lease(self, job_id: int, worker_id: str, lease_seconds: int = 300) -> bool:
+        from datetime import timedelta
+
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_expires = (now_dt + timedelta(seconds=max(30, int(lease_seconds)))).isoformat()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE analysis_jobs
+                SET heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
+                WHERE id = ? AND status = 'running' AND worker_id = ?
+                """,
+                (now, lease_expires, now, job_id, worker_id),
+            )
+            return cur.rowcount > 0
+
+    def _connect_readonly(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(f"file:{self.db_path.resolve().as_posix()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def list_stale_running_jobs(
+        self,
+        *,
+        now_iso: str | None = None,
+        legacy_grace_seconds: int = 300,
+        read_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        from datetime import timedelta
+
+        now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        legacy_cutoff = (now_dt - timedelta(seconds=max(1, int(legacy_grace_seconds)))).isoformat()
+        ctx = self._connect_readonly() if read_only else self.connect()
+        try:
+            conn = ctx if read_only else ctx.__enter__()
+            job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(analysis_jobs)").fetchall()}
+            post_cols = {r["name"] for r in conn.execute("PRAGMA table_info(posts)").fetchall()}
+            reanal_col = (
+                "p.reanalysis_in_progress"
+                if "reanalysis_in_progress" in post_cols
+                else "0"
+            )
+            if "lease_expires_at" in job_cols:
+                rows = conn.execute(
+                    f"""
+                    SELECT j.*, p.status AS post_status, {reanal_col} AS post_reanalysis_in_progress
+                    FROM analysis_jobs j
+                    LEFT JOIN posts p ON p.id = j.post_id
+                    WHERE j.status = 'running'
+                      AND ((j.lease_expires_at IS NOT NULL AND j.lease_expires_at <= ?)
+                           OR (j.lease_expires_at IS NULL AND j.updated_at <= ?))
+                    ORDER BY j.id ASC
+                    """,
+                    (now, legacy_cutoff),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT j.*, p.status AS post_status, {reanal_col} AS post_reanalysis_in_progress
+                    FROM analysis_jobs j
+                    LEFT JOIN posts p ON p.id = j.post_id
+                    WHERE j.status = 'running'
+                      AND j.updated_at <= ?
+                    ORDER BY j.id ASC
+                    """,
+                    (legacy_cutoff,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            if read_only:
+                ctx.close()
+            else:
+                ctx.__exit__(None, None, None)
+
+    def recover_stale_running_jobs(
+        self,
+        *,
+        now_iso: str | None = None,
+        legacy_grace_seconds: int = 300,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        stale = self.list_stale_running_jobs(now_iso=now_iso, legacy_grace_seconds=legacy_grace_seconds)
+        if dry_run or not stale:
+            return {
+                "dry_run": dry_run,
+                "stale_running_count": len(stale),
+                "recovered_count": 0 if dry_run else len(stale),
+                "jobs": stale,
+            }
+
+        now = now_iso or utc_now_iso()
+        recovered_ids: list[int] = []
+        with self.connect() as conn:
+            for item in stale:
+                job_id = int(item["id"])
+                post_id = item["post_id"]
+                cur = conn.execute(
+                    """
+                    UPDATE analysis_jobs
+                    SET status = 'retry_wait',
+                        attempts = MAX(0, attempts - 1),
+                        next_run_at = ?,
+                        last_error = 'Recovered stale interrupted running job lease.',
+                        last_error_category = 'interrupted_lease',
+                        worker_id = NULL,
+                        lease_expires_at = NULL,
+                        heartbeat_at = NULL,
+                        updated_at = ?
+                    WHERE id = ? AND status = 'running'
+                    """,
+                    (now, now, job_id),
+                )
+                if cur.rowcount > 0:
+                    recovered_ids.append(job_id)
+                    conn.execute(
+                        """
+                        UPDATE posts
+                        SET status = CASE
+                                WHEN status = 'analyzing' AND COALESCE(reanalysis_in_progress, 0) = 0 THEN 'pending_analysis'
+                                ELSE status
+                            END,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, post_id),
+                    )
+        return {
+            "dry_run": False,
+            "stale_running_count": len(stale),
+            "recovered_count": len(recovered_ids),
+            "recovered_job_ids": recovered_ids,
+            "jobs": stale,
+        }
+
+    def get_recovery_dry_run_report(
+        self,
+        *,
+        legacy_grace_seconds: int = 300,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        stale = self.list_stale_running_jobs(
+            legacy_grace_seconds=legacy_grace_seconds,
+            read_only=read_only,
+        )
+        ctx = self._connect_readonly() if read_only else self.connect()
+        try:
+            conn = ctx if read_only else ctx.__enter__()
+            job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(analysis_jobs)").fetchall()}
+            def_col = "j.deferrals_count" if "deferrals_count" in job_cols else "0 AS deferrals_count"
+            cat_col = "j.last_error_category" if "last_error_category" in job_cols else "NULL AS last_error_category"
+            def_reason_col = "j.deferred_reason" if "deferred_reason" in job_cols else "NULL AS deferred_reason"
+            failed_rows = conn.execute(
+                f"""
+                SELECT j.id, j.post_id, j.job_type, j.attempts, j.max_attempts,
+                       {def_col}, j.last_error, {cat_col}, j.updated_at,
+                       p.status AS post_status, p.url
+                FROM analysis_jobs j
+                LEFT JOIN posts p ON p.id = j.post_id
+                WHERE j.status = 'failed'
+                ORDER BY j.id ASC
+                """
+            ).fetchall()
+            retry_rows = conn.execute(
+                f"""
+                SELECT j.id, j.post_id, j.attempts, {def_col}, {def_reason_col},
+                       j.next_run_at, {cat_col}
+                FROM analysis_jobs j
+                WHERE j.status = 'retry_wait'
+                ORDER BY j.id ASC
+                """
+            ).fetchall()
+            active_dups = conn.execute(
+                """
+                SELECT post_id, COUNT(*) AS cnt
+                FROM analysis_jobs
+                WHERE status IN ('queued', 'retry_wait', 'running')
+                GROUP BY post_id
+                HAVING COUNT(*) > 1
+                """
+            ).fetchall()
+            queued_cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM analysis_jobs WHERE status = 'queued'"
+            ).fetchone()
+        finally:
+            if read_only:
+                ctx.close()
+            else:
+                ctx.__exit__(None, None, None)
+
+        recoverable_failed = []
+        permanent_failed = []
+        for row in failed_rows:
+            d = dict(row)
+            err_l = (d.get("last_error") or "").lower()
+            cat = (d.get("last_error_category") or "").lower()
+            if (
+                cat in ("daily_quota_exhausted", "quota_exhausted", "rate_limit", "service_overload", "timeout_or_network", "auth_error", "billing_or_permission")
+                or "429" in err_l
+                or "quota" in err_l
+                or "rate limit" in err_l
+            ):
+                recoverable_failed.append(d)
+            else:
+                permanent_failed.append(d)
+
+        return {
+            "dry_run": True,
+            "queued_count": int(queued_cnt_row["cnt"]) if queued_cnt_row else 0,
+            "stale_running_jobs": stale,
+            "stale_running_count": len(stale),
+            "recoverable_failed_count": len(recoverable_failed),
+            "permanent_failed_count": len(permanent_failed),
+            "retry_wait_count": len(retry_rows),
+            "duplicate_active_post_jobs": [dict(r) for r in active_dups],
+            "recoverable_failed_sample": recoverable_failed[:20],
+        }
+
+    def get_post_jobs(self, post_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM analysis_jobs
+                WHERE post_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (post_id, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_stage_checkpoints(self, post_id: str) -> dict[str, dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM analysis_stage_checkpoints WHERE post_id = ?",
+                (post_id,),
+            ).fetchall()
+            out: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                out[r["stage_key"]] = {
+                    "post_id": r["post_id"],
+                    "stage_key": r["stage_key"],
+                    "input_fingerprint": r["input_fingerprint"],
+                    "config_fingerprint": r["config_fingerprint"],
+                    "algorithm_version": r["algorithm_version"],
+                    "status": r["status"],
+                    "output": _json_loads(r["output_json"], {}),
+                    "artifact_refs": _json_loads(r["artifact_refs_json"], []),
+                    "provider": r["provider"],
+                    "model": r["model"],
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                }
+            return out
+
+    def upsert_stage_checkpoint(
+        self,
+        *,
+        post_id: str,
+        stage_key: str,
+        input_fingerprint: str,
+        config_fingerprint: str,
+        algorithm_version: str,
+        status: str,
+        output: Any,
+        artifact_refs: list[str] | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO analysis_stage_checkpoints (
+                    post_id, stage_key, input_fingerprint, config_fingerprint,
+                    algorithm_version, status, output_json, artifact_refs_json,
+                    provider, model, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(post_id, stage_key) DO UPDATE SET
+                    input_fingerprint = excluded.input_fingerprint,
+                    config_fingerprint = excluded.config_fingerprint,
+                    algorithm_version = excluded.algorithm_version,
+                    status = excluded.status,
+                    output_json = excluded.output_json,
+                    artifact_refs_json = excluded.artifact_refs_json,
+                    provider = excluded.provider,
+                    model = excluded.model,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    post_id,
+                    stage_key,
+                    input_fingerprint,
+                    config_fingerprint,
+                    algorithm_version,
+                    status,
+                    _json_dumps(output),
+                    _json_dumps(artifact_refs or []),
+                    provider,
+                    model,
+                    now,
+                    now,
+                ),
+            )
+        return self.get_stage_checkpoints(post_id)[stage_key]
+
+    def delete_stage_checkpoints(self, post_id: str, stage_keys: list[str] | None = None) -> None:
+        with self.connect() as conn:
+            if stage_keys is None:
+                conn.execute("DELETE FROM analysis_stage_checkpoints WHERE post_id = ?", (post_id,))
+            elif stage_keys:
+                placeholders = ",".join("?" for _ in stage_keys)
+                conn.execute(
+                    f"DELETE FROM analysis_stage_checkpoints WHERE post_id = ? AND stage_key IN ({placeholders})",
+                    [post_id, *stage_keys],
+                )
+
+    def upsert_media_asset(
+        self,
+        *,
+        post_id: str,
+        asset_index: int,
+        kind: str,
+        source_url: str,
+        canonical_url_hash: str,
+        sha256: str,
+        mime_type: str | None,
+        size_bytes: int,
+        local_path: str,
+        validated: bool = True,
+    ) -> None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO media_assets (
+                    post_id, asset_index, kind, source_url, canonical_url_hash,
+                    sha256, mime_type, size_bytes, local_path, validated, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(post_id, asset_index, sha256) DO UPDATE SET
+                    kind = excluded.kind,
+                    source_url = excluded.source_url,
+                    canonical_url_hash = excluded.canonical_url_hash,
+                    mime_type = excluded.mime_type,
+                    size_bytes = excluded.size_bytes,
+                    local_path = excluded.local_path,
+                    validated = excluded.validated,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    post_id,
+                    asset_index,
+                    kind,
+                    source_url,
+                    canonical_url_hash,
+                    sha256,
+                    mime_type,
+                    max(0, int(size_bytes)),
+                    local_path,
+                    1 if validated else 0,
+                    now,
+                    now,
+                ),
+            )
+
+    def list_media_assets(self, post_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM media_assets WHERE post_id = ? ORDER BY asset_index ASC, updated_at DESC",
+                (post_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def begin_reanalysis_snapshot(self, post_id: str, *, progress: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if not row:
+                return None
+            has_prior = bool(
+                row["status"] in ("analyzed", "needs_review")
+                or (row["ai_summary"] and row["analyzed_at"])
+            )
+            snapshot_json = row["previous_analysis_json"]
+            if has_prior and not snapshot_json:
+                snapshot = {
+                    "status": row["status"],
+                    "ai_summary": row["ai_summary"],
+                    "about": row["about"],
+                    "tags": _json_loads(row["tags_json"], []),
+                    "content_type": row["content_type"],
+                    "why_saved": row["why_saved"],
+                    "claims": _json_loads(row["claims_json"], []),
+                    "fact_check_results": _json_loads(row["fact_check_json"], []),
+                    "fact_check_status": row["fact_check_status"],
+                    "signals_mismatch": bool(row["signals_mismatch"]),
+                    "signals_mismatch_reason": row["signals_mismatch_reason"],
+                    "confidence": row["confidence"],
+                    "suggested_collection": row["suggested_collection"],
+                    "analyzed_at": row["analyzed_at"],
+                }
+                snapshot_json = _json_dumps(snapshot)
+
+            conn.execute(
+                """
+                UPDATE posts
+                SET previous_analysis_json = COALESCE(?, previous_analysis_json),
+                    reanalysis_in_progress = 1,
+                    reanalysis_last_error = NULL,
+                    status = CASE WHEN ? IS NOT NULL THEN status ELSE 'pending_analysis' END,
+                    analysis_progress_json = COALESCE(?, analysis_progress_json),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (snapshot_json, snapshot_json, _json_dumps(progress) if progress is not None else None, now, post_id),
+            )
+            updated = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            return self.row_to_post_dict(updated)
+
+    def publish_analysis_atomically(
+        self,
+        post_id: str,
+        analysis_fields: dict[str, Any],
+        *,
+        expected_edit_revision: int | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """
+        Atomically publishes analysis outputs while NEVER overwriting user-owned fields
+        (`user_note`, `user_reason`, `user_tags_json`, `final_collection`, `move_confirmed`, `moved_at`).
+        Returns (updated_post, user_edited_concurrently).
+        """
+        user_owned_keys = {
+            "user_note",
+            "user_reason",
+            "user_tags",
+            "user_tags_json",
+            "final_collection",
+            "move_confirmed",
+            "moved_at",
+            "edit_revision",
+        }
+        json_map = {
+            "media_paths": "media_paths_json",
+            "visual_descriptions": "visual_descriptions_json",
+            "tags": "tags_json",
+            "claims": "claims_json",
+            "fact_check_results": "fact_check_json",
+            "unavailable_layers": "unavailable_layers_json",
+            "analysis_progress": "analysis_progress_json",
+            "embedding": "embedding_json",
+        }
+        now = utc_now_iso()
+        with self.connect() as conn:
+            row = conn.execute("SELECT edit_revision FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if not row:
+                return None, False
+            current_rev = int(row["edit_revision"] or 0)
+            concurrent_edit = expected_edit_revision is not None and current_rev != expected_edit_revision
+
+            assignments: list[str] = [
+                "previous_analysis_json = NULL",
+                "reanalysis_in_progress = 0",
+                "reanalysis_last_error = NULL",
+                "last_error = NULL",
+            ]
+            values: list[Any] = []
+            for k, v in analysis_fields.items():
+                if k in user_owned_keys:
+                    continue
+                if k in json_map:
+                    assignments.append(f"{json_map[k]} = ?")
+                    values.append(_json_dumps(v) if v is not None else None)
+                elif k == "signals_mismatch":
+                    assignments.append("signals_mismatch = ?")
+                    values.append(1 if v else 0)
+                else:
+                    assignments.append(f"{k} = ?")
+                    values.append(v)
+
+            assignments.append("updated_at = ?")
+            values.append(now)
+            values.append(post_id)
+
+            conn.execute(f"UPDATE posts SET {', '.join(assignments)} WHERE id = ?", values)
+            updated = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            return (self.row_to_post_dict(updated) if updated else None), concurrent_edit
+
+    def preserve_previous_analysis_on_failure(
+        self,
+        post_id: str,
+        error_msg: str,
+        *,
+        final_failure: bool = False,
+        progress: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if not row:
+                return None
+            prev = _json_loads(row["previous_analysis_json"], None)
+            if prev and isinstance(prev, dict):
+                restored_status = prev.get("status") if prev.get("status") in ("analyzed", "needs_review") else "analyzed"
+                conn.execute(
+                    """
+                    UPDATE posts
+                    SET status = ?,
+                        reanalysis_in_progress = ?,
+                        reanalysis_last_error = ?,
+                        last_error = NULL,
+                        analysis_progress_json = COALESCE(?, analysis_progress_json),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        restored_status,
+                        0 if final_failure else 1,
+                        error_msg,
+                        _json_dumps(progress) if progress is not None else None,
+                        now,
+                        post_id,
+                    ),
+                )
+            else:
+                new_status = "failed" if final_failure else "pending_analysis"
+                conn.execute(
+                    """
+                    UPDATE posts
+                    SET status = ?,
+                        last_error = ?,
+                        reanalysis_in_progress = 0,
+                        analysis_progress_json = COALESCE(?, analysis_progress_json),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_status,
+                        error_msg,
+                        _json_dumps(progress) if progress is not None else None,
+                        now,
+                        post_id,
+                    ),
+                )
+            updated = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            return self.row_to_post_dict(updated) if updated else None

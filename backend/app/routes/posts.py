@@ -59,6 +59,10 @@ def _to_post_response(post: dict[str, Any]) -> PostResponse:
         moved_at=post.get("moved_at"),
         status=post.get("status", "pending_analysis"),
         last_error=post.get("last_error"),
+        reanalysis_in_progress=bool(post.get("reanalysis_in_progress", False)),
+        reanalysis_last_error=post.get("reanalysis_last_error"),
+        previous_analysis=post.get("previous_analysis"),
+        edit_revision=int(post.get("edit_revision", 0) or 0),
         unavailable_layers=post.get("unavailable_layers", []),
         analysis_progress=post.get("analysis_progress"),
         created_at=post["created_at"],
@@ -185,7 +189,7 @@ def update_post(post_id: str, payload: PostUpdateRequest, request: Request) -> P
         if clean_col:
             db.ensure_collection(clean_col, is_existing_instagram=False)
 
-    updated_post = db.update_post_fields(post_id, updates) or existing
+    updated_post = db.update_post_fields(post_id, updates, increment_edit_revision=bool(updates)) or existing
 
     if updates:
         updated_snapshot = {
@@ -208,15 +212,12 @@ def update_post(post_id: str, payload: PostUpdateRequest, request: Request) -> P
         )
 
     if payload.reanalyze:
-        db.update_post_fields(
+        db.begin_reanalysis_snapshot(
             post_id,
-            {
-                "status": "pending_analysis",
-                "analysis_progress": build_initial_progress(
-                    captured_at=existing.get("created_at"),
-                    capture_detail="Post queued for re-analysis.",
-                ),
-            },
+            progress=build_initial_progress(
+                captured_at=existing.get("created_at"),
+                capture_detail="Post queued for re-analysis.",
+            ),
         )
         db.enqueue_job(post_id, job_type="reanalyze", max_attempts=settings.queue_max_retries)
 
@@ -232,16 +233,12 @@ def reanalyze_post(post_id: str, request: Request) -> PostResponse:
     if not existing:
         raise HTTPException(status_code=404, detail="Post not found")
 
-    db.update_post_fields(
+    db.begin_reanalysis_snapshot(
         post_id,
-        {
-            "status": "pending_analysis",
-            "last_error": None,
-            "analysis_progress": build_initial_progress(
-                captured_at=existing.get("created_at"),
-                capture_detail="Post queued for re-analysis.",
-            ),
-        },
+        progress=build_initial_progress(
+            captured_at=existing.get("created_at"),
+            capture_detail="Post queued for re-analysis.",
+        ),
     )
     db.enqueue_job(post_id, job_type="reanalyze", max_attempts=settings.queue_max_retries)
     refreshed = db.get_post(post_id) or existing
@@ -284,6 +281,7 @@ def confirm_move(post_id: str, payload: ConfirmMoveRequest, request: Request) ->
             "move_confirmed": True,
             "moved_at": now,
         },
+        increment_edit_revision=True,
     )
     db.record_usage("extension", "confirm-move", tokens_used=0, requests_count=1, action_type="move_post", post_id=post_id)
 

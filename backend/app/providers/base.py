@@ -33,10 +33,16 @@ class ProviderError(Exception):
         *,
         status_code: int | None = None,
         error_category: str | None = None,
+        retry_after: float | None = None,
+        requires_manual_action: bool = False,
+        quota_metric: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_category = error_category
+        self.retry_after = retry_after
+        self.requires_manual_action = requires_manual_action
+        self.quota_metric = quota_metric
 
 
 class RateLimitError(ProviderError):
@@ -49,9 +55,17 @@ class RateLimitError(ProviderError):
         *,
         status_code: int | None = 429,
         error_category: str | None = "rate_limit",
+        requires_manual_action: bool = False,
+        quota_metric: str | None = None,
     ) -> None:
-        super().__init__(message, status_code=status_code, error_category=error_category)
-        self.retry_after = retry_after
+        super().__init__(
+            message,
+            status_code=status_code,
+            error_category=error_category,
+            retry_after=retry_after,
+            requires_manual_action=requires_manual_action,
+            quota_metric=quota_metric,
+        )
 
 
 class ProviderUnavailableError(ProviderError):
@@ -63,8 +77,16 @@ class ProviderUnavailableError(ProviderError):
         *,
         status_code: int | None = None,
         error_category: str | None = "unavailable",
+        retry_after: float | None = None,
+        requires_manual_action: bool = False,
     ) -> None:
-        super().__init__(message, status_code=status_code, error_category=error_category)
+        super().__init__(
+            message,
+            status_code=status_code,
+            error_category=error_category,
+            retry_after=retry_after,
+            requires_manual_action=requires_manual_action,
+        )
 
 
 class BudgetExceededError(ProviderError):
@@ -109,6 +131,83 @@ def classify_provider_exception(exc: Exception) -> tuple[str, int | None, float 
     if isinstance(exc, ProviderUnavailableError):
         return "unavailable", status_code, None
     return "provider_error", status_code, None
+
+
+QUOTA_DEFERRAL_CATEGORIES = frozenset(
+    {
+        "daily_quota_exhausted",
+        "quota_exhausted",
+        "budget_exceeded",
+        "auth_error",
+        "billing_or_permission",
+        "model_invalid",
+    }
+)
+
+SUSPENDING_CATEGORIES = frozenset(
+    {
+        "daily_quota_exhausted",
+        "quota_exhausted",
+        "rate_limit",
+        "service_overload",
+        "auth_error",
+        "billing_or_permission",
+        "model_invalid",
+    }
+)
+
+MANUAL_ACTION_CATEGORIES = frozenset(
+    {
+        "auth_error",
+        "billing_or_permission",
+        "model_invalid",
+    }
+)
+
+
+def classify_provider_failure(exc: Exception) -> dict[str, Any]:
+    """
+    Returns containment metadata for a provider or pipeline exception:
+    distinguishes daily quota exhaustion, temporary rate limits, auth failures,
+    configuration errors, network failures, and ordinary processing errors.
+    """
+    category, http_status, retry_after = classify_provider_exception(exc)
+    is_manual = bool(getattr(exc, "requires_manual_action", False)) or (category in MANUAL_ACTION_CATEGORIES)
+    if not isinstance(exc, ProviderError) and category == "provider_error":
+        category = "processing_error"
+
+    default_cooldown: float | None = None
+    if retry_after is not None:
+        default_cooldown = float(retry_after)
+    elif category == "daily_quota_exhausted":
+        default_cooldown = 3600.0
+    elif category == "quota_exhausted":
+        default_cooldown = 300.0
+    elif category == "rate_limit":
+        default_cooldown = 60.0
+    elif category == "service_overload":
+        default_cooldown = 60.0
+
+    suspends_provider = category in SUSPENDING_CATEGORIES
+    if category == "rate_limit" and retry_after is None:
+        suspends_provider = False
+
+    scope = "provider"
+    if category in ("model_invalid",) or (
+        category in ("daily_quota_exhausted", "rate_limit") and "PerModel" in str(getattr(exc, "quota_metric", "") or "")
+    ):
+        # Containment in Phase 2B.1 suspends dispatches affecting the active model/provider cleanly
+        scope = "model" if category == "model_invalid" else "provider"
+
+    return {
+        "category": category,
+        "http_status": http_status,
+        "retry_after_seconds": default_cooldown,
+        "is_quota_deferral": category in QUOTA_DEFERRAL_CATEGORIES,
+        "suspends_provider": suspends_provider,
+        "requires_manual_action": is_manual,
+        "scope": scope,
+    }
 
 
 @dataclass
