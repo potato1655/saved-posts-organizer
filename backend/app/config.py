@@ -68,9 +68,15 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5vl:7b"
     ollama_text_model: str = "qwen2.5:7b"
+    ollama_fallback_enabled: bool = False
 
-    # auto | gemini | ollama | mock
-    llm_provider: str = "auto"
+    # gemini (default) | auto | ollama | mock
+    llm_provider: str = "gemini"
+
+    @property
+    def ollama_enabled(self) -> bool:
+        mode = self.llm_provider.lower().strip()
+        return mode == "ollama" or (mode == "auto" and self.ollama_fallback_enabled)
 
     confidence_threshold: float = 0.55
     max_similar_posts: int = 5

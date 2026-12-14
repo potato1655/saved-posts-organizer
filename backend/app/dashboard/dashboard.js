@@ -257,11 +257,11 @@
       }
 
       renderKvGrid($("system-runtime-grid"), [
-        ["Active Provider Mode", sys.provider_mode || "—"],
+        ["Active Provider Mode", sys.provider_mode || "gemini"],
         ["Local-Only Mode", sys.local_only_mode ? "Enabled (Offline)" : "Disabled"],
         ["Debug Mode", sys.debug_mode ? "Enabled" : "Disabled"],
         ["Gemini Configured", sys.gemini_configured ? sys.gemini_model : "No"],
-        ["Ollama Model", sys.ollama_model || "—"],
+        ["Ollama Status", sys.ollama_enabled ? (sys.ollama_model || "Enabled") : "Disabled"],
         ["Incomplete Media Posts", counts.incomplete_media ?? 0],
       ]);
 
@@ -430,7 +430,7 @@
       const modePill = $("provider-mode-pill");
       if (modePill) {
         modePill.className = "status-pill status-neutral";
-        modePill.textContent = `Mode: ${cfg.provider_mode || "auto"}`;
+        modePill.textContent = `Mode: ${cfg.provider_mode || "gemini"}`;
       }
 
       const cooldownAlert = $("cooldown-alert");
@@ -447,10 +447,15 @@
       }
 
       renderKvGrid($("provider-config-grid"), [
-        ["Configured Provider Mode", cfg.provider_mode || "—"],
+        ["Configured Provider Mode", cfg.provider_mode || "gemini"],
         ["Primary Gemini Model", cfg.primary_gemini_model || "—"],
         ["Gemini Key Set", cfg.gemini_configured ? "Yes" : "No"],
-        ["Ollama Vision / Text", `${cfg.ollama_vision_model || "—"} / ${cfg.ollama_text_model || "—"}`],
+        [
+          "Ollama Status",
+          cfg.ollama_enabled
+            ? `Enabled (${cfg.ollama_vision_model || "—"} / ${cfg.ollama_text_model || "—"})`
+            : "Disabled",
+        ],
       ]);
 
       const fmtWin = (winObj) => {
@@ -465,9 +470,9 @@
         ["User Limit: RPM", fmtLimit(limits.rpm_limit, "req/min")],
         ["User Limit: TPM", fmtLimit(limits.tpm_limit, "tok/min")],
         ["User Limit: RPD", fmtLimit(limits.rpd_limit, "req/day")],
-        ["Observed (Last 1m)", fmtWin(obs.last_minute)],
-        ["Observed (Today UTC)", fmtWin(obs.today_utc)],
-        ["Observed (Month UTC)", fmtWin(obs.current_month)],
+        ["Observed RPM/TPM (Last 1m)", fmtWin(obs.last_minute)],
+        ["Observed RPD/Tokens (Today UTC)", fmtWin(obs.today_utc)],
+        ["Observed Month (UTC)", fmtWin(obs.current_month)],
       ]);
 
       renderKvGrid($("provider-health-grid"), [

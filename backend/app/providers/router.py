@@ -215,11 +215,24 @@ class ProviderRouter:
                 used_fallback=False,
             )
 
-        # auto mode: Gemini primary -> Ollama fallback (unless LOCAL_ONLY_MODE skips cloud LLMs)
+        # auto mode: Gemini primary; Ollama fallback only when explicitly opted-in (OLLAMA_FALLBACK_ENABLED=true)
         primary_err: Exception | None = None
         fallback_used = False
         if self.settings.local_only_mode:
-            log.info("LOCAL_ONLY_MODE enabled; skipping cloud Gemini and using local Ollama only")
+            if not self.settings.ollama_fallback_enabled:
+                msg = "Cloud LLM provider 'gemini' is disabled when LOCAL_ONLY_MODE=true and Ollama fallback is disabled."
+                self.db.record_provider_event(
+                    post_id=post_id,
+                    operation=operation,
+                    provider="gemini",
+                    model_id=self.settings.gemini_model,
+                    outcome="failed",
+                    estimated_input_tokens=estimated_tokens,
+                    error_category="local_only_blocked",
+                    sanitized_error=msg,
+                )
+                raise ProviderUnavailableError(msg, error_category="local_only_blocked")
+            log.info("LOCAL_ONLY_MODE enabled; skipping cloud Gemini and using explicitly enabled Ollama")
         elif self.settings.gemini_api_key.strip():
             try:
                 return self._call_and_record(
@@ -236,13 +249,32 @@ class ProviderRouter:
                 )
             except (RateLimitError, ProviderUnavailableError) as exc:
                 primary_err = exc
+                if not self.settings.ollama_fallback_enabled:
+                    log.warning(
+                        "Gemini failed and Ollama fallback is disabled; deferring/failing cleanly",
+                        extra={"error": self._safe_error(exc)},
+                    )
+                    raise
                 fallback_used = True
                 log.warning(
-                    "Gemini failed, falling back to Ollama",
+                    "Gemini failed, falling back to explicitly enabled Ollama",
                     extra={"error": self._safe_error(exc)},
                 )
         else:
-            log.info("No GEMINI_API_KEY configured; using Ollama fallback")
+            if not self.settings.ollama_fallback_enabled:
+                msg = "GEMINI_API_KEY is not configured and Ollama fallback is disabled."
+                self.db.record_provider_event(
+                    post_id=post_id,
+                    operation=operation,
+                    provider="gemini",
+                    model_id=self.settings.gemini_model,
+                    outcome="unavailable",
+                    estimated_input_tokens=estimated_tokens,
+                    error_category="unavailable",
+                    sanitized_error=msg,
+                )
+                raise ProviderUnavailableError(msg, error_category="unavailable")
+            log.info("No GEMINI_API_KEY configured; using explicitly enabled Ollama fallback")
 
         try:
             if self.settings.local_only_mode:
