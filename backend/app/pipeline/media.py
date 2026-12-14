@@ -459,6 +459,32 @@ def download_media_safely(
         return _run_with_client(own_client)
 
 
+def compute_file_sha256(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _safe_child_in_dir(parent_dir: Path, candidate: Path) -> Path | None:
+    try:
+        resolved_parent = parent_dir.resolve()
+        resolved_cand = candidate.resolve(strict=True)
+        if not resolved_cand.is_file() or resolved_cand.is_symlink():
+            return None
+        if not resolved_cand.is_relative_to(resolved_parent):
+            return None
+        return resolved_cand
+    except OSError:
+        return None
+
+
 def _is_trusted_local_file(raw_path: str, trusted_roots: Sequence[Path]) -> Path | None:
     if not trusted_roots or not raw_path:
         return None
@@ -553,6 +579,7 @@ def cache_media_items(
     resolve_dns: Callable[[str, int], list[str]] | None = None,
     http_client: httpx.Client | None = None,
     status_out: dict[str, int] | None = None,
+    asset_db: Any = None,
 ) -> list[tuple[Path, str]]:
     """
     Reuses validated cached files in cache_root/{post_id}/ (especially in local_only_mode),
@@ -598,9 +625,29 @@ def cache_media_items(
             if trusted_file is not None:
                 try:
                     sig_kind, sig_ext = validate_cached_media_file(trusted_file, max_bytes=max_download_bytes)
-                    dest = post_dir / f"item_{idx}{trusted_file.suffix.lower() or sig_ext}"
+                    sha = compute_file_sha256(trusted_file)
+                    dest = (
+                        post_dir / f"asset_{idx}_{sha[:12]}{trusted_file.suffix.lower() or sig_ext}"
+                        if asset_db is not None
+                        else post_dir / f"item_{idx}{trusted_file.suffix.lower() or sig_ext}"
+                    )
                     if trusted_file.resolve() != dest.resolve():
                         shutil.copy2(trusted_file, dest)
+                    if asset_db is not None:
+                        import hashlib
+
+                        asset_db.upsert_media_asset(
+                            post_id=post_id,
+                            asset_index=idx,
+                            kind=sig_kind,
+                            source_url=url,
+                            canonical_url_hash=hashlib.sha256(url.encode("utf-8")).hexdigest(),
+                            sha256=sha,
+                            mime_type=None,
+                            size_bytes=dest.stat().st_size,
+                            local_path=str(dest),
+                            validated=True,
+                        )
                     cached.append((dest, sig_kind))
                 except MediaSecurityError as exc:
                     counts["invalid"] += 1
@@ -610,22 +657,62 @@ def cache_media_items(
                 log.warning("Rejected untrusted local path or unsupported media scheme", extra={"url": url[:200]})
             continue
 
-        # Check existing cached media for this post item first (required for offline reuse)
-        existing_cached = _find_cached_item_for_index(post_dir, idx)
-        if existing_cached is not None:
-            try:
-                sig_kind, _ext = validate_cached_media_file(existing_cached, max_bytes=max_download_bytes)
-                log.info("Reused existing cached media", extra={"file": existing_cached.name, "kind": sig_kind})
-                cached.append((existing_cached, sig_kind))
-                continue
-            except MediaSecurityError as exc:
-                counts["invalid"] += 1
-                log.warning(
-                    "Rejected invalid cached media file",
-                    extra={"file": existing_cached.name, "error": str(exc)},
-                )
-                if local_only_mode:
+        import hashlib
+
+        url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        existing_for_idx = [a for a in (asset_db.list_media_assets(post_id) if asset_db is not None else []) if int(a["asset_index"]) == idx]
+        matched_asset = next((a for a in existing_for_idx if a["canonical_url_hash"] == url_hash), None)
+        reused = False
+
+        if matched_asset is not None:
+            safe_path = _safe_child_in_dir(post_dir, Path(str(matched_asset["local_path"])))
+            if safe_path is not None:
+                try:
+                    sig_kind, _ext = validate_cached_media_file(safe_path, max_bytes=max_download_bytes)
+                    if compute_file_sha256(safe_path) == matched_asset["sha256"]:
+                        log.info("Reused content-verified cached media", extra={"file": safe_path.name, "kind": sig_kind})
+                        cached.append((safe_path, sig_kind))
+                        reused = True
+                except MediaSecurityError as exc:
+                    counts["invalid"] += 1
+                    log.warning("Rejected invalid cached asset", extra={"file": safe_path.name, "error": str(exc)})
+                    if local_only_mode:
+                        continue
+        if reused:
+            continue
+
+        # Only fall back to index-based filename reuse when no conflicting URL hash was previously recorded
+        # OR when running in strict local_only_mode offline.
+        if not existing_for_idx or local_only_mode:
+            existing_cached = _find_cached_item_for_index(post_dir, idx)
+            if existing_cached is not None:
+                try:
+                    sig_kind, _ext = validate_cached_media_file(existing_cached, max_bytes=max_download_bytes)
+                    sha = compute_file_sha256(existing_cached)
+                    if asset_db is not None and not existing_for_idx:
+                        asset_db.upsert_media_asset(
+                            post_id=post_id,
+                            asset_index=idx,
+                            kind=sig_kind,
+                            source_url=url,
+                            canonical_url_hash=url_hash,
+                            sha256=sha,
+                            mime_type=None,
+                            size_bytes=existing_cached.stat().st_size,
+                            local_path=str(existing_cached),
+                            validated=True,
+                        )
+                    log.info("Reused existing cached media", extra={"file": existing_cached.name, "kind": sig_kind})
+                    cached.append((existing_cached, sig_kind))
                     continue
+                except MediaSecurityError as exc:
+                    counts["invalid"] += 1
+                    log.warning(
+                        "Rejected invalid cached media file",
+                        extra={"file": existing_cached.name, "error": str(exc)},
+                    )
+                    if local_only_mode:
+                        continue
 
         if local_only_mode:
             counts["missing"] += 1
@@ -643,8 +730,26 @@ def cache_media_items(
                 resolve_dns=resolve_dns,
                 client=http_client,
             )
-            dest = post_dir / f"item_{idx}{ext}"
+            data_sha256 = hashlib.sha256(data).hexdigest()
+            dest = (
+                post_dir / f"asset_{idx}_{data_sha256[:12]}{ext}"
+                if asset_db is not None
+                else post_dir / f"item_{idx}{ext}"
+            )
             dest.write_bytes(data)
+            if asset_db is not None:
+                asset_db.upsert_media_asset(
+                    post_id=post_id,
+                    asset_index=idx,
+                    kind=inferred_kind,
+                    source_url=url,
+                    canonical_url_hash=url_hash,
+                    sha256=data_sha256,
+                    mime_type=None,
+                    size_bytes=len(data),
+                    local_path=str(dest),
+                    validated=True,
+                )
             cached.append((dest, inferred_kind))
         except Exception as exc:
             counts["missing"] += 1
@@ -742,6 +847,46 @@ def extract_video_frames_and_audio(
     return frame_paths, audio_path, round(duration, 2), timestamps
 
 
+def compute_unavailable_layers_for_media(
+    post: dict[str, Any],
+    *,
+    video_paths: Sequence[Path],
+    image_paths: Sequence[Path],
+    missing_media_count: int = 0,
+    invalid_media_count: int = 0,
+) -> list[str]:
+    media_urls = post.get("media_urls") or []
+    media_type = str(post.get("media_type") or "unknown").lower()
+    raw_captured = post.get("raw_captured") or {}
+    unsupported_media = list(post.get("unsupported_media") or raw_captured.get("unsupported_media") or [])
+    expects_video = (
+        media_type in ("video", "reel")
+        or any(isinstance(m, dict) and str(m.get("kind") or "").lower() == "video" for m in media_urls)
+        or any(isinstance(u, dict) and str(u.get("kind") or "").lower() == "video" for u in unsupported_media)
+    )
+    expects_any_media = bool(media_urls) or bool(unsupported_media) or media_type in ("image", "carousel", "video", "reel")
+
+    unavailable: list[str] = []
+    if expects_video:
+        if not video_paths:
+            if image_paths:
+                unavailable.extend(["thumbnail_only", "video_frames", "audio_classification", "audio_transcription"])
+            else:
+                unavailable.extend(["visual_analysis", "ocr", "video_frames", "audio_classification", "audio_transcription"])
+        else:
+            if not image_paths:
+                unavailable.extend(["visual_analysis", "ocr", "video_frames"])
+            if missing_media_count > 0 or invalid_media_count > 0 or unsupported_media:
+                unavailable.append("partial_media_extraction")
+    elif expects_any_media:
+        if not image_paths:
+            unavailable.extend(["visual_analysis", "ocr"])
+        elif missing_media_count > 0 or invalid_media_count > 0 or unsupported_media:
+            unavailable.append("partial_media_extraction")
+
+    return list(dict.fromkeys(unavailable))
+
+
 def prepare_post_media(
     post: dict[str, Any],
     cache_root: Path,
@@ -756,6 +901,7 @@ def prepare_post_media(
     local_only_mode: bool = False,
     resolve_dns: Callable[[str, int], list[str]] | None = None,
     http_client: httpx.Client | None = None,
+    asset_db: Any = None,
 ) -> MediaExtractionResult:
     """
     Caches/reuses images, carousel slides, and sampled video frames + audio for a post,
@@ -763,7 +909,6 @@ def prepare_post_media(
     """
     post_id = post["id"]
     media_urls = post.get("media_urls") or []
-    media_type = str(post.get("media_type") or "unknown").lower()
     counts: dict[str, int] = {"missing": 0, "invalid": 0}
 
     cached = cache_media_items(
@@ -779,6 +924,7 @@ def prepare_post_media(
         resolve_dns=resolve_dns,
         http_client=http_client,
         status_out=counts,
+        asset_db=asset_db,
     )
     result = MediaExtractionResult(
         missing_media_count=counts["missing"],
@@ -805,34 +951,11 @@ def prepare_post_media(
         else:
             result.image_paths.append(path)
 
-    unavailable: list[str] = []
-    raw_captured = post.get("raw_captured") or {}
-    unsupported_media = list(post.get("unsupported_media") or raw_captured.get("unsupported_media") or [])
-    expects_video = (
-        media_type in ("video", "reel")
-        or any(isinstance(m, dict) and str(m.get("kind") or "").lower() == "video" for m in media_urls)
-        or any(isinstance(u, dict) and str(u.get("kind") or "").lower() == "video" for u in unsupported_media)
+    result.unavailable_layers = compute_unavailable_layers_for_media(
+        post,
+        video_paths=result.video_paths,
+        image_paths=result.image_paths,
+        missing_media_count=counts["missing"],
+        invalid_media_count=counts["invalid"],
     )
-    expects_any_media = bool(media_urls) or bool(unsupported_media) or media_type in ("image", "carousel", "video", "reel")
-
-    if expects_video:
-        if not result.video_paths:
-            if result.image_paths:
-                # Thumbnail/preview image obtained, but video stream is missing/unavailable (e.g. blob: URL)
-                unavailable.extend(["thumbnail_only", "video_frames", "audio_classification", "audio_transcription"])
-            else:
-                unavailable.extend(["visual_analysis", "ocr", "video_frames", "audio_classification", "audio_transcription"])
-        else:
-            # Video file was obtained and decoded; silent video (audio_path is None) is valid, not unavailable
-            if not result.image_paths:
-                unavailable.extend(["visual_analysis", "ocr", "video_frames"])
-            if counts["missing"] > 0 or counts["invalid"] > 0 or unsupported_media:
-                unavailable.append("partial_media_extraction")
-    elif expects_any_media:
-        if not result.image_paths:
-            unavailable.extend(["visual_analysis", "ocr"])
-        elif counts["missing"] > 0 or counts["invalid"] > 0 or unsupported_media:
-            unavailable.append("partial_media_extraction")
-
-    result.unavailable_layers = list(dict.fromkeys(unavailable))
     return result
