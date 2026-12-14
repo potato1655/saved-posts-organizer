@@ -20,7 +20,7 @@ Defined in `backend/app/db.py`:
   - Extracted signals: `media_paths_json`, `extracted_text`, `ocr_text`, `transcript`, `audio_classification`, `visual_descriptions_json`
   - Reconciled AI output: `ai_summary`, `about`, `tags_json`, `content_type`, `why_saved`, `claims_json`, `fact_check_json`, `fact_check_status`, `signals_mismatch`, `signals_mismatch_reason`, `confidence`, `suggested_collection`
   - User edits & move state: `user_note`, `user_reason`, `user_tags_json`, `final_collection`, `move_confirmed`, `moved_at`
-  - Lifecycle & vectors: `status` (`pending_analysis`, `analyzing`, `analyzed`, `needs_review`, `failed`), `last_error`, `embedding_json`, `created_at`, `updated_at`, `analyzed_at`
+  - Lifecycle, observability & vectors: `status` (`pending_analysis`, `analyzing`, `analyzed`, `needs_review`, `failed`), `unavailable_layers_json`, `analysis_progress_json` (10-stage persisted stage map), `last_error`, `embedding_json`, `created_at`, `updated_at`, `analyzed_at`
 - **`correction_history`**: Versioned (`version`) snapshots of `previous_json` and `updated_json`, plus `user_note`, `user_reason`, `user_tags_json`, `final_collection`, `created_at`.
 - **`collections`**: Known Instagram and user-created collections (`name`, `is_existing_instagram`).
 - **`analysis_jobs`**: Persistent job queue (`post_id`, `job_type`, `status`, `attempts`, `max_attempts`, `next_run_at`, `last_error`).
@@ -57,5 +57,9 @@ Defined in `backend/app/db.py`:
 ## 4. Debuggability
 
 - Structured single-line JSON logs with `stage` and `post_id` fields (`backend/app/logging_setup.py`).
+- **Local Dashboard & Pipeline Progress (`backend/app/routes/dashboard.py`, `backend/app/pipeline/progress.py`, `backend/app/dashboard/`):**
+  - Instruments 10 explicit stages (`capture`, `media`, `ocr`, `audio`, `vision`, `similar_posts`, `reconcile`, `collection`, `factcheck`, `finalize`) persisted in `posts.analysis_progress_json` using statuses `pending`, `running`, `completed`, `partial`, `skipped`, `unavailable`, and `failed`.
+  - Serves offline HTML/CSS/vanilla-JS assets at `GET /dashboard` and `GET /dashboard/assets/{asset_name}`.
+  - Protected Bearer API at `GET /dashboard/api/summary`, `GET /dashboard/api/posts`, `GET /dashboard/api/posts/{post_id}`, `GET /dashboard/api/posts/{post_id}/thumbnail`, and `GET /dashboard/api/jobs`. List endpoints omit `correction_history` and `embedding` vectors to keep responses lightweight; thumbnails are fetched via `Authorization: Bearer` headers and rendered as temporary `blob:` object URLs so tokens never appear in URLs.
 - `DEBUG_MODE=true` persists per-post artifacts (`frames.json`, `ocr.txt`, `ocr_per_image.json`, `audio.json`, `transcript.txt`, `visual_descriptions.json`, `reconcile_raw.json`, `pipeline_trace.json`) under `DEBUG_OUTPUT_DIR/{post_id}/`.
 - Inspect any post via `GET /debug/post/{id}`, replay via `POST /debug/replay/{id}`, or run `python backend/scripts/replay_post.py --post-id <id>`.

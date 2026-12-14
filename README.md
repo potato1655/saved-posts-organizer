@@ -23,6 +23,7 @@ A local-first Chrome extension (Manifest V3) and Python/FastAPI backend that ana
   - Single LLM reconciliation pass producing structured JSON; low confidence (`< 0.55`) routes to `needs_review`
 - **Independent fact-check pass:** Extracts checkable factual claims (ignoring opinions), searches the web via DuckDuckGo (`ddgs`), and labels claims `supported`, `disputed`, or `unverifiable` with source links. Personal notes never override fact-checking; both views are displayed.
 - **Resilient queue & budget caps:** Persistent SQLite job queue with exponential backoff on `429`/quota errors, automatic fallback from Gemini to local Ollama, and configurable monthly request/token budget caps.
+- **Local Analysis & Queue Observatory (`/dashboard`):** Standalone offline web dashboard served by FastAPI (`http://127.0.0.1:8765/dashboard`) with 4 views (**Overview**, **All Posts**, **Processing Queue**, and **Post Inspector**), persisted 10-stage per-post pipeline progress, live polling every 2.5 seconds, `sessionStorage` Bearer authentication, and confirm-gated per-post re-analysis.
 
 ---
 
@@ -48,6 +49,7 @@ Local FastAPI Backend (backend/)
   │       ├── Embeddings + sqlite-vec Similar Posts
   │       ├── Reconciliation LLM Call -> JSON / needs_review
   │       └── Fact-Check Pass (ddgs + source citations)
+  ├── /dashboard & /dashboard/api/*  (local web UI + Bearer-protected telemetry)
   └── /debug/post/{id}, /debug/replay/{id}, /stats
 ```
 
@@ -90,8 +92,9 @@ cd backend
 ..\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8765 --reload
 ```
 
-Verify health:
+Verify health and open the local dashboard:
 - Open `http://127.0.0.1:8765/health` (or `http://127.0.0.1:8765/docs` for OpenAPI Swagger UI).
+- Open `http://127.0.0.1:8765/dashboard` and paste your `LOCAL_API_TOKEN` (from `.env` as `API_TOKEN` or auto-generated `backend/data/.api_token`) to view captured posts, live queue activity, monthly AI budget usage, and the 10-stage pipeline map. The token is held only in tab-scoped `sessionStorage` and can be cleared with **Forget Token**.
 
 ### 2. Load the Chrome Extension (Manifest V3)
 
