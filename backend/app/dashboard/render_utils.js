@@ -30,6 +30,17 @@
     moved: "Moved",
   };
 
+  const PLATFORM_LABELS = {
+    instagram: "Instagram",
+    x: "X (Twitter)",
+    twitter: "X (Twitter)",
+  };
+
+  function formatPlatform(platform) {
+    const key = String(platform || "unknown").toLowerCase().trim();
+    return PLATFORM_LABELS[key] || (key ? key.charAt(0).toUpperCase() + key.slice(1) : "Unknown");
+  }
+
   function safeHttpUrl(rawUrl) {
     if (typeof rawUrl !== "string") return null;
     const trimmed = rawUrl.trim();
@@ -152,12 +163,16 @@
   function buildPostsQueryParams(state) {
     const params = new URLSearchParams();
     const status = state && state.status ? String(state.status) : "all";
+    const platform = state && state.platform ? String(state.platform) : "all";
     const q = state && state.q ? String(state.q).trim() : "";
     const page = state && state.page ? Math.max(1, Number(state.page) || 1) : 1;
     const pageSize =
       state && state.pageSize ? Math.max(1, Math.min(100, Number(state.pageSize) || 20)) : 20;
 
     params.set("status", status);
+    if (platform && platform !== "all") {
+      params.set("platform", platform);
+    }
     if (q) {
       params.set("q", q);
     }
@@ -372,6 +387,7 @@
     formatTimestamp,
     formatConfidence,
     formatPostStatus,
+    formatPlatform,
     computeBudgetState,
     buildPipelineStageViewModels,
     buildPostsQueryParams,

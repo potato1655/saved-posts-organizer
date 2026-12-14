@@ -25,6 +25,7 @@ Defined in `backend/app/db.py`:
 - **`collections`**: Known Instagram and user-created collections (`name`, `is_existing_instagram`).
 - **`analysis_jobs`**: Persistent job queue (`post_id`, `job_type`, `status`, `attempts`, `max_attempts`, `next_run_at`, `last_error`).
 - **`usage_ledger`**: Tracks monthly LLM `requests_count` & `tokens_used` and daily `move_post` counts.
+- **`provider_call_events`**: Durable sanitized per-call telemetry (`post_id`, `operation`, `provider`, `model_id`, `outcome`, `duration_ms`, `actual_tokens`, `estimated_input_tokens`, `error_category`, `http_status`, `retry_after_seconds`, `used_fallback`, `sanitized_error`, `created_at`). Never stores raw prompts, private notes, API keys, or authorization headers.
 - **`post_vectors`** (optional virtual table): `sqlite-vec` `vec0` index synced whenever post embeddings are updated.
 
 ---
@@ -61,5 +62,15 @@ Defined in `backend/app/db.py`:
   - Instruments 10 explicit stages (`capture`, `media`, `ocr`, `audio`, `vision`, `similar_posts`, `reconcile`, `collection`, `factcheck`, `finalize`) persisted in `posts.analysis_progress_json` using statuses `pending`, `running`, `completed`, `partial`, `skipped`, `unavailable`, and `failed`.
   - Serves offline HTML/CSS/vanilla-JS assets at `GET /dashboard` and `GET /dashboard/assets/{asset_name}`.
   - Protected Bearer API at `GET /dashboard/api/summary`, `GET /dashboard/api/posts`, `GET /dashboard/api/posts/{post_id}`, `GET /dashboard/api/posts/{post_id}/thumbnail`, and `GET /dashboard/api/jobs`. List endpoints omit `correction_history` and `embedding` vectors to keep responses lightweight; thumbnails are fetched via `Authorization: Bearer` headers and rendered as temporary `blob:` object URLs so tokens never appear in URLs.
+  - Exposes provider/model telemetry separating **application budget**, **locally observed usage windows** (1m / today UTC / month), **user-configured provider limits** (`GEMINI_RPM_LIMIT`, `GEMINI_TPM_LIMIT`, `GEMINI_RPD_LIMIT`), and **sanitized provider errors / active queue cooldowns**.
 - `DEBUG_MODE=true` persists per-post artifacts (`frames.json`, `ocr.txt`, `ocr_per_image.json`, `audio.json`, `transcript.txt`, `visual_descriptions.json`, `reconcile_raw.json`, `pipeline_trace.json`) under `DEBUG_OUTPUT_DIR/{post_id}/`.
 - Inspect any post via `GET /debug/post/{id}`, replay via `POST /debug/replay/{id}`, or run `python backend/scripts/replay_post.py --post-id <id>`.
+
+---
+
+## 5. Planned Architecture Extensions
+
+- **Phase 2B — Adaptive Gemini Model & Quota Manager (Planned):**
+  - Ordered Gemini model candidates preserving backward compatibility with `GEMINI_MODEL`, cached model capability discovery (text vs. multimodal vision & JSON mode), shared persisted RPM/TPM/RPD proactive rate limiter with safety margins and conservative token estimation, error-specific handling (model-specific `429` cooldown + alternate candidate vs. project-wide quota/billing stops), and separating Gemini budget enforcement so exhausted Gemini caps never block local Ollama or mock testing.
+- **Phase 2C — First-Class X/Twitter & Cross-Platform Organizer Foundation (Planned):**
+  - Currently capture is **Instagram-only**; `platform` and API/dashboard structures stay platform-neutral so Phase 2C can add an isolated X capture adapter (user-visible bookmarks, canonical platform post IDs rather than overloading Instagram `shortcode`, quotes/articles/GIFs/videos via the existing SSRF-hardened pinned-IP media pipeline) alongside XSaved-inspired Inbox/Unfiled views, multi-folder tags, search/filters, export/backup, and undo.

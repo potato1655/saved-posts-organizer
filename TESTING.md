@@ -62,6 +62,10 @@ cd backend
 
 ### Phase 2A: Local Observability Dashboard & Pipeline Progress
 - Open `http://127.0.0.1:8765/dashboard` in a browser while the backend is running (works completely offline with zero CDN dependencies).
-- Enter `LOCAL_API_TOKEN` in the session-scoped auth gate; confirm **Overview**, **All Posts** (server-side pagination, status chips, search), **Processing Queue**, and **Post Inspector** (10-stage Pipeline Map + confirm-gated **Re-analyze Post**) render accurately.
-- Click **Forget Token** to confirm sessionStorage cleanup returns cleanly to the auth gate.
-- Automated: `backend/tests/test_dashboard.py` (database counts, filters, pagination, legacy SQLite migration, stage persistence, Bearer auth checks, thumbnail endpoint, and Node-executed XSS/DOM/token-store frontend tests).
+- Enter `LOCAL_API_TOKEN` in the session-scoped auth gate; confirm **Overview** (including **AI Provider, Models & Rate Observability**, user-configured vs. observed limits, per-model breakdown, and recent provider call events), **All Posts** (platform-neutral listing, server-side pagination, status chips, platform filter, search), **Processing Queue** (with distinct **Cooldown / Deferred** state), and **Post Inspector** (10-stage Pipeline Map, per-post provider calls, and confirm-gated **Re-analyze Post**) render accurately.
+- Click **Forget Token** to confirm `sessionStorage` cleanup returns cleanly to the auth gate.
+- Automated: `backend/tests/test_dashboard.py` (database counts, filters, pagination, legacy SQLite migration, stage persistence, Bearer auth checks, `provider_call_events` fallback/cooldown/redaction telemetry, and Node-executed XSS/DOM/token-store frontend tests).
+
+### Planned Verification Gates (Not Yet Implemented)
+- **Phase 2B (Adaptive Gemini Model & Quota Manager):** Deterministic clock & mock tests for task-aware model selection, model-specific `429` cooldown rotation vs. project-wide billing/quota stop, shared RPM/TPM/RPD deferral, `Retry-After`/jitter backoff, and Ollama remaining usable after Gemini budget exhaustion.
+- **Phase 2C (X/Twitter Capture & Platform-Neutral Organizer):** Representative X fixtures and tests covering normal posts, quoted posts, long-form articles, images, videos, GIFs, missing media, deleted/unavailable posts, canonical platform ID deduplication, and X CDN SSRF/pinned-IP rules.

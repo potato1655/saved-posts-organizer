@@ -97,9 +97,15 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
     recent_posts, _ = db.list_post_summaries(limit=5, offset=0)
     recent_completed_jobs, _ = db.list_jobs_paginated(status="completed", limit=5, offset=0)
     recent_failures = db.list_recent_failures(limit=5)
+    provider_obs = db.get_provider_observability(recent_limit=20)
+    has_configured_limits = any(
+        val is not None
+        for val in (settings.gemini_rpm_limit, settings.gemini_tpm_limit, settings.gemini_rpd_limit)
+    )
 
     return {
         "post_counts": counts["posts"],
+        "platform_counts": counts.get("platforms", {}),
         "job_counts": counts["jobs"],
         "budget": {
             "monthly_requests_used": budget.monthly_requests_used,
@@ -123,8 +129,33 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
             "gemini_model": settings.gemini_model,
             "ollama_base_url": settings.ollama_base_url,
             "ollama_model": settings.ollama_model,
+            "ollama_text_model": settings.ollama_text_model,
             "local_only_mode": settings.local_only_mode,
             "debug_mode": settings.debug_mode,
+        },
+        "providers": {
+            "configured": {
+                "provider_mode": settings.llm_provider,
+                "gemini_configured": bool(settings.gemini_api_key.strip()),
+                "primary_gemini_model": settings.gemini_model,
+                "ollama_base_url": settings.ollama_base_url,
+                "ollama_vision_model": settings.ollama_model,
+                "ollama_text_model": settings.ollama_text_model,
+                "local_only_mode": settings.local_only_mode,
+            },
+            "configured_provider_limits": {
+                "source": "user_configured" if has_configured_limits else "not_configured",
+                "rpm_limit": settings.gemini_rpm_limit,
+                "tpm_limit": settings.gemini_tpm_limit,
+                "rpd_limit": settings.gemini_rpd_limit,
+                "note": "User-entered Google AI Studio limits only; leave unset if unknown (never estimated or invented).",
+            },
+            "observed_usage": provider_obs["observed_windows"],
+            "per_provider_model": provider_obs["per_provider_model"],
+            "last_success": provider_obs["last_success"],
+            "latest_error": provider_obs["latest_error"],
+            "active_cooldowns": provider_obs["active_cooldowns"],
+            "recent_events": provider_obs["recent_events"],
         },
         "recent_completed_jobs": recent_completed_jobs,
         "recent_captured_posts": recent_posts,
@@ -136,6 +167,7 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
 def dashboard_posts(
     request: Request,
     status: str = Query(default="all"),
+    platform: str = Query(default="all"),
     q: str | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
@@ -145,12 +177,30 @@ def dashboard_posts(
     cache_root = settings.resolve_path(settings.media_cache_dir)
 
     offset = (page - 1) * page_size
-    items, total = db.list_post_summaries(status=status, query=q, limit=page_size, offset=offset)
+    items, total = db.list_post_summaries(
+        status=status,
+        platform=platform,
+        query=q,
+        limit=page_size,
+        offset=offset,
+    )
 
+    llm_map = db.summarize_post_llm_usage([item["id"] for item in items])
     for item in items:
         has_thumb = _find_valid_thumbnail(cache_root, item["id"]) is not None
         item["has_thumbnail"] = has_thumb
         item["thumbnail_url"] = f"/dashboard/api/posts/{item['id']}/thumbnail" if has_thumb else None
+        item["llm_usage"] = llm_map.get(
+            item["id"],
+            {
+                "providers": [],
+                "models": [],
+                "total_calls": 0,
+                "actual_tokens": 0,
+                "fallback_used": False,
+                "mode_label": "No LLM",
+            },
+        )
 
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
     return {
@@ -180,6 +230,18 @@ def dashboard_post_detail(post_id: str, request: Request) -> dict[str, Any]:
     detail["has_thumbnail"] = has_thumb
     detail["thumbnail_url"] = f"/dashboard/api/posts/{post_id}/thumbnail" if has_thumb else None
     detail["jobs"] = post_jobs
+    detail["llm_usage"] = db.summarize_post_llm_usage([post_id]).get(
+        post_id,
+        {
+            "providers": [],
+            "models": [],
+            "total_calls": 0,
+            "actual_tokens": 0,
+            "fallback_used": False,
+            "mode_label": "No LLM",
+        },
+    )
+    detail["provider_events"] = db.get_post_provider_events(post_id, limit=30)
     return detail
 
 

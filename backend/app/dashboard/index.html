@@ -134,6 +134,41 @@
             </section>
           </div>
 
+          <div class="two-col-grid">
+            <section class="card">
+              <div class="card-header">
+                <h2>AI Provider, Models &amp; Rate Observability</h2>
+                <span id="provider-mode-pill" class="status-pill status-neutral">Mode: auto</span>
+              </div>
+              <div id="cooldown-alert" class="banner banner-warn" hidden></div>
+              <div class="kv-grid" id="provider-config-grid"></div>
+              <div class="divider"></div>
+              <h3 class="sub-heading">User-Configured Provider Limits vs. Observed Usage</h3>
+              <p class="muted-meta section-note" id="provider-limits-note">
+                Locally observed calls/tokens vs. user-entered AI Studio ceilings (unset limits are never invented).
+              </p>
+              <div class="kv-grid" id="provider-limits-grid"></div>
+              <div class="divider"></div>
+              <div class="kv-grid" id="provider-health-grid"></div>
+            </section>
+
+            <section class="card">
+              <div class="card-header">
+                <h2>Provider &amp; Model Usage Breakdown</h2>
+                <span class="muted-meta">Actual &amp; estimated tokens from provider ledger</span>
+              </div>
+              <div id="provider-models-table" class="table-wrap"></div>
+            </section>
+          </div>
+
+          <section class="card">
+            <div class="card-header">
+              <h2>Recent AI Provider &amp; Model Call Events</h2>
+              <span class="muted-meta">Sanitized operational telemetry (no prompts, private content, or secrets stored)</span>
+            </div>
+            <div id="provider-events-table" class="table-wrap"></div>
+          </section>
+
           <div class="three-col-grid">
             <section class="card">
               <div class="card-header">
@@ -172,6 +207,11 @@
                 <button type="button" class="chip" data-status="incomplete_media">Incomplete Media</button>
               </div>
               <div class="search-controls">
+                <label for="posts-platform-filter" class="sr-only">Filter by platform</label>
+                <select id="posts-platform-filter" class="input input-select">
+                  <option value="all" selected>All Platforms</option>
+                  <option value="instagram">Instagram</option>
+                </select>
                 <label for="posts-search-input" class="sr-only">Search posts</label>
                 <input
                   id="posts-search-input"
@@ -249,7 +289,7 @@
                 </div>
               </div>
               <div class="inspector-actions">
-                <span id="inspector-ig-link-slot"></span>
+                <span id="inspector-source-link-slot"></span>
                 <button type="button" id="inspector-reanalyze-btn" class="btn btn-primary">
                   Re-analyze Post
                 </button>
@@ -297,6 +337,14 @@
                 <div id="inspector-notes-panel" class="inspector-stack"></div>
               </section>
             </div>
+
+            <section class="card">
+              <div class="card-header">
+                <h2>Provider &amp; Model Calls for This Post</h2>
+                <span class="muted-meta">Operation, actual/estimated tokens, latency, and fallback status</span>
+              </div>
+              <div id="inspector-provider-events" class="table-wrap"></div>
+            </section>
           </div>
         </section>
       </div>

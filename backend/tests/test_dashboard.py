@@ -549,16 +549,19 @@ const ids = [
   "system-health-pill", "system-runtime-grid", "budget-pill",
   "budget-alert", "budget-req-label", "budget-tok-label", "budget-req-bar",
   "budget-tok-bar", "budget-meta-grid", "recent-posts-list",
-  "recent-jobs-list", "recent-failures-list", "posts-status-filters",
+  "recent-jobs-list", "recent-failures-list", "provider-mode-pill",
+  "cooldown-alert", "provider-config-grid", "provider-limits-note",
+  "provider-limits-grid", "provider-health-grid", "provider-models-table",
+  "provider-events-table", "posts-status-filters", "posts-platform-filter",
   "posts-search-input", "posts-page-size", "posts-loading", "posts-container",
   "posts-page-info", "posts-prev-btn", "posts-next-btn", "queue-status-filters",
   "queue-counts-strip", "queue-loading", "queue-container", "queue-page-info",
   "queue-prev-btn", "queue-next-btn", "inspector-empty", "inspector-content",
   "inspector-back-btn", "inspector-browse-btn", "inspector-badges",
-  "inspector-title", "inspector-subtitle", "inspector-ig-link-slot",
+  "inspector-title", "inspector-subtitle", "inspector-source-link-slot",
   "inspector-reanalyze-btn", "inspector-warning-slot", "inspector-pipeline-map",
   "inspector-capture-panel", "inspector-ai-panel", "inspector-factcheck-panel",
-  "inspector-notes-panel"
+  "inspector-notes-panel", "inspector-provider-events"
 ];
 const elements = Object.fromEntries(ids.map(id => [id, makeElement("div")]));
 const rootBody = makeElement("body");
@@ -677,7 +680,7 @@ const controller = createDashboardController({{
     status: "analyzed",
     analysis_progress: {{ current_stage: null, updated_at: "2026-01-01T00:00:00Z", stages: [] }},
   }});
-  assert.equal(elements["inspector-ig-link-slot"].children[0].tagName, "SPAN");
+  assert.equal(elements["inspector-source-link-slot"].children[0].tagName, "SPAN");
   assert.ok(elements["inspector-notes-panel"].textContent.includes("<script>note</script>"));
 
   elements["logout-btn"].listeners.click[0]();
@@ -694,3 +697,162 @@ const controller = createDashboardController({{
         check=False,
     )
     assert proc.returncode == 0, f"Node frontend test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+
+
+def test_provider_observability_events_limits_fallback_and_cooldowns(tmp_path: Path) -> None:
+    import httpx
+    from app.providers.gemini import GeminiProvider
+    from app.providers.ollama import OllamaProvider
+    from app.queue import process_one_job
+
+    secret_key = "AIzaSyFakeTelemetrySecretKey123456"
+    private_caption = "CONFIDENTIAL_CAPTION_SHOULD_NOT_APPEAR_IN_PROVIDER_EVENTS"
+    private_note = "PRIVATE_NOTE_MUST_NOT_LEAK"
+
+    # 1. Verify unset limits never invent fake defaults; set RPM explicitly on second check
+    settings = Settings(
+        db_path=str(tmp_path / "obs.db"),
+        media_cache_dir=str(tmp_path / "media_cache"),
+        debug_output_dir=str(tmp_path / "debug"),
+        llm_provider="auto",
+        gemini_api_key=secret_key,
+        gemini_model="gemini-3.8-flash",
+        ollama_base_url="http://127.0.0.1:11434",
+        ollama_model="qwen2.5vl:7b",
+        ollama_text_model="qwen2.5:7b",
+        enable_background_worker=False,
+        api_token="obs-tok",
+        gemini_rpm_limit=15,
+    )
+    app = create_app(settings)
+    db: Database = app.state.db
+
+    gemini_client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                429,
+                headers={"Retry-After": "45"},
+                text=f"Rate limit exceeded for key={secret_key}",
+            )
+        )
+    )
+    ollama_client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "about": "Cooking video",
+                                "content_type": "recipe",
+                                "summary": "Quick pasta recipe",
+                                "tags": ["cooking"],
+                                "claims": [],
+                                "why_saved": "Try cooking later",
+                                "suggested_collection": "Recipes",
+                                "propose_new_collection": True,
+                                "confidence": 0.9,
+                                "signals_mismatch": False,
+                                "signals_mismatch_reason": None,
+                            }
+                        )
+                    },
+                    "prompt_eval_count": 120,
+                    "eval_count": 45,
+                },
+            )
+        )
+    )
+
+    router = ProviderRouter(
+        settings,
+        db,
+        gemini=GeminiProvider(api_key=secret_key, model="gemini-3.8-flash", client=gemini_client),
+        ollama=OllamaProvider(
+            base_url="http://127.0.0.1:11434",
+            vision_model="qwen2.5vl:7b",
+            text_model="qwen2.5:7b",
+            client=ollama_client,
+        ),
+    )
+
+    with TestClient(app, headers={"Authorization": "Bearer obs-tok"}) as client:
+        post_id = _capture_sample(
+            client,
+            "https://www.instagram.com/p/OBS1/",
+            author="chef_obs",
+            caption=private_caption,
+        )
+        db.update_post_fields(post_id, {"user_note": private_note})
+
+        assert process_one_job(db, settings, router) is True
+
+        # Simulate a second post queued and rate-limited by both Gemini and Ollama to test cooldown view
+        post2_id = _capture_sample(
+            client,
+            "https://www.instagram.com/p/OBS2/",
+            author="cooldown_user",
+            caption="Queued cooldown test",
+        )
+        offline_ollama = httpx.Client(
+            transport=httpx.MockTransport(lambda req: (_ for _ in ()).throw(httpx.ConnectError("down")))
+        )
+        cooldown_router = ProviderRouter(
+            settings,
+            db,
+            gemini=GeminiProvider(api_key=secret_key, model="gemini-3.8-flash", client=gemini_client),
+            ollama=OllamaProvider(base_url="http://127.0.0.1:11434", client=offline_ollama),
+        )
+        assert process_one_job(db, settings, cooldown_router) is True
+
+        summary = client.get("/dashboard/api/summary").json()
+        prov = summary["providers"]
+        assert prov["configured"]["provider_mode"] == "auto"
+        assert prov["configured"]["primary_gemini_model"] == "gemini-3.8-flash"
+        assert prov["configured_provider_limits"]["source"] == "user_configured"
+        assert prov["configured_provider_limits"]["rpm_limit"] == 15
+        assert prov["configured_provider_limits"]["tpm_limit"] is None
+        assert prov["configured_provider_limits"]["rpd_limit"] is None
+
+        # Per-model and recent events contain sanitized records without leaking secrets/private text
+        models_map = {(m["provider"], m["model_id"]): m for m in prov["per_provider_model"]}
+        assert models_map[("gemini", "gemini-3.8-flash")]["rate_limited_calls"] == 2
+        assert models_map[("ollama", "qwen2.5:7b")]["success_calls"] == 1
+        assert models_map[("ollama", "qwen2.5:7b")]["fallback_calls"] == 2
+        assert models_map[("ollama", "qwen2.5:7b")]["actual_tokens"] == 165
+
+        raw_prov_json = json.dumps(prov)
+        assert secret_key not in raw_prov_json
+        assert private_caption not in raw_prov_json
+        assert private_note not in raw_prov_json
+
+        # Cooldown job is surfaced cleanly in summary.active_cooldowns and /jobs
+        assert len(prov["active_cooldowns"]) == 1
+        assert prov["active_cooldowns"][0]["post_id"] == post2_id
+        jobs = client.get("/dashboard/api/jobs?status=retry_wait").json()["items"]
+        assert len(jobs) == 1
+        assert jobs[0]["is_cooldown"] is True
+
+        # Post list & detail show actual LLM used + platform-neutral filter works
+        posts_res = client.get("/dashboard/api/posts?platform=instagram").json()
+        assert posts_res["total"] == 2
+        item1 = next(x for x in posts_res["items"] if x["id"] == post_id)
+        assert item1["llm_usage"]["mode_label"] == "Local Ollama"
+        assert "qwen2.5:7b" in item1["llm_usage"]["models"]
+
+        detail = client.get(f"/dashboard/api/posts/{post_id}").json()
+        assert len(detail["provider_events"]) == 2
+        assert {e["outcome"] for e in detail["provider_events"]} == {"rate_limited", "success"}
+        assert detail["provider_events"][0]["operation"] == "reconciliation"
+
+        # Exceeding app budget records a 'deferred' event
+        db.record_usage("gemini", "gemini-3.8-flash", tokens_used=settings.monthly_token_budget, requests_count=1)
+        try:
+            router.generate("test deferred prompt", post_id=post2_id, operation="reconciliation")
+            assert False, "Expected BudgetExceededError"
+        except Exception:
+            pass
+        deferred_evs = db.get_post_provider_events(post2_id)
+        assert any(ev["outcome"] == "deferred" and ev["error_category"] == "budget_exceeded" for ev in deferred_evs)
+

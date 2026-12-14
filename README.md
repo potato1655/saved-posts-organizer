@@ -78,6 +78,7 @@ Key `.env` options:
 - `API_TOKEN`: Local API authentication token required on all `/posts`, `/collections`, `/stats`, and `/debug` endpoints. If left blank, the backend auto-generates a random token into `backend/data/.api_token` on startup.
 - `ALLOWED_ORIGINS`: Optional JSON list of allowed `chrome-extension://<id>` origins (defaults to matching `chrome-extension://[a-p]{32}`).
 - `GEMINI_API_KEY`: Your Gemini API key (free tier), sent via the `x-goog-api-key` header. Leave blank or set `LLM_PROVIDER=ollama` to use local Ollama.
+- `GEMINI_RPM_LIMIT` / `GEMINI_TPM_LIMIT` / `GEMINI_RPD_LIMIT`: Optional Google AI Studio quota ceilings entered by you for honest comparison against locally observed usage in `/dashboard` (leave blank if unknown; the dashboard never invents Google limits).
 - `LLM_PROVIDER`: `auto` (Gemini primary -> Ollama fallback), `gemini`, `ollama`, or `mock` (offline deterministic testing).
 - `LOCAL_ONLY_MODE`: `false` (default) or `true` to enforce loopback-only `OLLAMA_BASE_URL` (`127.0.0.1`, `::1`, or loopback `localhost`), reuse only already-cached validated media files, and disable Gemini cloud calls, DuckDuckGo fact-check searches, remote media downloads, and automatic HuggingFace model downloads (requires local models to be pre-downloaded if using Ollama/Whisper/SentenceTransformers).
 - `MEDIA_ALLOWED_HOST_SUFFIXES`: JSON list of allowed CDN hostname suffixes for remote media downloads (defaults to `["cdninstagram.com","fbcdn.net","instagram.com"]`). Cannot be empty (fails closed).
@@ -131,3 +132,15 @@ See [TESTING.md](TESTING.md) for milestone-by-milestone verification instruction
 4. **Confirm-to-move UI assistance:** Instagram's collection picker dialog varies across desktop layouts (feed vs. Saved modal vs. Reel viewer). If the UI option cannot be clicked automatically after you press **Confirm Move**, the backend still records your confirmed `final_collection` and increments the daily cap counter, while prompting you to select it in Instagram's native picker if needed.
 5. **Local embedding fallback vs. `sentence-transformers`:** `sentence-transformers` is listed in `backend/requirements.txt` for semantic embeddings (`BAAI/bge-small-en-v1.5`), and requires PyTorch + first-run model download (~130 MB). If `sentence-transformers` is not installed or offline, the backend automatically falls back to a deterministic 384-dim feature-hashing embedder (`EMBEDDING_BACKEND=hash`) so local similarity retrieval still works without errors.
 6. **Live external integrations in CI:** Automated tests verify Gemini, Ollama, Whisper, and DuckDuckGo behavior using `httpx.MockTransport` and injected stubs; live Gemini API, live Ollama server, and live `instagram.com` DOM interactions require your own keys/local Ollama/browser session.
+7. **Current platform support:** The browser capture extension is **Instagram-only** today (`instagram.com`); X (Twitter) capture is planned for **Phase 2C** and not yet implemented.
+
+---
+
+## Product Roadmap & Implementation Status
+
+| Phase | Scope | Status |
+| --- | --- | --- |
+| **Phase 1 / 1.1 / 1.2** | Bearer local API auth, restricted CORS, `x-goog-api-key` Gemini header, SSRF + `PinnedHTTPTransport` connection IP pinning, fail-closed CDN allowlist, `LOCAL_ONLY_MODE` loopback enforcement & cached media reuse, `blob:` Reel metadata preservation & thumbnail-only layer flags | Implemented & automated-tested |
+| **Phase 2A** | Local web dashboard (`http://127.0.0.1:8765/dashboard`), 10-stage persisted pipeline progress (`analysis_progress_json`), sanitized `provider_call_events` ledger, honest 4-part quota/limit & cooldown telemetry, platform-neutral dashboard UI/API | Implemented & automated-tested *(live interactive Chrome walkthrough pending)* |
+| **Phase 2B** | Adaptive Gemini model discovery & task-aware multi-model routing (`GEMINI_MODEL` + ordered candidates), persisted shared RPM/TPM/RPD rate limiter & token reservation, error-type cooldowns vs. project-wide quota/billing stops, and separation of Gemini cloud budget from local Ollama/mock usage | **Planned (not yet implemented)** |
+| **Phase 2C** | First-class **X (Twitter)** capture adapter (isolated selectors, user-visible bookmarks without auto-scrolling or password storage, canonical platform post IDs, quotes/articles/media/GIFs/videos via hardened media cache, X fixtures/tests) & XSaved-inspired platform-neutral organizer enhancements (Inbox/Unfiled view, keyword & exact-phrase search, multi-folder tags, cross-platform filters, export/backup, undo) | **Planned (not yet implemented)** |

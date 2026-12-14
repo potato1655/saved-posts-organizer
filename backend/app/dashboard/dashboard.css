@@ -382,6 +382,16 @@ code {
   margin: 14px 0;
 }
 
+.sub-heading {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.section-note {
+  margin: 0 0 10px;
+}
+
 .budget-bars {
   display: flex;
   flex-direction: column;

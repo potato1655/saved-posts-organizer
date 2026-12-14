@@ -21,6 +21,7 @@
       case "completed":
       case "moved":
       case "ok":
+      case "success":
         return "status-pill status-ok";
       case "analyzing":
       case "running":
@@ -31,8 +32,11 @@
       case "queued":
       case "partial":
       case "degraded":
+      case "rate_limited":
+      case "deferred":
         return "status-pill status-warn";
       case "failed":
+      case "unavailable":
         return "status-pill status-danger";
       default:
         return "status-pill status-neutral";
@@ -50,6 +54,7 @@
     const state = {
       activeView: "overview",
       postsStatus: "all",
+      postsPlatform: "all",
       postsQuery: "",
       postsPage: 1,
       postsPageSize: 25,
@@ -314,16 +319,249 @@
         ["Daily Moves Today", `${budget.daily_moves_used ?? 0} / ${budget.daily_move_cap ?? 0}`],
       ]);
 
+      renderProviderObservability(summary.providers || {});
       renderActivityPosts($("recent-posts-list"), summary.recent_captured_posts || []);
       renderActivityJobs($("recent-jobs-list"), summary.recent_completed_jobs || []);
       renderActivityFailures($("recent-failures-list"), summary.recent_failures || []);
+    }
+
+    function renderProviderEventsTable(container, events, showPostColumn) {
+      if (!container) return;
+      container.textContent = "";
+      if (!Array.isArray(events) || !events.length) {
+        Utils.renderEmptyState(
+          doc,
+          container,
+          "No provider calls recorded yet",
+          "LLM call outcomes, tokens, latency, and rate-limit events will appear here after analysis runs."
+        );
+        return;
+      }
+
+      const table = Utils.createEl(doc, "table", { className: "data-table" });
+      table.appendChild(
+        Utils.createEl(doc, "thead", {
+          children: [
+            Utils.createEl(doc, "tr", {
+              children: [
+                Utils.createEl(doc, "th", { text: "Time" }),
+                showPostColumn ? Utils.createEl(doc, "th", { text: "Post" }) : null,
+                Utils.createEl(doc, "th", { text: "Operation" }),
+                Utils.createEl(doc, "th", { text: "Provider & Model" }),
+                Utils.createEl(doc, "th", { text: "Outcome" }),
+                Utils.createEl(doc, "th", { text: "Tokens (Actual / Est In)" }),
+                Utils.createEl(doc, "th", { text: "Latency / Cooldown / Error" }),
+              ],
+            }),
+          ],
+        })
+      );
+
+      const tbody = Utils.createEl(doc, "tbody");
+      events.forEach((ev) => {
+        let postCell = null;
+        if (showPostColumn) {
+          if (ev.post_id) {
+            const btn = Utils.createEl(doc, "button", {
+              className: "btn btn-ghost btn-small",
+              text: String(ev.post_id).slice(0, 10),
+              attrs: { type: "button" },
+            });
+            btn.addEventListener("click", () => openInspector(ev.post_id));
+            postCell = Utils.createEl(doc, "td", { children: [btn] });
+          } else {
+            postCell = Utils.createEl(doc, "td", { text: "—" });
+          }
+        }
+
+        const detailParts = [`${ev.duration_ms ?? 0}ms`];
+        if (ev.http_status) detailParts.push(`HTTP ${ev.http_status}`);
+        if (ev.error_category) detailParts.push(ev.error_category);
+        if (ev.retry_after_seconds != null) detailParts.push(`retry ${ev.retry_after_seconds}s`);
+
+        const errChildren = [
+          Utils.createEl(doc, "div", { className: "muted-meta", text: detailParts.join(" • ") }),
+          ev.sanitized_error
+            ? Utils.createEl(doc, "div", { className: "form-error", text: ev.sanitized_error })
+            : null,
+        ];
+
+        const row = Utils.createEl(doc, "tr", {
+          children: [
+            Utils.createEl(doc, "td", { text: Utils.formatTimestamp(ev.created_at) }),
+            postCell,
+            Utils.createEl(doc, "td", { text: ev.operation || "llm_call" }),
+            Utils.createEl(doc, "td", {
+              children: [
+                Utils.createEl(doc, "strong", { text: `${ev.provider} / ${ev.model_id}` }),
+                ev.used_fallback
+                  ? Utils.createEl(doc, "div", { className: "muted-meta", text: "Fallback call" })
+                  : null,
+              ],
+            }),
+            Utils.createEl(doc, "td", {
+              children: [
+                Utils.createEl(doc, "span", {
+                  className: statusPillClass(ev.outcome),
+                  text: ev.outcome || "unknown",
+                }),
+              ],
+            }),
+            Utils.createEl(doc, "td", {
+              text: `${ev.actual_tokens ?? 0} actual / ${ev.estimated_input_tokens ?? 0} est`,
+            }),
+            Utils.createEl(doc, "td", { children: errChildren }),
+          ],
+        });
+        tbody.appendChild(row);
+      });
+      table.appendChild(tbody);
+      container.appendChild(table);
+    }
+
+    function renderProviderObservability(providers) {
+      const cfg = providers.configured || {};
+      const limits = providers.configured_provider_limits || {};
+      const obs = providers.observed_usage || {};
+      const lastSuccess = providers.last_success || null;
+      const latestError = providers.latest_error || null;
+      const activeCooldowns = Array.isArray(providers.active_cooldowns) ? providers.active_cooldowns : [];
+
+      const modePill = $("provider-mode-pill");
+      if (modePill) {
+        modePill.className = "status-pill status-neutral";
+        modePill.textContent = `Mode: ${cfg.provider_mode || "auto"}`;
+      }
+
+      const cooldownAlert = $("cooldown-alert");
+      if (cooldownAlert) {
+        if (activeCooldowns.length) {
+          const next = activeCooldowns[0];
+          cooldownAlert.hidden = false;
+          cooldownAlert.textContent =
+            `${activeCooldowns.length} job(s) waiting in cooldown/retry backoff. Next retry: ${Utils.formatTimestamp(next.next_run_at)} (${next.reason || "deferred"}).`;
+        } else {
+          cooldownAlert.hidden = true;
+          cooldownAlert.textContent = "";
+        }
+      }
+
+      renderKvGrid($("provider-config-grid"), [
+        ["Configured Provider Mode", cfg.provider_mode || "—"],
+        ["Primary Gemini Model", cfg.primary_gemini_model || "—"],
+        ["Gemini Key Set", cfg.gemini_configured ? "Yes" : "No"],
+        ["Ollama Vision / Text", `${cfg.ollama_vision_model || "—"} / ${cfg.ollama_text_model || "—"}`],
+      ]);
+
+      const fmtWin = (winObj) => {
+        if (!winObj) return "0 calls / 0 tokens";
+        const gem = (winObj.by_provider && winObj.by_provider.gemini) || null;
+        const gemNote = gem ? ` (Gemini: ${gem.calls} calls, ${gem.actual_tokens} tok)` : "";
+        return `${winObj.total_calls ?? 0} calls / ${winObj.actual_tokens ?? 0} tok${gemNote}`;
+      };
+      const fmtLimit = (v, unit) => (v !== null && v !== undefined ? `${v} ${unit}` : "Not configured");
+
+      renderKvGrid($("provider-limits-grid"), [
+        ["User Limit: RPM", fmtLimit(limits.rpm_limit, "req/min")],
+        ["User Limit: TPM", fmtLimit(limits.tpm_limit, "tok/min")],
+        ["User Limit: RPD", fmtLimit(limits.rpd_limit, "req/day")],
+        ["Observed (Last 1m)", fmtWin(obs.last_minute)],
+        ["Observed (Today UTC)", fmtWin(obs.today_utc)],
+        ["Observed (Month UTC)", fmtWin(obs.current_month)],
+      ]);
+
+      renderKvGrid($("provider-health-grid"), [
+        [
+          "Last Successful Call",
+          lastSuccess
+            ? `${lastSuccess.provider}/${lastSuccess.model_id} • ${Utils.formatTimestamp(lastSuccess.created_at)}`
+            : "None recorded",
+        ],
+        [
+          "Latest Error / Category",
+          latestError
+            ? `${latestError.error_category || latestError.outcome}${latestError.http_status ? ` (HTTP ${latestError.http_status})` : ""}`
+            : "None",
+        ],
+        [
+          "Retry / Cooldown Window",
+          latestError && latestError.cooldown_until
+            ? Utils.formatTimestamp(latestError.cooldown_until)
+            : activeCooldowns.length
+              ? Utils.formatTimestamp(activeCooldowns[0].next_run_at)
+              : "None active",
+        ],
+      ]);
+
+      const modelsRoot = $("provider-models-table");
+      if (modelsRoot) {
+        modelsRoot.textContent = "";
+        const perModel = Array.isArray(providers.per_provider_model) ? providers.per_provider_model : [];
+        if (!perModel.length) {
+          Utils.renderEmptyState(
+            doc,
+            modelsRoot,
+            "No model metrics recorded yet",
+            "Per-provider and per-model call counts appear once analysis executes."
+          );
+        } else {
+          const table = Utils.createEl(doc, "table", { className: "data-table" });
+          table.appendChild(
+            Utils.createEl(doc, "thead", {
+              children: [
+                Utils.createEl(doc, "tr", {
+                  children: [
+                    Utils.createEl(doc, "th", { text: "Provider / Model" }),
+                    Utils.createEl(doc, "th", { text: "Calls" }),
+                    Utils.createEl(doc, "th", { text: "OK / 429 / Deferred / Fail" }),
+                    Utils.createEl(doc, "th", { text: "Tokens (Actual / Est)" }),
+                  ],
+                }),
+              ],
+            })
+          );
+          const tbody = Utils.createEl(doc, "tbody");
+          perModel.forEach((m) => {
+            tbody.appendChild(
+              Utils.createEl(doc, "tr", {
+                children: [
+                  Utils.createEl(doc, "td", {
+                    children: [
+                      Utils.createEl(doc, "strong", { text: `${m.provider} / ${m.model_id}` }),
+                      m.fallback_calls
+                        ? Utils.createEl(doc, "div", { className: "muted-meta", text: `${m.fallback_calls} fallback call(s)` })
+                        : null,
+                    ],
+                  }),
+                  Utils.createEl(doc, "td", { text: String(m.total_calls ?? 0) }),
+                  Utils.createEl(doc, "td", {
+                    text: `${m.success_calls ?? 0} / ${m.rate_limited_calls ?? 0} / ${m.deferred_calls ?? 0} / ${m.failed_calls ?? 0}`,
+                  }),
+                  Utils.createEl(doc, "td", {
+                    text: `${m.actual_tokens ?? 0} / ${m.estimated_input_tokens ?? 0}`,
+                  }),
+                ],
+              })
+            );
+          });
+          table.appendChild(tbody);
+          modelsRoot.appendChild(table);
+        }
+      }
+
+      renderProviderEventsTable($("provider-events-table"), providers.recent_events || [], true);
     }
 
     function renderActivityPosts(container, posts) {
       if (!container) return;
       container.textContent = "";
       if (!posts.length) {
-        Utils.renderEmptyState(doc, container, "No captured posts yet", "Capture posts from Instagram or load fixtures.");
+        Utils.renderEmptyState(
+          doc,
+          container,
+          "No captured posts yet",
+          "Capture posts via the browser extension or load fixtures."
+        );
         return;
       }
       posts.forEach((p) => {
@@ -492,7 +730,11 @@
                         className: "excerpt-text",
                         text: post.caption_excerpt || "(no caption captured)",
                       }),
-                      Utils.renderSafeLink(doc, post.url, "Open on Instagram"),
+                      Utils.renderSafeLink(
+                        doc,
+                        post.url,
+                        `Open on ${Utils.formatPlatform(post.platform)}`
+                      ),
                     ],
                   }),
                 ],
@@ -503,7 +745,9 @@
           const warnings = Array.isArray(post.unavailable_layers) ? post.unavailable_layers : [];
           const mediaCell = Utils.createEl(doc, "td", {
             children: [
-              Utils.createEl(doc, "div", { text: post.media_type || "unknown" }),
+              Utils.createEl(doc, "div", {
+                text: `${Utils.formatPlatform(post.platform)} • ${post.media_type || "unknown"}`,
+              }),
               warnings.length
                 ? Utils.createEl(doc, "span", {
                     className: "status-pill status-warn",
@@ -517,6 +761,7 @@
             ],
           });
 
+          const llmInfo = post.llm_usage || {};
           const stageCell = Utils.createEl(doc, "td", {
             children: [
               Utils.createEl(doc, "span", {
@@ -529,7 +774,7 @@
               }),
               Utils.createEl(doc, "div", {
                 className: "muted-meta",
-                text: `Confidence: ${Utils.formatConfidence(post.confidence)}`,
+                text: `LLM: ${llmInfo.mode_label || "No LLM"} • Conf: ${Utils.formatConfidence(post.confidence)}`,
               }),
             ],
           });
@@ -671,7 +916,7 @@
                 children: [
                   Utils.createEl(doc, "span", {
                     className: statusPillClass(job.status),
-                    text: job.status,
+                    text: job.is_cooldown ? "Cooldown / Deferred" : job.status,
                   }),
                   Utils.createEl(doc, "div", {
                     className: "muted-meta",
@@ -741,9 +986,23 @@
         badges.appendChild(
           Utils.createEl(doc, "span", {
             className: "status-pill status-neutral",
+            text: Utils.formatPlatform(post.platform),
+          })
+        );
+        badges.appendChild(
+          Utils.createEl(doc, "span", {
+            className: "status-pill status-neutral",
             text: post.media_type || "unknown",
           })
         );
+        if (post.llm_usage && post.llm_usage.mode_label) {
+          badges.appendChild(
+            Utils.createEl(doc, "span", {
+              className: "status-pill status-neutral",
+              text: `LLM: ${post.llm_usage.mode_label}`,
+            })
+          );
+        }
         if (post.signals_mismatch) {
           badges.appendChild(
             Utils.createEl(doc, "span", {
@@ -761,10 +1020,17 @@
         subtitleEl.textContent = `ID: ${post.id} • Captured ${Utils.formatTimestamp(post.created_at)} • Updated ${Utils.formatTimestamp(post.updated_at)}`;
       }
 
-      const linkSlot = $("inspector-ig-link-slot");
+      const linkSlot = $("inspector-source-link-slot");
       if (linkSlot) {
         linkSlot.textContent = "";
-        linkSlot.appendChild(Utils.renderSafeLink(doc, post.url, "Open on Instagram", "btn btn-secondary"));
+        linkSlot.appendChild(
+          Utils.renderSafeLink(
+            doc,
+            post.url,
+            `Open on ${Utils.formatPlatform(post.platform)}`,
+            "btn btn-secondary"
+          )
+        );
       }
 
       const warningSlot = $("inspector-warning-slot");
@@ -940,6 +1206,8 @@
           notesPanel.appendChild(list);
         }
       }
+
+      renderProviderEventsTable($("inspector-provider-events"), post.provider_events || [], false);
     }
 
     async function refreshAll(options) {
@@ -972,6 +1240,7 @@
         if (state.activeView === "posts") {
           const qs = Utils.buildPostsQueryParams({
             status: state.postsStatus,
+            platform: state.postsPlatform,
             q: state.postsQuery,
             page: state.postsPage,
             pageSize: state.postsPageSize,
@@ -1131,6 +1400,15 @@
           state.searchDebounce = win.setTimeout(() => {
             refreshAll({ showLoading: true });
           }, 250);
+        });
+      }
+
+      const platformSelect = $("posts-platform-filter");
+      if (platformSelect) {
+        platformSelect.addEventListener("change", async () => {
+          state.postsPlatform = platformSelect.value || "all";
+          state.postsPage = 1;
+          await refreshAll({ showLoading: true });
         });
       }
 
