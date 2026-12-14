@@ -53,6 +53,17 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.8-flash"
+    # Optional user-entered Google AI Studio ceilings for observability (never invented automatically)
+    gemini_rpm_limit: int | None = None
+    gemini_tpm_limit: int | None = None
+    gemini_rpd_limit: int | None = None
+
+    @field_validator("gemini_rpm_limit", "gemini_tpm_limit", "gemini_rpd_limit", mode="before")
+    @classmethod
+    def _empty_limit_to_none(cls, value: object) -> int | None:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return int(value)  # type: ignore[arg-type]
 
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5vl:7b"

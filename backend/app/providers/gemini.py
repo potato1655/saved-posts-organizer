@@ -81,23 +81,53 @@ class GeminiProvider(LLMProvider):
                     resp = client.post(endpoint, headers=headers, json=body)
         except httpx.HTTPError as exc:
             safe_msg = sanitize_error_message(f"Gemini HTTP connection error: {exc}", [self.api_key])
-            raise ProviderUnavailableError(safe_msg) from exc
+            raise ProviderUnavailableError(
+                safe_msg, error_category="timeout_or_network"
+            ) from exc
 
         if resp.status_code == 429:
             retry_after = float(resp.headers.get("Retry-After", "30") or 30)
             safe_body = sanitize_error_message(resp.text[:300], [self.api_key])
-            raise RateLimitError(f"Gemini rate limited (429): {safe_body}", retry_after=retry_after)
+            lower = safe_body.lower()
+            category = "quota_exhausted" if "quota" in lower else "rate_limit"
+            raise RateLimitError(
+                f"Gemini rate limited (429): {safe_body}",
+                retry_after=retry_after,
+                status_code=429,
+                error_category=category,
+            )
 
         if resp.status_code in (403, 503):
             safe_body = sanitize_error_message(resp.text[:300], [self.api_key])
             lower = safe_body.lower()
             if "quota" in lower or "rate" in lower or "resource_exhausted" in lower:
-                raise RateLimitError(f"Gemini quota/capacity error ({resp.status_code}): {safe_body}")
-            raise ProviderUnavailableError(f"Gemini unavailable ({resp.status_code}): {safe_body}")
+                raise RateLimitError(
+                    f"Gemini quota/capacity error ({resp.status_code}): {safe_body}",
+                    status_code=resp.status_code,
+                    error_category="quota_exhausted" if resp.status_code == 403 else "service_overload",
+                )
+            cat = "billing_or_permission" if resp.status_code == 403 else "service_overload"
+            raise ProviderUnavailableError(
+                f"Gemini unavailable ({resp.status_code}): {safe_body}",
+                status_code=resp.status_code,
+                error_category=cat,
+            )
 
         if resp.status_code >= 400:
             safe_body = sanitize_error_message(resp.text[:300], [self.api_key])
-            raise ProviderError(f"Gemini error ({resp.status_code}): {safe_body}")
+            if resp.status_code == 401:
+                cat = "auth_error"
+            elif resp.status_code == 404:
+                cat = "model_invalid"
+            elif resp.status_code == 400:
+                cat = "bad_request"
+            else:
+                cat = "provider_error"
+            raise ProviderError(
+                f"Gemini error ({resp.status_code}): {safe_body}",
+                status_code=resp.status_code,
+                error_category=cat,
+            )
 
         data = resp.json()
         candidates = data.get("candidates") or []

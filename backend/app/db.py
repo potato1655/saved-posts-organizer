@@ -6,7 +6,7 @@ import json
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -160,6 +160,28 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_usage_month ON usage_ledger(month_key, action_type);
                 CREATE INDEX IF NOT EXISTS idx_usage_day ON usage_ledger(day_key, action_type);
+
+                CREATE TABLE IF NOT EXISTS provider_call_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    post_id TEXT,
+                    operation TEXT NOT NULL DEFAULT 'llm_call',
+                    provider TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    actual_tokens INTEGER NOT NULL DEFAULT 0,
+                    estimated_input_tokens INTEGER NOT NULL DEFAULT 0,
+                    error_category TEXT,
+                    http_status INTEGER,
+                    retry_after_seconds REAL,
+                    used_fallback INTEGER NOT NULL DEFAULT 0,
+                    sanitized_error TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_provider_events_created ON provider_call_events(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_provider_events_post ON provider_call_events(post_id);
+                CREATE INDEX IF NOT EXISTS idx_provider_events_provider ON provider_call_events(provider, outcome);
                 """
             )
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(posts)").fetchall()}
@@ -612,24 +634,33 @@ class Database:
             ).fetchone()
             post_counts["incomplete_media"] = int(inc["cnt"]) if inc else 0
 
+            platform_counts: dict[str, int] = {}
+            for r in conn.execute("SELECT platform, COUNT(*) AS cnt FROM posts GROUP BY platform").fetchall():
+                platform_counts[str(r["platform"] or "unknown")] = int(r["cnt"])
+
             for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM analysis_jobs GROUP BY status").fetchall():
                 st = r["status"]
                 cnt = int(r["cnt"])
                 if st in job_counts:
                     job_counts[st] = cnt
             job_counts["queue_depth"] = job_counts["queued"] + job_counts["running"] + job_counts["retry_wait"]
-        return {"posts": post_counts, "jobs": job_counts}
+        return {"posts": post_counts, "jobs": job_counts, "platforms": platform_counts}
 
     def list_post_summaries(
         self,
         *,
         status: str | None = None,
+        platform: str | None = None,
         query: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
         where_parts: list[str] = []
         params: list[Any] = []
+
+        if platform and platform != "all":
+            where_parts.append("LOWER(COALESCE(platform, '')) = ?")
+            params.append(platform.strip().lower())
 
         if status and status != "all":
             if status == "incomplete_media":
@@ -778,6 +809,10 @@ class Database:
                     "attempts": r["attempts"],
                     "max_attempts": r["max_attempts"],
                     "next_run_at": r["next_run_at"],
+                    "is_cooldown": bool(
+                        r["status"] == "retry_wait"
+                        and str(r["last_error"] or "").startswith(("RateLimitError:", "BudgetExceededError:"))
+                    ),
                     "last_error": r["last_error"],
                     "created_at": r["created_at"],
                     "updated_at": r["updated_at"],
@@ -849,3 +884,302 @@ class Database:
                 (day_key,),
             ).fetchone()
             return int(row["moves"])
+
+    # --- Provider / Model Telemetry (Phase 2A Observability) ---
+    def record_provider_event(
+        self,
+        *,
+        provider: str,
+        model_id: str,
+        outcome: str,
+        operation: str = "llm_call",
+        post_id: str | None = None,
+        duration_ms: int = 0,
+        actual_tokens: int = 0,
+        estimated_input_tokens: int = 0,
+        error_category: str | None = None,
+        http_status: int | None = None,
+        retry_after_seconds: float | None = None,
+        used_fallback: bool = False,
+        sanitized_error: str | None = None,
+    ) -> int:
+        now = utc_now_iso()
+        clean_err = (sanitized_error or "")[:300] or None
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO provider_call_events (
+                    post_id, operation, provider, model_id, outcome,
+                    duration_ms, actual_tokens, estimated_input_tokens,
+                    error_category, http_status, retry_after_seconds,
+                    used_fallback, sanitized_error, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    post_id,
+                    operation or "llm_call",
+                    provider,
+                    model_id,
+                    outcome,
+                    max(0, int(duration_ms)),
+                    max(0, int(actual_tokens)),
+                    max(0, int(estimated_input_tokens)),
+                    error_category,
+                    http_status,
+                    retry_after_seconds,
+                    1 if used_fallback else 0,
+                    clean_err,
+                    now,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_post_provider_events(self, post_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM provider_call_events
+                WHERE post_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (post_id, limit),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["used_fallback"] = bool(d.get("used_fallback"))
+                out.append(d)
+            return out
+
+    def summarize_post_llm_usage(self, post_ids: list[str]) -> dict[str, dict[str, Any]]:
+        if not post_ids:
+            return {}
+        placeholders = ",".join("?" for _ in post_ids)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT post_id, provider, model_id, outcome, actual_tokens, used_fallback
+                FROM provider_call_events
+                WHERE post_id IN ({placeholders})
+                ORDER BY id ASC
+                """,
+                post_ids,
+            ).fetchall()
+        grouped: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            pid = str(r["post_id"])
+            entry = grouped.setdefault(
+                pid,
+                {
+                    "providers": [],
+                    "models": [],
+                    "total_calls": 0,
+                    "success_calls": 0,
+                    "actual_tokens": 0,
+                    "fallback_used": False,
+                    "mode_label": "No LLM",
+                },
+            )
+            entry["total_calls"] += 1
+            if r["outcome"] == "success":
+                entry["success_calls"] += 1
+                if r["provider"] not in entry["providers"]:
+                    entry["providers"].append(r["provider"])
+                if r["model_id"] not in entry["models"]:
+                    entry["models"].append(r["model_id"])
+            entry["actual_tokens"] += int(r["actual_tokens"] or 0)
+            if r["used_fallback"]:
+                entry["fallback_used"] = True
+
+        for entry in grouped.values():
+            provs = entry["providers"]
+            if not provs:
+                entry["mode_label"] = "No LLM"
+            elif provs == ["mock"]:
+                entry["mode_label"] = "Mock (offline)"
+            elif "gemini" in provs and "ollama" in provs:
+                entry["mode_label"] = "Gemini + Local Ollama"
+            elif "gemini" in provs:
+                entry["mode_label"] = "Gemini"
+            elif "ollama" in provs:
+                entry["mode_label"] = "Local Ollama"
+            else:
+                entry["mode_label"] = ", ".join(provs)
+        return grouped
+
+    def get_provider_observability(self, recent_limit: int = 20) -> dict[str, Any]:
+        now_dt = datetime.now(timezone.utc)
+        minute_ago_iso = (now_dt - timedelta(seconds=60)).isoformat()
+        today_prefix = now_dt.strftime("%Y-%m-%d")
+        month_prefix = now_dt.strftime("%Y-%m")
+
+        with self.connect() as conn:
+            per_model_rows = conn.execute(
+                """
+                SELECT
+                    provider,
+                    model_id,
+                    COUNT(*) AS total_calls,
+                    SUM(CASE WHEN outcome = 'success' THEN 1 ELSE 0 END) AS success_calls,
+                    SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failed_calls,
+                    SUM(CASE WHEN outcome = 'rate_limited' THEN 1 ELSE 0 END) AS rate_limited_calls,
+                    SUM(CASE WHEN outcome = 'deferred' THEN 1 ELSE 0 END) AS deferred_calls,
+                    SUM(CASE WHEN used_fallback = 1 THEN 1 ELSE 0 END) AS fallback_calls,
+                    COALESCE(SUM(actual_tokens), 0) AS actual_tokens,
+                    COALESCE(SUM(estimated_input_tokens), 0) AS estimated_input_tokens
+                FROM provider_call_events
+                GROUP BY provider, model_id
+                ORDER BY total_calls DESC, provider ASC, model_id ASC
+                """
+            ).fetchall()
+
+            last_success_row = conn.execute(
+                """
+                SELECT id, post_id, operation, provider, model_id, duration_ms, actual_tokens, used_fallback, created_at
+                FROM provider_call_events
+                WHERE outcome = 'success'
+                ORDER BY id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+
+            latest_error_row = conn.execute(
+                """
+                SELECT id, post_id, operation, provider, model_id, outcome, error_category,
+                       http_status, retry_after_seconds, sanitized_error, created_at
+                FROM provider_call_events
+                WHERE outcome IN ('rate_limited', 'deferred', 'failed', 'unavailable')
+                ORDER BY id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+
+            recent_rows = conn.execute(
+                """
+                SELECT id, post_id, operation, provider, model_id, outcome, duration_ms,
+                       actual_tokens, estimated_input_tokens, error_category, http_status,
+                       retry_after_seconds, used_fallback, sanitized_error, created_at
+                FROM provider_call_events
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (recent_limit,),
+            ).fetchall()
+
+            def _window_stats(where_sql: str, param: str) -> dict[str, Any]:
+                w_rows = conn.execute(
+                    f"""
+                    SELECT
+                        provider,
+                        COUNT(*) AS calls,
+                        SUM(CASE WHEN outcome = 'success' THEN 1 ELSE 0 END) AS success_calls,
+                        COALESCE(SUM(actual_tokens), 0) AS actual_tokens,
+                        COALESCE(SUM(estimated_input_tokens), 0) AS estimated_input_tokens
+                    FROM provider_call_events
+                    WHERE {where_sql}
+                    GROUP BY provider
+                    """,
+                    (param,),
+                ).fetchall()
+                by_provider: dict[str, dict[str, int]] = {}
+                total_calls = 0
+                total_tokens = 0
+                for wr in w_rows:
+                    p = wr["provider"]
+                    calls = int(wr["calls"] or 0)
+                    succ = int(wr["success_calls"] or 0)
+                    toks = int(wr["actual_tokens"] or 0)
+                    est = int(wr["estimated_input_tokens"] or 0)
+                    by_provider[p] = {
+                        "calls": calls,
+                        "success_calls": succ,
+                        "actual_tokens": toks,
+                        "estimated_input_tokens": est,
+                    }
+                    total_calls += calls
+                    total_tokens += toks
+                return {
+                    "total_calls": total_calls,
+                    "actual_tokens": total_tokens,
+                    "by_provider": by_provider,
+                }
+
+            windows = {
+                "last_minute": _window_stats("created_at >= ?", minute_ago_iso),
+                "today_utc": _window_stats("created_at LIKE ?", f"{today_prefix}%"),
+                "current_month": _window_stats("created_at LIKE ?", f"{month_prefix}%"),
+            }
+
+            cooldown_rows = conn.execute(
+                """
+                SELECT j.id, j.post_id, j.job_type, j.attempts, j.max_attempts, j.next_run_at, j.last_error, p.platform, p.author
+                FROM analysis_jobs j
+                LEFT JOIN posts p ON p.id = j.post_id
+                WHERE j.status = 'retry_wait'
+                ORDER BY j.next_run_at ASC
+                LIMIT 10
+                """
+            ).fetchall()
+
+        per_model = [
+            {
+                "provider": r["provider"],
+                "model_id": r["model_id"],
+                "total_calls": int(r["total_calls"] or 0),
+                "success_calls": int(r["success_calls"] or 0),
+                "failed_calls": int(r["failed_calls"] or 0),
+                "rate_limited_calls": int(r["rate_limited_calls"] or 0),
+                "deferred_calls": int(r["deferred_calls"] or 0),
+                "fallback_calls": int(r["fallback_calls"] or 0),
+                "actual_tokens": int(r["actual_tokens"] or 0),
+                "estimated_input_tokens": int(r["estimated_input_tokens"] or 0),
+            }
+            for r in per_model_rows
+        ]
+
+        latest_err = dict(latest_error_row) if latest_error_row else None
+        if latest_err and latest_err.get("retry_after_seconds") is not None:
+            try:
+                created_dt = datetime.fromisoformat(latest_err["created_at"])
+                latest_err["cooldown_until"] = (
+                    created_dt + timedelta(seconds=float(latest_err["retry_after_seconds"]))
+                ).isoformat()
+            except ValueError:
+                latest_err["cooldown_until"] = None
+        elif latest_err:
+            latest_err["cooldown_until"] = None
+
+        last_succ = dict(last_success_row) if last_success_row else None
+        if last_succ:
+            last_succ["used_fallback"] = bool(last_succ.get("used_fallback"))
+
+        recent_events = []
+        for r in recent_rows:
+            ev = dict(r)
+            ev["used_fallback"] = bool(ev.get("used_fallback"))
+            recent_events.append(ev)
+
+        active_cooldowns = [
+            {
+                "job_id": int(r["id"]),
+                "post_id": r["post_id"],
+                "platform": r["platform"] or "unknown",
+                "author": r["author"],
+                "job_type": r["job_type"],
+                "attempts": int(r["attempts"]),
+                "max_attempts": int(r["max_attempts"]),
+                "next_run_at": r["next_run_at"],
+                "reason": r["last_error"],
+            }
+            for r in cooldown_rows
+        ]
+
+        return {
+            "per_provider_model": per_model,
+            "observed_windows": windows,
+            "last_success": last_succ,
+            "latest_error": latest_err,
+            "active_cooldowns": active_cooldowns,
+            "recent_events": recent_events,
+        }

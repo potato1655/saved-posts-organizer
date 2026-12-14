@@ -1,7 +1,8 @@
-"""Provider router: Gemini primary -> Ollama fallback, with 429/budget awareness."""
+"""Provider router: Gemini primary -> Ollama fallback, with 429/budget/telemetry awareness."""
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from app.budget import ensure_llm_budget
@@ -9,10 +10,15 @@ from app.config import Settings
 from app.db import Database
 from app.logging_setup import get_stage_logger
 from app.providers.base import (
+    BudgetExceededError,
     LLMProvider,
     LLMResponse,
+    ProviderError,
     ProviderUnavailableError,
     RateLimitError,
+    classify_provider_exception,
+    estimate_input_tokens,
+    sanitize_error_message,
 )
 from app.providers.gemini import GeminiProvider
 from app.providers.mock import MockProvider
@@ -43,11 +49,89 @@ class ProviderRouter:
         )
         self.mock = mock or MockProvider()
 
+    def _default_model_id(self, provider_obj: LLMProvider, image_paths: list[Path] | None) -> str:
+        if provider_obj is self.ollama:
+            if image_paths:
+                return str(getattr(provider_obj, "vision_model", self.settings.ollama_model))
+            return str(getattr(provider_obj, "text_model", self.settings.ollama_text_model))
+        if provider_obj is self.gemini:
+            return str(getattr(provider_obj, "model", self.settings.gemini_model))
+        return str(getattr(provider_obj, "model", getattr(provider_obj, "name", "mock")))
+
+    def _safe_error(self, exc: Exception) -> str:
+        return sanitize_error_message(
+            str(exc),
+            [self.settings.gemini_api_key, self.settings.api_token],
+        )
+
+    def _call_and_record(
+        self,
+        provider_obj: LLMProvider,
+        prompt: str,
+        *,
+        post_id: str | None,
+        operation: str,
+        system_prompt: str | None,
+        image_paths: list[Path] | None,
+        expect_json: bool,
+        temperature: float,
+        estimated_tokens: int,
+        used_fallback: bool,
+    ) -> LLMResponse:
+        provider_name = getattr(provider_obj, "name", "unknown")
+        model_id = self._default_model_id(provider_obj, image_paths)
+        started = time.monotonic()
+        try:
+            resp = provider_obj.generate(
+                prompt,
+                system_prompt=system_prompt,
+                image_paths=image_paths,
+                expect_json=expect_json,
+                temperature=temperature,
+            )
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            self.db.record_usage(resp.provider, resp.model, tokens_used=resp.tokens_used, post_id=post_id)
+            self.db.record_provider_event(
+                post_id=post_id,
+                operation=operation,
+                provider=resp.provider,
+                model_id=resp.model,
+                outcome="success",
+                duration_ms=elapsed_ms,
+                actual_tokens=resp.tokens_used,
+                estimated_input_tokens=estimated_tokens,
+                used_fallback=used_fallback,
+            )
+            return resp
+        except Exception as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            category, http_status, retry_after = classify_provider_exception(exc)
+            outcome = "rate_limited" if isinstance(exc, RateLimitError) else (
+                "unavailable" if isinstance(exc, ProviderUnavailableError) else "failed"
+            )
+            self.db.record_provider_event(
+                post_id=post_id,
+                operation=operation,
+                provider=provider_name,
+                model_id=model_id,
+                outcome=outcome,
+                duration_ms=elapsed_ms,
+                actual_tokens=0,
+                estimated_input_tokens=estimated_tokens,
+                error_category=category,
+                http_status=http_status,
+                retry_after_seconds=retry_after,
+                used_fallback=used_fallback,
+                sanitized_error=self._safe_error(exc),
+            )
+            raise
+
     def generate(
         self,
         prompt: str,
         *,
         post_id: str | None = None,
+        operation: str = "llm_call",
         system_prompt: str | None = None,
         image_paths: list[Path] | None = None,
         expect_json: bool = False,
@@ -55,67 +139,107 @@ class ProviderRouter:
     ) -> LLMResponse:
         log = get_stage_logger("llm_router", post_id=post_id)
         mode = self.settings.llm_provider.lower().strip()
+        estimated_tokens = estimate_input_tokens(prompt, system_prompt, image_paths)
 
-        ensure_llm_budget(self.db, self.settings)
+        try:
+            ensure_llm_budget(self.db, self.settings)
+        except BudgetExceededError as exc:
+            self.db.record_provider_event(
+                post_id=post_id,
+                operation=operation,
+                provider=mode if mode in ("gemini", "ollama", "mock") else "gemini",
+                model_id=self.settings.gemini_model if mode in ("auto", "gemini") else self.settings.ollama_model,
+                outcome="deferred",
+                estimated_input_tokens=estimated_tokens,
+                error_category="budget_exceeded",
+                retry_after_seconds=300.0,
+                sanitized_error=self._safe_error(exc),
+            )
+            raise
 
         if self.settings.local_only_mode and mode == "gemini":
-            raise ProviderUnavailableError("Cloud LLM provider 'gemini' is disabled when LOCAL_ONLY_MODE=true.")
+            msg = "Cloud LLM provider 'gemini' is disabled when LOCAL_ONLY_MODE=true."
+            self.db.record_provider_event(
+                post_id=post_id,
+                operation=operation,
+                provider="gemini",
+                model_id=self.settings.gemini_model,
+                outcome="failed",
+                estimated_input_tokens=estimated_tokens,
+                error_category="local_only_blocked",
+                sanitized_error=msg,
+            )
+            raise ProviderUnavailableError(msg, error_category="local_only_blocked")
 
         if mode == "mock":
-            resp = self.mock.generate(
+            return self._call_and_record(
+                self.mock,
                 prompt,
+                post_id=post_id,
+                operation=operation,
                 system_prompt=system_prompt,
                 image_paths=image_paths,
                 expect_json=expect_json,
                 temperature=temperature,
+                estimated_tokens=estimated_tokens,
+                used_fallback=False,
             )
-            self.db.record_usage(resp.provider, resp.model, tokens_used=resp.tokens_used, post_id=post_id)
-            return resp
 
         if mode == "ollama":
             if self.settings.local_only_mode:
                 validate_local_ollama_url(getattr(self.ollama, "base_url", self.settings.ollama_base_url))
-            resp = self.ollama.generate(
+            return self._call_and_record(
+                self.ollama,
                 prompt,
+                post_id=post_id,
+                operation=operation,
                 system_prompt=system_prompt,
                 image_paths=image_paths,
                 expect_json=expect_json,
                 temperature=temperature,
+                estimated_tokens=estimated_tokens,
+                used_fallback=False,
             )
-            self.db.record_usage(resp.provider, resp.model, tokens_used=resp.tokens_used, post_id=post_id)
-            return resp
 
         if mode == "gemini":
-            resp = self.gemini.generate(
+            return self._call_and_record(
+                self.gemini,
                 prompt,
+                post_id=post_id,
+                operation=operation,
                 system_prompt=system_prompt,
                 image_paths=image_paths,
                 expect_json=expect_json,
                 temperature=temperature,
+                estimated_tokens=estimated_tokens,
+                used_fallback=False,
             )
-            self.db.record_usage(resp.provider, resp.model, tokens_used=resp.tokens_used, post_id=post_id)
-            return resp
 
         # auto mode: Gemini primary -> Ollama fallback (unless LOCAL_ONLY_MODE skips cloud LLMs)
         primary_err: Exception | None = None
+        fallback_used = False
         if self.settings.local_only_mode:
             log.info("LOCAL_ONLY_MODE enabled; skipping cloud Gemini and using local Ollama only")
         elif self.settings.gemini_api_key.strip():
             try:
-                resp = self.gemini.generate(
+                return self._call_and_record(
+                    self.gemini,
                     prompt,
+                    post_id=post_id,
+                    operation=operation,
                     system_prompt=system_prompt,
                     image_paths=image_paths,
                     expect_json=expect_json,
                     temperature=temperature,
+                    estimated_tokens=estimated_tokens,
+                    used_fallback=False,
                 )
-                self.db.record_usage(resp.provider, resp.model, tokens_used=resp.tokens_used, post_id=post_id)
-                return resp
             except (RateLimitError, ProviderUnavailableError) as exc:
                 primary_err = exc
+                fallback_used = True
                 log.warning(
                     "Gemini failed, falling back to Ollama",
-                    extra={"error": str(exc)},
+                    extra={"error": self._safe_error(exc)},
                 )
         else:
             log.info("No GEMINI_API_KEY configured; using Ollama fallback")
@@ -123,15 +247,18 @@ class ProviderRouter:
         try:
             if self.settings.local_only_mode:
                 validate_local_ollama_url(getattr(self.ollama, "base_url", self.settings.ollama_base_url))
-            resp = self.ollama.generate(
+            return self._call_and_record(
+                self.ollama,
                 prompt,
+                post_id=post_id,
+                operation=operation,
                 system_prompt=system_prompt,
                 image_paths=image_paths,
                 expect_json=expect_json,
                 temperature=temperature,
+                estimated_tokens=estimated_tokens,
+                used_fallback=fallback_used,
             )
-            self.db.record_usage(resp.provider, resp.model, tokens_used=resp.tokens_used, post_id=post_id)
-            return resp
         except ProviderUnavailableError as fallback_err:
             if isinstance(primary_err, RateLimitError):
                 raise primary_err from fallback_err

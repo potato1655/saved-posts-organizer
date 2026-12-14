@@ -117,6 +117,7 @@ def run_fact_check_pass(
             resp = router.generate(
                 prompt,
                 post_id=post_id,
+                operation="factcheck_evaluation",
                 system_prompt=system_prompt,
                 expect_json=True,
                 temperature=0.0,

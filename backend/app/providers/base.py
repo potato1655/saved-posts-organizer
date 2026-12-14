@@ -27,21 +27,88 @@ def sanitize_error_message(message: str, secrets: Iterable[str] = ()) -> str:
 class ProviderError(Exception):
     """Base error for LLM/vision providers."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_category: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_category = error_category
+
 
 class RateLimitError(ProviderError):
     """Raised on HTTP 429 or quota exhaustion; triggers fallback or retry backoff."""
 
-    def __init__(self, message: str, retry_after: float = 30.0) -> None:
-        super().__init__(message)
+    def __init__(
+        self,
+        message: str,
+        retry_after: float = 30.0,
+        *,
+        status_code: int | None = 429,
+        error_category: str | None = "rate_limit",
+    ) -> None:
+        super().__init__(message, status_code=status_code, error_category=error_category)
         self.retry_after = retry_after
 
 
 class ProviderUnavailableError(ProviderError):
     """Raised when a provider is unconfigured or unreachable."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_category: str | None = "unavailable",
+    ) -> None:
+        super().__init__(message, status_code=status_code, error_category=error_category)
+
 
 class BudgetExceededError(ProviderError):
     """Raised when the monthly token or request budget is exhausted."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_category: str | None = "budget_exceeded",
+    ) -> None:
+        super().__init__(message, status_code=status_code, error_category=error_category)
+
+
+def estimate_input_tokens(
+    prompt: str,
+    system_prompt: str | None = None,
+    image_paths: list[Path] | None = None,
+) -> int:
+    """
+    Conservative local token estimate (~4 chars/token + ~258 tokens per image).
+    Never performs network calls and is stored strictly as an estimate.
+    """
+    text_chars = len(prompt or "") + len(system_prompt or "")
+    text_tokens = max(1, (text_chars + 3) // 4) if text_chars > 0 else 0
+    image_tokens = len(image_paths or []) * 258
+    return text_tokens + image_tokens
+
+
+def classify_provider_exception(exc: Exception) -> tuple[str, int | None, float | None]:
+    """Maps a provider exception into (error_category, http_status, retry_after_seconds)."""
+    status_code = getattr(exc, "status_code", None)
+    explicit_cat = getattr(exc, "error_category", None)
+    retry_after = getattr(exc, "retry_after", None)
+    if explicit_cat:
+        return str(explicit_cat), status_code, float(retry_after) if retry_after is not None else None
+    if isinstance(exc, BudgetExceededError):
+        return "budget_exceeded", status_code, None
+    if isinstance(exc, RateLimitError):
+        return "rate_limit", status_code or 429, float(retry_after) if retry_after is not None else 30.0
+    if isinstance(exc, ProviderUnavailableError):
+        return "unavailable", status_code, None
+    return "provider_error", status_code, None
 
 
 @dataclass
