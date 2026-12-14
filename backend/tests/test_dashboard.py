@@ -635,7 +635,8 @@ const controller = createDashboardController({{
           post_counts: {{ total: 1, pending_analysis: 0, analyzing: 0, analyzed: 1, needs_review: 0, failed: 0, incomplete_media: 0 }},
           job_counts: {{ queued: 0, running: 0, retry_wait: 0, completed: 1, failed: 0, queue_depth: 0 }},
           budget: {{ monthly_requests_used: 90, monthly_request_budget: 100, monthly_requests_remaining: 10, monthly_tokens_used: 0, monthly_token_budget: 1000, monthly_tokens_remaining: 1000, llm_budget_remaining: true, request_pct: 90, token_pct: 0, budget_warning: "approaching_limit", daily_moves_used: 0, daily_move_cap: 25 }},
-          system: {{ health: "ok", provider_mode: "mock", local_only_mode: true, debug_mode: false, gemini_configured: false, ollama_model: "llava" }},
+          system: {{ health: "ok", provider_mode: "mock", local_only_mode: true, debug_mode: false, gemini_configured: false, ollama_enabled: false }},
+          providers: {{ configured: {{ provider_mode: "mock", primary_gemini_model: "gemini-3.8-flash", gemini_configured: false, ollama_enabled: false }}, configured_provider_limits: {{ rpm_limit: null, tpm_limit: null, rpd_limit: null }}, observed_usage: {{}}, per_provider_model: [], recent_events: [], active_cooldowns: [] }},
           recent_captured_posts: [],
           recent_completed_jobs: [],
           recent_failures: [{{ id: "p1", author: "<script>alert(1)</script>", status: "failed", last_error: "<svg onload=alert(2)>", updated_at: "2026-01-01T00:00:00Z" }}],
@@ -656,6 +657,8 @@ const controller = createDashboardController({{
   assert.equal(elements["dashboard-workspace"].hidden, false);
   assert.equal(elements["auth-panel"].hidden, true);
   assert.equal(elements["budget-alert"].hidden, false);
+  assert.ok(elements["system-runtime-grid"].textContent.includes("Disabled"));
+  assert.ok(elements["provider-config-grid"].textContent.includes("Disabled"));
   assert.ok(elements["recent-failures-list"].textContent.includes("<script>alert(1)</script>"));
 
   fetchBehavior = "offline";
@@ -715,6 +718,7 @@ def test_provider_observability_events_limits_fallback_and_cooldowns(tmp_path: P
         media_cache_dir=str(tmp_path / "media_cache"),
         debug_output_dir=str(tmp_path / "debug"),
         llm_provider="auto",
+        ollama_fallback_enabled=True,
         gemini_api_key=secret_key,
         gemini_model="gemini-3.8-flash",
         ollama_base_url="http://127.0.0.1:11434",
@@ -855,4 +859,23 @@ def test_provider_observability_events_limits_fallback_and_cooldowns(tmp_path: P
             pass
         deferred_evs = db.get_post_provider_events(post2_id)
         assert any(ev["outcome"] == "deferred" and ev["error_category"] == "budget_exceeded" for ev in deferred_evs)
+
+
+def test_dashboard_shows_ollama_disabled_when_not_configured(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        db_path=str(tmp_path / "no_ollama.db"),
+        media_cache_dir=str(tmp_path / "mc"),
+        debug_output_dir=str(tmp_path / "do"),
+        enable_background_worker=False,
+        api_token="no-ollama-tok",
+    )
+    app = create_app(settings)
+    with TestClient(app, headers={"Authorization": "Bearer no-ollama-tok"}) as client:
+        summary = client.get("/dashboard/api/summary").json()
+        assert summary["system"]["provider_mode"] == "gemini"
+        assert summary["system"]["ollama_enabled"] is False
+        assert summary["system"]["ollama_model"] is None
+        assert summary["providers"]["configured"]["ollama_enabled"] is False
+        assert summary["providers"]["configured"]["ollama_vision_model"] is None
 

@@ -406,6 +406,7 @@ def test_local_only_mode_blocks_cloud_llm_web_search_remote_media_and_hf_downloa
         debug_output_dir=str(tmp_path / "dbg"),
         gemini_api_key="AIzaSyFakeKey1234567890",
         llm_provider="auto",
+        ollama_fallback_enabled=True,
         local_only_mode=True,
     )
 

@@ -3,7 +3,7 @@
 ## 1. Design Principles
 
 1. **Capture first, analyze lazily:** Raw posts sent to `POST /posts/capture` are persisted immediately in SQLite with `status="pending_analysis"` before any network/AI work begins.
-2. **Swappable & resilient providers:** `LLMProvider` abstracts text and multimodal vision calls across `GeminiProvider`, `OllamaProvider`, and `MockProvider`. `ProviderRouter` enforces monthly budget caps and transparently falls back from Gemini to local Ollama on HTTP `429` or unavailability.
+2. **Gemini-first & swappable providers:** `LLMProvider` abstracts text and multimodal vision calls across `GeminiProvider` (default active provider), optional `OllamaProvider` (disabled by default via `OLLAMA_FALLBACK_ENABLED=false`; never auto-installed or probed), and `MockProvider`. `ProviderRouter` enforces monthly budget caps and handles HTTP `429` / unavailability cleanly via persistent queue backoff.
 3. **Layer isolation & reconciliation:** Caption/comments, OCR, visual frame descriptions, and speech/music classification are extracted independently and then reconciled by a single structured LLM call. Low confidence (`< CONFIDENCE_THRESHOLD`) routes the post to `needs_review`.
 4. **Fact-check independence:** Factual claims are evaluated in a separate pass with web search (`ddgs`), deliberately excluding `user_note` and `user_reason` so user opinions never bias verification.
 5. **Semi-automatic safety:** The extension never auto-scrolls, never bulk-clicks, enforces human-like delays (`400–1100ms`), and only moves a post after an explicit click on **Confirm Move**, bounded by `DAILY_MOVE_CAP`.
@@ -70,7 +70,8 @@ Defined in `backend/app/db.py`:
 
 ## 5. Planned Architecture Extensions
 
-- **Phase 2B — Adaptive Gemini Model & Quota Manager (Planned):**
-  - Ordered Gemini model candidates preserving backward compatibility with `GEMINI_MODEL`, cached model capability discovery (text vs. multimodal vision & JSON mode), shared persisted RPM/TPM/RPD proactive rate limiter with safety margins and conservative token estimation, error-specific handling (model-specific `429` cooldown + alternate candidate vs. project-wide quota/billing stops), and separating Gemini budget enforcement so exhausted Gemini caps never block local Ollama or mock testing.
+- **Phase 2B — Gemini-First Adaptive Multi-Model & Quota Manager (Planned):**
+  - Replace single `GEMINI_MODEL` reliance with a configurable pool of explicitly free-tier-eligible Gemini models, discovered and capability-validated via the official Gemini model-list API (text vs. multimodal vision, structured JSON support, context window, task complexity, latency, reliability) rather than blindly rotating unknown or paid models.
+  - Shared persisted proactive RPM/TPM/RPD rate limiter with configurable safety headroom and conservative token estimation, persistent cooldowns across restarts, resumable analysis stages when deferred (preserving completed checkpoints without consuming ordinary retry attempts), and project-wide billing/auth pause controls without ever enabling billing or switching to paid models automatically. Ollama remains optional and disabled by default.
 - **Phase 2C — First-Class X/Twitter & Cross-Platform Organizer Foundation (Planned):**
   - Currently capture is **Instagram-only**; `platform` and API/dashboard structures stay platform-neutral so Phase 2C can add an isolated X capture adapter (user-visible bookmarks, canonical platform post IDs rather than overloading Instagram `shortcode`, quotes/articles/GIFs/videos via the existing SSRF-hardened pinned-IP media pipeline) alongside XSaved-inspired Inbox/Unfiled views, multi-folder tags, search/filters, export/backup, and undo.

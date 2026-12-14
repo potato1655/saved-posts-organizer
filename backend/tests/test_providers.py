@@ -64,6 +64,7 @@ def test_gemini_429_triggers_ollama_fallback(tmp_path: Path):
         db_path=str(tmp_path / "test.db"),
         gemini_api_key="test-key",
         llm_provider="auto",
+        ollama_fallback_enabled=True,
     )
 
     def gemini_429(_request: httpx.Request) -> httpx.Response:
@@ -100,7 +101,12 @@ def test_gemini_429_triggers_ollama_fallback(tmp_path: Path):
 def test_router_raises_rate_limit_when_both_fail(tmp_path: Path):
     db = Database(tmp_path / "test.db")
     db.init_schema()
-    settings = Settings(db_path=str(tmp_path / "test.db"), gemini_api_key="test-key", llm_provider="auto")
+    settings = Settings(
+        db_path=str(tmp_path / "test.db"),
+        gemini_api_key="test-key",
+        llm_provider="auto",
+        ollama_fallback_enabled=True,
+    )
 
     def gemini_429(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(429, text="Rate limited")
@@ -114,6 +120,48 @@ def test_router_raises_rate_limit_when_both_fail(tmp_path: Path):
 
     with pytest.raises(RateLimitError):
         router.generate("Hello")
+
+
+def test_default_provider_is_gemini_and_never_calls_ollama(tmp_path: Path):
+    fresh = Settings(_env_file=None, db_path=str(tmp_path / "default.db"))
+    assert fresh.llm_provider == "gemini"
+    assert fresh.ollama_fallback_enabled is False
+    assert fresh.ollama_enabled is False
+
+    db = Database(tmp_path / "default.db")
+    db.init_schema()
+
+    def forbid_ollama(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("Ollama must never be probed or called unless explicitly enabled")
+
+    forbidden_ollama = OllamaProvider(
+        client=httpx.Client(transport=httpx.MockTransport(forbid_ollama))
+    )
+
+    def gemini_429(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, text="Rate limited")
+
+    gemini = GeminiProvider(api_key="test-key", client=httpx.Client(transport=httpx.MockTransport(gemini_429)))
+
+    # 1. Default gemini mode raises RateLimitError without touching Ollama
+    router_default = ProviderRouter(
+        settings=fresh.model_copy(update={"gemini_api_key": "test-key"}),
+        db=db,
+        gemini=gemini,
+        ollama=forbidden_ollama,
+    )
+    with pytest.raises(RateLimitError):
+        router_default.generate("Analyze caption")
+
+    # 2. Legacy auto mode with default ollama_fallback_enabled=False also never touches Ollama
+    router_auto_disabled = ProviderRouter(
+        settings=fresh.model_copy(update={"gemini_api_key": "test-key", "llm_provider": "auto"}),
+        db=db,
+        gemini=gemini,
+        ollama=forbidden_ollama,
+    )
+    with pytest.raises(RateLimitError):
+        router_auto_disabled.generate("Analyze caption")
 
 
 def test_monthly_budget_enforcement(tmp_path: Path):

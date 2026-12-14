@@ -25,9 +25,9 @@ cd backend
 - Verify the **Saved Posts Organizer** overlay renders on the post and `GET /posts` lists the newly captured post immediately with `status: "pending_analysis"`.
 - Automated: `backend/tests/test_posts_api.py`.
 
-### Milestone 3: Real Text & Image Analysis (Gemini + Ollama Fallback)
-- Set `GEMINI_API_KEY` in `.env` and `LLM_PROVIDER=auto`, or run Ollama locally (`ollama pull qwen2.5vl:7b`).
-- Verify `GeminiProvider` handles multimodal inline images and `429` triggers `OllamaProvider` fallback.
+### Milestone 3: Real Text & Image Analysis (Gemini Default + Optional Ollama)
+- Set `GEMINI_API_KEY` in `.env` (`LLM_PROVIDER=gemini` is default; Ollama is disabled unless `LLM_PROVIDER=ollama` or `LLM_PROVIDER=auto` + `OLLAMA_FALLBACK_ENABLED=true`).
+- Verify `GeminiProvider` handles multimodal inline images, default mode does not probe Ollama on `429`, and explicit opt-in Ollama fallback works when enabled.
 - Automated: `backend/tests/test_providers.py`.
 
 ### Milestone 4: Video & Reels Pipeline (Frames, OCR, Whisper, Audio Classification, Reconciliation)
@@ -67,5 +67,5 @@ cd backend
 - Automated: `backend/tests/test_dashboard.py` (database counts, filters, pagination, legacy SQLite migration, stage persistence, Bearer auth checks, `provider_call_events` fallback/cooldown/redaction telemetry, and Node-executed XSS/DOM/token-store frontend tests).
 
 ### Planned Verification Gates (Not Yet Implemented)
-- **Phase 2B (Adaptive Gemini Model & Quota Manager):** Deterministic clock & mock tests for task-aware model selection, model-specific `429` cooldown rotation vs. project-wide billing/quota stop, shared RPM/TPM/RPD deferral, `Retry-After`/jitter backoff, and Ollama remaining usable after Gemini budget exhaustion.
+- **Phase 2B (Gemini-First Adaptive Multi-Model & Quota Manager):** Deterministic clock & mock tests for official Gemini model-list capability discovery, free-tier eligibility checks, task-complexity model selection, Gemini-to-Gemini `429` cooldown rotation vs. project-wide billing/key stop, shared persisted RPM/TPM/RPD headroom deferral, resumable pipeline stages on quota deferral without burning ordinary failure retries, and zero unwanted Ollama calls when Ollama is disabled.
 - **Phase 2C (X/Twitter Capture & Platform-Neutral Organizer):** Representative X fixtures and tests covering normal posts, quoted posts, long-form articles, images, videos, GIFs, missing media, deleted/unavailable posts, canonical platform ID deduplication, and X CDN SSRF/pinned-IP rules.
