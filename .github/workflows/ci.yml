@@ -12,12 +12,6 @@ on:
 jobs:
   backend-and-js:
     runs-on: ubuntu-latest
-    env:
-      LLM_PROVIDER: mock
-      LOCAL_ONLY_MODE: "true"
-      DEBUG_MODE: "false"
-      API_TOKEN: ci-local-test-token
-      ENABLE_BACKGROUND_WORKER: "false"
 
     steps:
       - name: Check out repository

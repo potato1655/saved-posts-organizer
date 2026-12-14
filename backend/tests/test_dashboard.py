@@ -1000,6 +1000,52 @@ def test_dashboard_bootstrap_cookie_csrf_replay_and_origin(tmp_path: Path) -> No
             ).status_code
             == 403
         )
+        # Non-navigation Origin: null (e.g. sandboxed fetch) must remain 403 Forbidden
+        assert (
+            anon.post(
+                "/dashboard/auth/exchange",
+                json={"bootstrap_token": bootstrap_token},
+                headers={"Origin": "null", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"},
+                follow_redirects=False,
+            ).status_code
+            == 403
+        )
+        # Browser cross-scheme extension form POST sends Origin: null with Sec-Fetch-Mode=navigate & Sec-Fetch-Dest=document
+        nav_boot = anon.post(
+            "/dashboard/auth/bootstrap",
+            headers={"Authorization": "Bearer permanent-secret-token", "Origin": ext_origin},
+        ).json()["bootstrap_token"]
+        nav_exch = anon.post(
+            "/dashboard/auth/exchange",
+            data={"bootstrap_token": nav_boot},
+            headers={
+                "Origin": "null",
+                "Sec-Fetch-Site": "cross-site",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "document",
+            },
+            follow_redirects=False,
+        )
+        assert nav_exch.status_code == 303
+        assert nav_exch.headers["location"] == "/dashboard"
+        assert "sp_dash_session=" in nav_exch.headers.get("set-cookie", "")
+        anon.cookies.clear()
+
+        # Replaying nav_boot fails cleanly with HTML fallback error on document request
+        nav_replay = anon.post(
+            "/dashboard/auth/exchange",
+            data={"bootstrap_token": nav_boot},
+            headers={
+                "Origin": "null",
+                "Sec-Fetch-Site": "cross-site",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "document",
+            },
+            follow_redirects=False,
+        )
+        assert nav_replay.status_code == 401
+        assert "Dashboard Manual Sign-In" in nav_replay.text
+
         # Issue fresh bootstrap token for legitimate exchange & verify cookie/redirect
         bootstrap_token = anon.post(
             "/dashboard/auth/bootstrap",
@@ -1190,6 +1236,8 @@ let submitted = false;
 const els = {{
   statusMsg: {{ textContent: "" }},
   errorMsg: {{ hidden: true, textContent: "" }},
+  manualWrap: {{ hidden: true }},
+  manualLink: {{ href: "http://127.0.0.1:8765/dashboard" }},
   handoffForm: {{ action: "", submit: () => {{ submitted = true; }} }},
   bootstrapTokenInput: {{ value: "" }},
 }};
