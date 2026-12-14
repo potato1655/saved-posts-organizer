@@ -69,11 +69,31 @@ def is_local_origin(origin: str, request_host: str = "") -> bool:
     return True
 
 
-def is_allowed_dashboard_origin(origin: str, settings: Settings, request_host: str = "") -> bool:
-    """Checks whether Origin belongs to the local backend or an authorized Chrome extension."""
+def is_allowed_dashboard_origin(
+    origin: str,
+    settings: Settings,
+    request_host: str = "",
+    *,
+    allow_extension_form_null: bool = False,
+    sec_fetch_mode: str = "",
+    sec_fetch_dest: str = "",
+) -> bool:
+    """
+    Checks whether Origin belongs to the local backend or an authorized Chrome extension.
+    When Chromium submits a cross-scheme HTML <form method="POST"> from chrome-extension://
+    to http://127.0.0.1, it serializes Origin as "null" with Sec-Fetch-Mode=navigate and
+    Sec-Fetch-Dest=document; callers may allow that strictly alongside single-use
+    cryptographic bootstrap-token validation.
+    """
     raw = (origin or "").strip().rstrip("/")
-    if not raw or raw == "null":
+    if not raw:
         return False
+    if raw == "null":
+        return (
+            allow_extension_form_null
+            and sec_fetch_mode.strip().lower() == "navigate"
+            and sec_fetch_dest.strip().lower() == "document"
+        )
     if settings.allowed_origins:
         allowed = {o.strip().rstrip("/") for o in settings.allowed_origins if o and o.strip()}
         if raw in allowed:

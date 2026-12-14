@@ -222,18 +222,57 @@ async def dashboard_auth_exchange(request: Request) -> Response:
 
     settings = request.app.state.settings
     origin = (request.headers.get("Origin") or "").strip().rstrip("/")
-    if not is_allowed_dashboard_origin(origin, settings, request_host=host_header):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Missing or disallowed Origin for dashboard session exchange.",
+    sec_fetch_mode = request.headers.get("Sec-Fetch-Mode", "")
+    sec_fetch_dest = request.headers.get("Sec-Fetch-Dest", "")
+    content_type = (request.headers.get("Content-Type") or "").lower()
+    is_form_submit = "application/x-www-form-urlencoded" in content_type
+    wants_html = is_form_submit or sec_fetch_dest.strip().lower() == "document"
+
+    def _error_response(status_code: int, detail: str) -> Response:
+        if wants_html:
+            safe_detail = (
+                detail.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            )
+            html = (
+                "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+                "<meta name='referrer' content='no-referrer'>"
+                "<title>Dashboard Sign-In Error</title>"
+                "<style>body{font-family:system-ui,sans-serif;background:#0c1017;color:#e8eef7;"
+                "display:grid;place-items:center;min-height:100vh;margin:0}"
+                ".box{background:#131923;border:1px solid #273244;border-radius:10px;padding:22px;max-width:460px}"
+                "a{color:#4c8dff}</style></head><body><div class='box'>"
+                "<h2>Automatic Dashboard Sign-In Failed</h2>"
+                f"<p>{safe_detail}</p>"
+                "<p>You can still open the <a href='/dashboard'>Dashboard Manual Sign-In</a> "
+                "and paste your <code>LOCAL_API_TOKEN</code>.</p>"
+                "</div></body></html>"
+            )
+            return HTMLResponse(
+                content=html,
+                status_code=status_code,
+                headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+            )
+        raise HTTPException(status_code=status_code, detail=detail)
+
+    if not is_allowed_dashboard_origin(
+        origin,
+        settings,
+        request_host=host_header,
+        allow_extension_form_null=True,
+        sec_fetch_mode=sec_fetch_mode,
+        sec_fetch_dest=sec_fetch_dest,
+    ):
+        return _error_response(
+            status.HTTP_403_FORBIDDEN,
+            "Missing or disallowed Origin for dashboard session exchange.",
         )
 
-    content_type = (request.headers.get("Content-Type") or "").lower()
     raw_token = ""
-    is_form_submit = "application/x-www-form-urlencoded" in content_type
     raw_bytes = await request.body()
     if len(raw_bytes) > 16384:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Exchange payload too large.")
+        return _error_response(status.HTTP_400_BAD_REQUEST, "Exchange payload too large.")
     body_text = raw_bytes.decode("utf-8", errors="replace")
     if "application/json" in content_type:
         try:
@@ -247,20 +286,22 @@ async def dashboard_auth_exchange(request: Request) -> Response:
         raw_token = str(vals[0] if vals else "").strip()
 
     if not raw_token:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bootstrap token.")
+        return _error_response(status.HTTP_401_UNAUTHORIZED, "Missing bootstrap token.")
 
     consumed = request.app.state.db.consume_dashboard_bootstrap_token(hash_token(raw_token))
     if not consumed:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid, expired, or already-used bootstrap token.",
+        return _error_response(
+            status.HTTP_401_UNAUTHORIZED,
+            "Invalid, expired, or already-used bootstrap token.",
         )
 
     bound_origin = str(consumed.get("origin") or "").strip().rstrip("/")
-    if bound_origin and origin != bound_origin:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bootstrap token Origin mismatch.",
+    # Browser cross-scheme extension form POSTs serialize Origin="null" when Sec-Fetch-Mode=navigate;
+    # any explicit non-null Origin must still strictly match the bootstrap requester's Origin.
+    if bound_origin and origin != "null" and origin != bound_origin:
+        return _error_response(
+            status.HTTP_403_FORBIDDEN,
+            "Bootstrap token Origin mismatch.",
         )
 
     session_token = secrets.token_urlsafe(32)
@@ -269,11 +310,11 @@ async def dashboard_auth_exchange(request: Request) -> Response:
     request.app.state.db.create_dashboard_session(
         session_hash=hash_token(session_token),
         csrf_token=csrf_token,
-        origin=origin,
+        origin=bound_origin or origin,
         expires_at=expires_at,
     )
 
-    if is_form_submit or "text/html" in (request.headers.get("Accept") or "").lower():
+    if wants_html:
         resp: Response = RedirectResponse(url="/dashboard", status_code=status.HTTP_303_SEE_OTHER)
     else:
         resp = JSONResponse(
