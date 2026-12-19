@@ -17,11 +17,11 @@ STAGE_ALGORITHM_VERSIONS: dict[str, str] = {
     "audio_extraction": "1",
     "ocr": "1",
     "audio_analysis": "1",
-    "vision": "1",
+    "vision": "2",
     "similar_posts": "1",
-    "reconcile": "2",
+    "reconcile": "3",
     "collection": "2",
-    "factcheck": "3",
+    "factcheck": "4",
     "embedding": "1",
 }
 

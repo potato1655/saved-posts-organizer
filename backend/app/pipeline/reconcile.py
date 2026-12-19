@@ -80,8 +80,9 @@ def build_reconciliation_prompt(
     existing_collections: list[str],
     similar_posts: list[dict[str, Any]] | None = None,
     privacy_policy: OutboundPrivacyPolicy | None = None,
+    settings: Settings | None = None,
 ) -> str:
-    policy = privacy_policy or OutboundPrivacyPolicy()
+    policy = privacy_policy or resolve_outbound_privacy_policy(settings)
     sanitized = prepare_reconciliation_inputs(
         post,
         ocr_text=ocr_text,
@@ -91,6 +92,7 @@ def build_reconciliation_prompt(
         existing_collections=existing_collections,
         similar_posts=similar_posts,
         policy=policy,
+        settings=settings,
     )
 
     comment_lines = sanitized["comments"]
@@ -201,6 +203,7 @@ def reconcile_post_signals(
         existing_collections=existing_collections,
         similar_posts=similar_posts,
         privacy_policy=policy,
+        settings=settings,
     )
     system_prompt = (
         "You are an objective post-analysis assistant. Reconcile caption, comments, OCR, visuals, and speech. "

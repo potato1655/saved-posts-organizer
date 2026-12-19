@@ -177,9 +177,18 @@ def normalize_analysis_progress(post: dict[str, Any]) -> dict[str, Any]:
             if fc_status == "skipped_local_only":
                 st["status"] = "skipped"
                 st["detail"] = "Fact-check skipped because LOCAL_ONLY_MODE is enabled."
+            elif fc_status == "skipped_privacy_restricted":
+                st["status"] = "skipped"
+                st["detail"] = "Fact-check withheld by outbound privacy policy."
+            elif fc_status == "skipped_unusable_query":
+                st["status"] = "skipped"
+                st["detail"] = "No evaluable search queries remained after privacy/URL sanitization."
             elif fc_status == "not_applicable":
                 st["status"] = "skipped"
                 st["detail"] = "No checkable factual claims."
+            elif fc_status == "partially_checked":
+                st["status"] = "partial"
+                st["detail"] = f"Partially checked {len(post.get('fact_check_results') or [])} claim(s)."
             elif fc_status == "error":
                 st["status"] = "failed"
                 st["detail"] = "Fact-check error."

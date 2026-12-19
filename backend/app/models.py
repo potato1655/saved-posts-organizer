@@ -44,6 +44,8 @@ FactCheckStatus = Literal[
     "failed",
     "skipped",
     "skipped_local_only",
+    "skipped_privacy_restricted",
+    "skipped_unusable_query",
     "error",
 ]
 

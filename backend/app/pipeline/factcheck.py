@@ -5,13 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
+from app.config import Settings
 from app.containment import AnalysisDispatchBlockedError, ensure_analysis_dispatch_allowed
 from app.db import utc_now_iso
 from app.logging_setup import get_stage_logger
-from app.privacy import OutboundPrivacyPolicy, sanitize_outbound_text, sanitize_search_query
+from app.privacy import (
+    OutboundPrivacyPolicy,
+    classify_post_privacy,
+    resolve_outbound_privacy_policy,
+    sanitize_outbound_text,
+    sanitize_search_query_detailed,
+)
 from app.providers.base import (
     BudgetExceededError,
     ProviderError,
@@ -312,44 +319,83 @@ def execute_web_search(
         )
 
 
-def run_fact_check_pass(
+def evaluate_fact_check_pass(
     router: ProviderRouter,
     post: dict[str, Any],
     claims: list[str],
     *,
     local_only_mode: bool = False,
+    settings: Settings | None = None,
+    restricted_evidence_texts: Sequence[str] = (),
     search_fn: Callable[[str], Any] | None = None,
-) -> tuple[list[dict[str, Any]], str]:
+) -> tuple[list[dict[str, Any]], str, bool]:
     """
-    Fact-checks extracted factual claims in a separate pass.
+    Fact-checks extracted factual claims in a separate pass and reports
+    (results, status, has_transient_failures).
     - Ignores pure opinions.
-    - NEVER includes user_note or user_reason so personal notes never override fact-checking.
-    - Skips outbound web search when local_only_mode=True.
-    - Distinguishes empty searches from search failures and never marks failed searches as 'checked'.
+    - NEVER includes user_note, user_reason, or private/restricted derived evidence.
+    - Never returns 'checked' when zero claims were evaluated.
+    - Distinguishes empty/unusable sanitized queries and privacy exclusions from search failures.
     """
     post_id = post.get("id")
     log = get_stage_logger("factcheck", post_id=post_id)
 
     checkable = [c.strip() for c in claims if c and not is_opinion_not_claim(c)]
     if not checkable:
-        return [], "not_applicable"
+        return [], "not_applicable", False
 
-    if local_only_mode and search_fn is None:
+    eff_settings = settings or getattr(router, "settings", None)
+    eff_policy = resolve_outbound_privacy_policy(eff_settings)
+    post_privacy = classify_post_privacy(post, settings=eff_settings, policy=eff_policy)
+
+    if (local_only_mode or post_privacy.local_only_mode) and search_fn is None:
         log.info("LOCAL_ONLY_MODE enabled; skipping external fact-check web search")
-        return [], "skipped_local_only"
+        return [], "skipped_local_only", False
+
+    if post_privacy.private_post_restricted:
+        log.info("Private post privacy restriction active; withholding external fact-check")
+        return [], "skipped_privacy_restricted", False
 
     ensure_analysis_dispatch_allowed(router.db, router.settings, operation="factcheck_pass")
+
+    derived_restricted: list[str] = [str(x) for x in restricted_evidence_texts if str(x or "").strip()]
+    if post_privacy.derived_media_evidence_restricted:
+        derived_restricted.extend(
+            x
+            for x in (
+                str(post.get("ocr_text") or ""),
+                str(post.get("transcript") or ""),
+                *[str(v or "") for v in (post.get("visual_descriptions") or [])],
+            )
+            if x.strip()
+        )
 
     results: list[dict[str, Any]] = []
     success_count = 0
     failed_count = 0
     search_unavailable_count = 0
     search_malformed_count = 0
+    excluded_privacy_count = 0
+    unusable_query_count = 0
 
     for idx, claim in enumerate(checkable[:5]):
-        search_query = sanitize_search_query(claim, post)
+        search_query, skip_reason = sanitize_search_query_detailed(
+            claim,
+            post,
+            policy=eff_policy,
+            restricted_evidence_texts=derived_restricted,
+        )
         if not search_query:
+            if skip_reason == "excluded_privacy":
+                excluded_privacy_count += 1
+            else:
+                unusable_query_count += 1
+            log.info(
+                "Fact-check claim excluded before outbound search",
+                extra={"claim_index": idx, "skip_reason": skip_reason or "empty_or_unusable_query"},
+            )
             continue
+
         outcome = execute_web_search(
             search_query,
             local_only_mode=local_only_mode,
@@ -387,10 +433,8 @@ def run_fact_check_pass(
             )
             continue
 
-        privacy_policy = OutboundPrivacyPolicy()
-        safe_claim = sanitize_search_query(claim, post, policy=privacy_policy, max_chars=400) or sanitize_outbound_text(
-            claim, policy=privacy_policy, max_chars=400
-        )
+        privacy_policy = eff_policy
+        safe_claim = search_query
         sources_text = "\n".join(
             f"- [{sanitize_outbound_text(s.get('title', 'Source'), policy=privacy_policy, max_chars=160)}]({s.get('url', '')}): "
             f"{sanitize_outbound_text(s.get('snippet', ''), policy=privacy_policy, max_chars=320)}"
@@ -478,9 +522,17 @@ def run_fact_check_pass(
 
     total_search_failures = search_unavailable_count + search_malformed_count
     total_failures = failed_count + total_search_failures
-    if success_count > 0 and total_failures > 0:
+    total_suppressed = excluded_privacy_count + unusable_query_count
+    has_transient_failures = total_failures > 0
+
+    if success_count > 0 and (total_failures > 0 or total_suppressed > 0):
         status = "partially_checked"
-    elif success_count == 0 and search_unavailable_count > 0 and failed_count == 0:
+    elif success_count == 0 and total_failures == 0:
+        if excluded_privacy_count > 0:
+            status = "skipped_privacy_restricted"
+        else:
+            status = "skipped_unusable_query"
+    elif success_count == 0 and search_unavailable_count > 0 and failed_count == 0 and search_malformed_count == 0:
         status = "unavailable"
     elif success_count == 0 and total_failures > 0:
         status = "failed"
@@ -492,9 +544,33 @@ def run_fact_check_pass(
         extra={
             "claims_succeeded": success_count,
             "claims_failed": failed_count,
+            "claims_excluded_privacy": excluded_privacy_count,
+            "claims_unusable_query": unusable_query_count,
             "search_unavailable": search_unavailable_count,
             "search_malformed": search_malformed_count,
             "status": status,
         },
+    )
+    return results, status, has_transient_failures
+
+
+def run_fact_check_pass(
+    router: ProviderRouter,
+    post: dict[str, Any],
+    claims: list[str],
+    *,
+    local_only_mode: bool = False,
+    settings: Settings | None = None,
+    restricted_evidence_texts: Sequence[str] = (),
+    search_fn: Callable[[str], Any] | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    results, status, _has_failures = evaluate_fact_check_pass(
+        router,
+        post,
+        claims,
+        local_only_mode=local_only_mode,
+        settings=settings,
+        restricted_evidence_texts=restricted_evidence_texts,
+        search_fn=search_fn,
     )
     return results, status

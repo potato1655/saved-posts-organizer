@@ -398,7 +398,7 @@ def test_outbound_cloud_privacy_boundary_prompts_search_and_sensitive_media(tmp_
     assert analyzed["user_note"] == "MY_PERSONAL_SECRET_NOTE_SENTINEL"
     assert analyzed["user_reason"] == "MY_PRIVATE_SAVE_REASON_SENTINEL"
     assert analyzed["suggested_collection"] == "Studio Lighting"
-    assert db.get_stage_checkpoints(post["id"])["reconcile"]["algorithm_version"] == STAGE_ALGORITHM_VERSIONS["reconcile"] == "2"
+    assert db.get_stage_checkpoints(post["id"])["reconcile"]["algorithm_version"] == STAGE_ALGORITHM_VERSIONS["reconcile"] == "3"
 
     # Verify zero sensitive sentinels or identifying metadata in ANY outbound Gemini JSON payload
     all_outbound_json = json.dumps(sent_payloads)
@@ -510,3 +510,366 @@ def test_local_only_mode_blocks_external_llm_and_search(tmp_path: Path, monkeypa
         privacy_policy=OutboundPrivacyPolicy(share_personal_annotations=True, share_identifying_metadata=True),
     )
     assert "OPTED_IN_NOTE" in opt_in_prompt
+
+
+# ---------------------------------------------------------------------------
+# 4. Phase 2B.2.0A — Derived-evidence privacy & fact-check exclusion status
+# ---------------------------------------------------------------------------
+
+
+def test_sensitive_media_withholds_derived_evidence_cached_visuals_and_similar_posts(tmp_path: Path, monkeypatch):
+    db = Database(tmp_path / "derived_priv.db")
+    db.init_schema()
+    db.ensure_collection("PersonalDocs")
+
+    img_dir = tmp_path / "priv_imgs"
+    img_dir.mkdir(parents=True)
+    img_file = img_dir / "doc.jpg"
+    Image.new("RGB", (24, 24), color=(20, 40, 60)).save(img_file, format="JPEG")
+
+    sent_payloads: list[dict] = []
+
+    def gemini_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sent_payloads.append(body)
+        if "Evaluate claim" in json.dumps(body):
+            payload = {"verdict": "supported", "explanation": "Grid data confirms solar increase."}
+        else:
+            payload = {
+                "about": "Public caption topic.",
+                "content_type": "reference",
+                "summary": "Caption-only summary.",
+                "tags": ["reference"],
+                "claims": [
+                    "SENSITIVE_OCR_STAT_99_SENTINEL proved failure",
+                    "Solar capacity doubled in 2025 according to national energy grid data.",
+                ],
+                "why_saved": "Reference",
+                "suggested_collection": "PersonalDocs",
+                "propose_new_collection": False,
+                "confidence": 0.9,
+                "signals_mismatch": False,
+                "signals_mismatch_reason": None,
+            }
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}],
+                "usageMetadata": {"totalTokenCount": 75},
+            },
+        )
+
+    settings_restricted = Settings(
+        db_path=str(tmp_path / "derived_priv.db"),
+        media_cache_dir=str(tmp_path / "media"),
+        debug_output_dir=str(tmp_path / "dbg"),
+        trusted_local_media_roots=[str(img_dir)],
+        llm_provider="gemini",
+        gemini_api_key="AIzaFakeDerivedTestKey",
+        embedding_backend="hash",
+        cloud_allow_media_upload=False,
+    )
+    gemini = GeminiProvider(
+        api_key="AIzaFakeDerivedTestKey",
+        client=httpx.Client(transport=httpx.MockTransport(gemini_handler)),
+    )
+    router = ProviderRouter(settings=settings_restricted, db=db, gemini=gemini)
+
+    # Create a sensitive-media and a #private similar post whose summaries must NOT leak outbound
+    sim_priv, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/p/SIM_PRIVATE/",
+            caption="Private bank notes",
+            hashtags=["private"],
+        )
+    )
+    db.update_post_fields(
+        sim_priv["id"],
+        {"status": "needs_review", "ai_summary": "PRIVATE_SIMILAR_SUMMARY_LEAK", "final_collection": "PersonalDocs"},
+    )
+    sim_media, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/p/SIM_SENSITIVE_MEDIA/",
+            caption="Scanned receipt",
+            raw_captured={"sensitive_media": True},
+        )
+    )
+    db.update_post_fields(
+        sim_media["id"],
+        {
+            "status": "analyzed",
+            "ai_summary": "SENSITIVE_MEDIA_SIMILAR_SUMMARY_LEAK",
+            "ocr_text": "Cached restricted OCR",
+            "final_collection": "PersonalDocs",
+        },
+    )
+
+    post, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/p/RESTRICTED_MEDIA_ALL/",
+            caption="Solar capacity doubled in 2025 according to national energy grid data.",
+            media_type="image",
+            media_urls=[{"url": str(img_file), "kind": "image", "index": 0}],
+            raw_captured={"sensitive_media": True},
+        )
+    )
+    # Seed pre-existing cached vision checkpoint from before privacy restriction was active!
+    db.upsert_stage_checkpoint(
+        post_id=post["id"],
+        stage_key="vision",
+        input_fingerprint="old",
+        config_fingerprint="old",
+        algorithm_version="1",
+        status="completed",
+        output={"visual_descriptions": ["CACHED_VISION_SENTINEL_SHOULD_NOT_LEAK"]},
+    )
+
+    queries_sent: list[str] = []
+
+    def ddgs_handler(query: str, max_results: int, _ex):
+        queries_sent.append(query)
+        return [{"title": "Energy Report", "href": "https://example.gov/grid", "body": "Doubled in 2025."}]
+
+    _install_ddgs_with_exceptions(monkeypatch, ddgs_handler)
+
+    analyzed = run_post_analysis(
+        db,
+        settings_restricted,
+        router,
+        post["id"],
+        ocr_fn=lambda _p: "OCR_DERIVED_SECRET_SENTINEL SENSITIVE_OCR_STAT_99_SENTINEL",
+        transcribe_fn=lambda _p, **_kw: ("TRANSCRIPT_DERIVED_SECRET_SENTINEL", "speech", 0.9),
+        similar_posts_fn=lambda _p: [db.get_post(sim_priv["id"]), db.get_post(sim_media["id"])],
+    )
+
+    # Local OCR stayed stored in SQLite, while zero derived media evidence leaked to Gemini or DDGS!
+    assert "OCR_DERIVED_SECRET_SENTINEL" in (analyzed.get("ocr_text") or "")
+    assert "visual_privacy_restricted" in analyzed["unavailable_layers"]
+    assert analyzed["visual_descriptions"] == []
+
+    outbound_blob = json.dumps(sent_payloads)
+    for forbidden in (
+        "inlineData",
+        "OCR_DERIVED_SECRET_SENTINEL",
+        "SENSITIVE_OCR_STAT_99_SENTINEL",
+        "TRANSCRIPT_DERIVED_SECRET_SENTINEL",
+        "CACHED_VISION_SENTINEL_SHOULD_NOT_LEAK",
+        "PRIVATE_SIMILAR_SUMMARY_LEAK",
+        "SENSITIVE_MEDIA_SIMILAR_SUMMARY_LEAK",
+    ):
+        assert forbidden not in outbound_blob
+
+    # Claim derived from restricted OCR MUST NOT trigger DDGS or factcheck LLM evaluation!
+    assert len(queries_sent) == 1
+    assert "Solar capacity doubled" in queries_sent[0]
+    assert all("SENSITIVE_OCR_STAT_99_SENTINEL" not in q for q in queries_sent)
+    assert analyzed["fact_check_status"] == "partially_checked"
+    assert db.get_stage_checkpoints(post["id"])["factcheck"]["status"] == "partial"
+
+
+def test_private_and_ambiguous_posts_make_zero_cloud_or_search_calls(tmp_path: Path, monkeypatch):
+    db = Database(tmp_path / "private_posts.db")
+    db.init_schema()
+    db.ensure_collection("PrivateVault")
+
+    outbound_llm_calls = 0
+    outbound_search_calls = 0
+
+    def fail_gemini(_req: httpx.Request) -> httpx.Response:
+        nonlocal outbound_llm_calls
+        outbound_llm_calls += 1
+        raise AssertionError("Private/ambiguous post must NEVER call external Gemini")
+
+    def fail_ddgs(_q: str, _m: int, _ex):
+        nonlocal outbound_search_calls
+        outbound_search_calls += 1
+        raise AssertionError("Private/ambiguous post must NEVER call external DuckDuckGo")
+
+    _install_ddgs_with_exceptions(monkeypatch, fail_ddgs)
+    settings = Settings(
+        db_path=str(tmp_path / "private_posts.db"),
+        media_cache_dir=str(tmp_path / "media"),
+        debug_output_dir=str(tmp_path / "dbg"),
+        llm_provider="gemini",
+        gemini_api_key="AIzaShouldNotLeavePrivatePost",
+        ollama_fallback_enabled=False,
+        embedding_backend="hash",
+    )
+    router = ProviderRouter(
+        settings=settings,
+        db=db,
+        gemini=GeminiProvider(api_key="AIzaShouldNotLeavePrivatePost", client=httpx.Client(transport=httpx.MockTransport(fail_gemini))),
+        ollama=OllamaProvider(client=httpx.Client(transport=httpx.MockTransport(fail_gemini))),
+    )
+
+    p_priv, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/p/PRIV_HASH/",
+            caption="Private medical note in caption #private",
+            hashtags=["private"],
+        )
+    )
+    db.update_post_fields(p_priv["id"], {"user_note": "PRIVATE_NOTE_KEEP_LOCAL", "user_tags": ["privatevault"]})
+
+    # Also test ambiguous privacy metadata ("friends_only" / "maybe") defaults conservatively
+    p_ambig, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/p/PRIV_AMBIG/",
+            caption="Ambiguous audience post",
+            raw_captured={"privacy": "friends_only", "sensitive_media": "maybe"},
+        )
+    )
+
+    res_priv = run_post_analysis(db, settings, router, p_priv["id"])
+    res_ambig = run_post_analysis(db, settings, router, p_ambig["id"])
+
+    assert outbound_llm_calls == 0
+    assert outbound_search_calls == 0
+    assert res_priv["status"] == "needs_review"
+    assert res_priv["user_note"] == "PRIVATE_NOTE_KEEP_LOCAL"
+    assert res_priv["fact_check_status"] == "skipped_privacy_restricted"
+    assert "cloud_privacy_restricted" in res_priv["unavailable_layers"]
+    assert db.get_stage_checkpoints(p_priv["id"])["reconcile"]["status"] == "skipped"
+    assert db.get_stage_checkpoints(p_priv["id"])["factcheck"]["status"] == "skipped"
+
+    assert res_ambig["status"] == "needs_review"
+    assert "cloud_privacy_restricted" in res_ambig["unavailable_layers"]
+
+
+def test_factcheck_sanitization_exclusions_checkpoints_and_policy_recovery(tmp_path: Path, monkeypatch):
+    db = Database(tmp_path / "fc_sanitize.db")
+    db.init_schema()
+
+    llm_calls = 0
+    ddgs_queries: list[str] = []
+
+    def gemini_ok(request: httpx.Request) -> httpx.Response:
+        nonlocal llm_calls
+        llm_calls += 1
+        body = json.loads(request.content.decode("utf-8"))
+        text_in = json.dumps(body)
+        if "Evaluate claim" in text_in:
+            payload = {"verdict": "supported", "explanation": "Verified by source."}
+        else:
+            payload = {
+                "about": "Test post",
+                "content_type": "news",
+                "summary": "Summary",
+                "tags": ["news"],
+                "claims": ["https://example.org/only-url-claim"],
+                "why_saved": "Info",
+                "suggested_collection": None,
+                "propose_new_collection": False,
+                "confidence": 0.9,
+                "signals_mismatch": False,
+                "signals_mismatch_reason": None,
+            }
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}], "usageMetadata": {"totalTokenCount": 50}},
+        )
+
+    def ddgs_ok(query: str, max_results: int, _ex):
+        ddgs_queries.append(query)
+        return [{"title": "Verified Source", "href": "https://example.gov/verified", "body": "Confirmed fact."}]
+
+    _install_ddgs_with_exceptions(monkeypatch, ddgs_ok)
+    settings = Settings(
+        db_path=str(tmp_path / "fc_sanitize.db"),
+        media_cache_dir=str(tmp_path / "media"),
+        debug_output_dir=str(tmp_path / "dbg"),
+        llm_provider="gemini",
+        gemini_api_key="AIzaFakeFcSanitizeKey",
+        embedding_backend="hash",
+    )
+    router = ProviderRouter(
+        settings=settings,
+        db=db,
+        gemini=GeminiProvider(api_key="AIzaFakeFcSanitizeKey", client=httpx.Client(transport=httpx.MockTransport(gemini_ok))),
+    )
+
+    # 1. URL-only claim, handle-only claim, private-note-only claim, all excluded (0 searches, NEVER 'checked' or 'completed')
+    post_url_only = {"id": "p-url-only", "caption": "Link post"}
+    res_url, st_url = run_fact_check_pass(router, post_url_only, ["https://example.org/secret-report"])
+    assert st_url == "skipped_unusable_query" and res_url == []
+
+    res_handle, st_handle = run_fact_check_pass(router, post_url_only, ["@alice @bob"])
+    assert st_handle == "skipped_unusable_query" and res_handle == []
+
+    post_priv_note = {"id": "p-priv-note", "caption": "Public", "user_note": "MY_PRIVATE_NOTE_ONLY_CLAIM"}
+    res_note, st_note = run_fact_check_pass(router, post_priv_note, ["MY_PRIVATE_NOTE_ONLY_CLAIM"])
+    assert st_note == "skipped_privacy_restricted" and res_note == []
+
+    res_all_excl, st_all_excl = run_fact_check_pass(
+        router,
+        post_priv_note,
+        ["https://example.org/a", "@someone", "MY_PRIVATE_NOTE_ONLY_CLAIM"],
+    )
+    assert st_all_excl == "skipped_privacy_restricted" and res_all_excl == []
+    assert ddgs_queries == [] and llm_calls == 0
+
+    # 2. Mixed eligible + excluded/unusable claims -> partially_checked with ONLY eligible claim evaluated
+    res_mix, st_mix = run_fact_check_pass(
+        router,
+        post_priv_note,
+        ["https://example.org/only", "MY_PRIVATE_NOTE_ONLY_CLAIM", "Global wind power rose 22 percent in 2025."],
+    )
+    assert st_mix == "partially_checked"
+    assert len(res_mix) == 1 and res_mix[0]["verdict"] == "supported"
+    assert len(ddgs_queries) == 1 and "Global wind power" in ddgs_queries[0]
+
+    # 3. End-to-end pipeline with historical v3 false-completion URL-only checkpoint -> invalidated & fixed!
+    p_e2e, _ = db.upsert_captured_post(
+        PostCaptureRequest(url="https://www.instagram.com/p/E2E_URL_CLAIM/", caption="See link in bio")
+    )
+    db.upsert_stage_checkpoint(
+        post_id=p_e2e["id"],
+        stage_key="factcheck",
+        input_fingerprint="legacy",
+        config_fingerprint="legacy",
+        algorithm_version="3",
+        status="completed",
+        output={"results": [], "status": "checked"},
+    )
+    ddgs_before = len(ddgs_queries)
+    out1 = run_post_analysis(db, settings, router, p_e2e["id"])
+    assert len(ddgs_queries) == ddgs_before  # 0 outbound searches!
+    assert out1["fact_check_status"] == "skipped_unusable_query"
+    fc_cp = db.get_stage_checkpoints(p_e2e["id"])["factcheck"]
+    assert fc_cp["status"] == "skipped"
+    assert fc_cp["algorithm_version"] == STAGE_ALGORITHM_VERSIONS["factcheck"] == "4"
+
+    # Re-run with unchanged policy reuses skipped checkpoint without retrying
+    llm_before_reuse = llm_calls
+    out2 = run_post_analysis(db, settings, router, p_e2e["id"])
+    assert out2["fact_check_status"] == "skipped_unusable_query"
+    assert llm_calls == llm_before_reuse
+
+    # 4. Privacy policy change recovery: #private skips, removing #private invalidates skipped checkpoint and checks cleanly!
+    p_rec, _ = db.upsert_captured_post(
+        PostCaptureRequest(
+            url="https://www.instagram.com/p/PRIV_TO_PUB/",
+            caption="National solar output rose 35 percent in 2025.",
+            hashtags=["private"],
+        )
+    )
+    r_locked = run_post_analysis(db, settings, router, p_rec["id"])
+    assert r_locked["fact_check_status"] == "skipped_privacy_restricted"
+    ddgs_locked = len(ddgs_queries)
+
+    # Repeated run while still private does NOT call external services
+    run_post_analysis(db, settings, router, p_rec["id"])
+    assert len(ddgs_queries) == ddgs_locked
+
+    # Now user removes #private -> privacy fingerprint changes -> fact-check runs cleanly using valid mock claim
+    db.update_post_fields(p_rec["id"], {"hashtags": ["energy"]})
+    # Override reconcile stub to extract checkable claim from caption on public post
+    calls_before_pub = len(ddgs_queries)
+    res_pub, st_pub = run_fact_check_pass(
+        router,
+        db.get_post(p_rec["id"]),
+        ["National solar output rose 35 percent in 2025."],
+    )
+    assert st_pub == "checked" and len(res_pub) == 1
+    assert len(ddgs_queries) == calls_before_pub + 1
+

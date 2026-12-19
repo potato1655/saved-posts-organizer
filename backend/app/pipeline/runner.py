@@ -26,11 +26,13 @@ from app.pipeline.checkpoints import (
 )
 from app.pipeline.collections import choose_collection
 from app.pipeline.embeddings import find_similar_posts, update_post_embedding
-from app.pipeline.factcheck import run_fact_check_pass
+from app.pipeline.factcheck import evaluate_fact_check_pass, run_fact_check_pass
 from app.privacy import (
+    classify_post_privacy,
     is_media_cloud_restricted,
     prepare_reconciliation_inputs,
     resolve_outbound_privacy_policy,
+    resolve_target_is_external_cloud,
 )
 from app.pipeline.media import (
     MediaExtractionResult,
@@ -839,11 +841,23 @@ def _run_pipeline_stages(
     ensure_analysis_dispatch_allowed(db, settings, operation="vision")
     tracker.start_stage("vision", "Describing visual content...")
     privacy_policy = resolve_outbound_privacy_policy(settings)
-    privacy_fp = privacy_policy.fingerprint()
+    post_privacy = classify_post_privacy(post, settings=settings, policy=privacy_policy)
+    target_is_external_cloud = resolve_target_is_external_cloud(settings)
+    privacy_fp = {
+        "policy": privacy_policy.fingerprint(),
+        "post": post_privacy.fingerprint(),
+        "target_is_external_cloud": target_is_external_cloud,
+    }
     media_cloud_restricted = is_media_cloud_restricted(post, settings=settings, policy=privacy_policy)
-    if media_cloud_restricted and media_res.image_paths and "visual_analysis" not in unavail_set:
+    prior_cached_visuals = list((checkpoints.get("vision") or {}).get("output", {}).get("visual_descriptions") or [])
+    if media_cloud_restricted and media_res.image_paths and "visual_privacy_restricted" not in unavail_set:
         media_res.unavailable_layers.append("visual_privacy_restricted")
         unavail_set.add("visual_privacy_restricted")
+    if post_privacy.private_post_restricted and target_is_external_cloud:
+        for layer_name in ("cloud_privacy_restricted", "reconciliation_privacy_restricted", "factcheck_privacy_restricted"):
+            if layer_name not in unavail_set:
+                media_res.unavailable_layers.append(layer_name)
+                unavail_set.add(layer_name)
 
     vis_provider, vis_model = active_llm_descriptor(settings, modality="vision")
     vis_in_fp = fingerprint_data(
@@ -870,25 +884,28 @@ def _run_pipeline_stages(
         post_dir=post_dir,
         force_reanalysis=force_full_reanalysis,
     )
-    if vis_cp is not None:
-        visual_descriptions = list(vis_cp["output"].get("visual_descriptions") or [])
-        vis_reused_note = " (reused checkpoint)"
-    elif media_cloud_restricted:
+    if media_cloud_restricted:
         visual_descriptions = []
         vis_status = "skipped"
-        db.upsert_stage_checkpoint(
-            post_id=post_id,
-            stage_key="vision",
-            input_fingerprint=vis_in_fp,
-            config_fingerprint=vis_cfg_fp,
-            algorithm_version=STAGE_ALGORITHM_VERSIONS["vision"],
-            status=vis_status,
-            output={"visual_descriptions": [], "privacy_restricted": True},
-            provider=vis_provider,
-            model=vis_model,
-            job_lease=job_lease,
-        )
-        vis_reused_note = ""
+        if vis_cp is None:
+            db.upsert_stage_checkpoint(
+                post_id=post_id,
+                stage_key="vision",
+                input_fingerprint=vis_in_fp,
+                config_fingerprint=vis_cfg_fp,
+                algorithm_version=STAGE_ALGORITHM_VERSIONS["vision"],
+                status=vis_status,
+                output={"visual_descriptions": [], "privacy_restricted": True},
+                provider=vis_provider,
+                model=vis_model,
+                job_lease=job_lease,
+            )
+            vis_reused_note = ""
+        else:
+            vis_reused_note = " (reused checkpoint)"
+    elif vis_cp is not None:
+        visual_descriptions = list(vis_cp["output"].get("visual_descriptions") or [])
+        vis_reused_note = " (reused checkpoint)"
     else:
         visual_descriptions = describe_visuals(
             router,
@@ -954,6 +971,7 @@ def _run_pipeline_stages(
         existing_collections=existing_collections,
         similar_posts=similar_posts,
         policy=privacy_policy,
+        settings=settings,
     )
     rec_in_fp = fingerprint_data(rec_outbound_payload)
     rec_cfg_fp = fingerprint_data(
@@ -972,6 +990,7 @@ def _run_pipeline_stages(
         post_dir=post_dir,
         force_reanalysis=force_full_reanalysis,
     )
+    reconcile_withheld_private = bool(post_privacy.private_post_restricted and target_is_external_cloud)
     if rec_cp is not None:
         ro = rec_cp["output"]
         reconciled = ReconciledAnalysis(
@@ -988,6 +1007,46 @@ def _run_pipeline_stages(
             raw_json=dict(ro.get("raw_json") or {}),
         )
         rec_reused_note = " (reused checkpoint)"
+    elif reconcile_withheld_private:
+        reconciled = ReconciledAnalysis(
+            about="Private post withheld from external cloud AI.",
+            content_type="general",
+            summary="Private post preserved locally; external cloud analysis was withheld by privacy policy.",
+            tags=[],
+            claims=[],
+            why_saved="Private post preserved locally.",
+            suggested_collection=None,
+            propose_new_collection=False,
+            confidence=0.0,
+            signals_mismatch=False,
+            signals_mismatch_reason=None,
+            raw_json={"privacy_restricted": True, "reason": "private_post_restricted"},
+        )
+        db.upsert_stage_checkpoint(
+            post_id=post_id,
+            stage_key="reconcile",
+            input_fingerprint=rec_in_fp,
+            config_fingerprint=rec_cfg_fp,
+            algorithm_version=STAGE_ALGORITHM_VERSIONS["reconcile"],
+            status="skipped",
+            output={
+                "about": reconciled.about,
+                "content_type": reconciled.content_type,
+                "summary": reconciled.summary,
+                "tags": reconciled.tags,
+                "claims": reconciled.claims,
+                "why_saved": reconciled.why_saved,
+                "suggested_collection": reconciled.suggested_collection,
+                "confidence": reconciled.confidence,
+                "signals_mismatch": reconciled.signals_mismatch,
+                "signals_mismatch_reason": reconciled.signals_mismatch_reason,
+                "raw_json": reconciled.raw_json,
+            },
+            provider="local_privacy_guard",
+            model="withheld",
+            job_lease=job_lease,
+        )
+        rec_reused_note = ""
     else:
         reconciled = reconcile_post_signals(
             router,
@@ -1027,14 +1086,21 @@ def _run_pipeline_stages(
         )
         rec_reused_note = ""
 
-    tracker.finish_stage(
-        "reconcile",
-        "completed",
-        f"Type '{reconciled.content_type}', confidence {reconciled.confidence:.2f}"
-        + (" (needs review)" if reconciled.confidence < settings.confidence_threshold else "")
-        + (" [signals mismatch]" if reconciled.signals_mismatch else "")
-        + rec_reused_note,
-    )
+    if reconcile_withheld_private:
+        tracker.finish_stage(
+            "reconcile",
+            "skipped",
+            f"Private post withheld from external cloud AI (kept locally; review needed).{rec_reused_note}",
+        )
+    else:
+        tracker.finish_stage(
+            "reconcile",
+            "completed",
+            f"Type '{reconciled.content_type}', confidence {reconciled.confidence:.2f}"
+            + (" (needs review)" if reconciled.confidence < settings.confidence_threshold else "")
+            + (" [signals mismatch]" if reconciled.signals_mismatch else "")
+            + rec_reused_note,
+        )
 
     # 8. Collection suggestion refinement (checkpointed, local deterministic personalization)
     tracker.start_stage("collection", "Evaluating collection recommendation...")
@@ -1130,10 +1196,28 @@ def _run_pipeline_stages(
         if not summary_text.startswith(notice):
             summary_text = f"{notice} {summary_text}".strip()
 
-    # 9. Separate fact-check pass (checkpointed when claims/config unchanged & not error)
+    # 9. Separate fact-check pass (checkpointed cleanly; incomplete evaluations never marked completed)
     tracker.start_stage("factcheck", "Checking extracted factual claims...")
     fc_provider, fc_model = active_llm_descriptor(settings, modality="text")
-    fc_in_fp = fingerprint_data({"claims": reconciled.claims})
+    restricted_ev_texts: list[str] = []
+    if post_privacy.derived_media_evidence_restricted or media_cloud_restricted:
+        restricted_ev_texts = [
+            x
+            for x in [
+                ocr_res.combined_text,
+                audio_res.transcript,
+                *list(post.get("visual_descriptions") or []),
+                *prior_cached_visuals,
+            ]
+            if str(x or "").strip()
+        ]
+    fc_in_fp = fingerprint_data(
+        {
+            "claims": reconciled.claims,
+            "restricted_evidence_fp": fingerprint_data(restricted_ev_texts) if restricted_ev_texts else "",
+            "private_post_restricted": post_privacy.private_post_restricted,
+        }
+    )
     fc_cfg_fp = fingerprint_data(
         {
             "local_only_mode": settings.local_only_mode,
@@ -1158,35 +1242,73 @@ def _run_pipeline_stages(
         fact_check_status = str(fc_cp["output"].get("status") or "not_applicable")
         fc_reused_note = " (reused checkpoint)"
     else:
-        if reconciled.claims:
+        fc_has_failures = False
+        if post_privacy.private_post_restricted:
+            fact_check_results, fact_check_status, fc_has_failures = [], "skipped_privacy_restricted", False
+        elif reconciled.claims:
             _assert_lease_if_bound(db, job_lease, post_id)
             ensure_analysis_dispatch_allowed(db, settings, operation="factcheck")
             if fact_checker_fn is not None:
                 fact_check_results, fact_check_status = fact_checker_fn(post, reconciled.claims)
+                fc_has_failures = fact_check_status in ("failed", "error", "unavailable", "deferred", "partially_checked")
             else:
-                fact_check_results, fact_check_status = run_fact_check_pass(
+                fact_check_results, fact_check_status, fc_has_failures = evaluate_fact_check_pass(
                     router,
                     post,
                     reconciled.claims,
                     local_only_mode=settings.local_only_mode,
+                    settings=settings,
+                    restricted_evidence_texts=restricted_ev_texts,
                 )
-        # Never persist unsuccessful/incomplete fact-checks as completed checkpoints
-        if fact_check_status in ("checked", "not_applicable", "skipped_local_only"):
-            cp_status = "skipped" if fact_check_status in ("not_applicable", "skipped_local_only") else "completed"
+
+        if fact_check_status == "checked":
             db.upsert_stage_checkpoint(
                 post_id=post_id,
                 stage_key="factcheck",
                 input_fingerprint=fc_in_fp,
                 config_fingerprint=fc_cfg_fp,
                 algorithm_version=STAGE_ALGORITHM_VERSIONS["factcheck"],
-                status=cp_status,
+                status="completed",
                 output={"results": fact_check_results, "status": fact_check_status},
                 provider=fc_provider if reconciled.claims else None,
                 model=fc_model if reconciled.claims else None,
                 job_lease=job_lease,
             )
+        elif fact_check_status in ("not_applicable", "skipped_local_only", "skipped_privacy_restricted", "skipped_unusable_query"):
+            db.upsert_stage_checkpoint(
+                post_id=post_id,
+                stage_key="factcheck",
+                input_fingerprint=fc_in_fp,
+                config_fingerprint=fc_cfg_fp,
+                algorithm_version=STAGE_ALGORITHM_VERSIONS["factcheck"],
+                status="skipped",
+                output={"results": fact_check_results, "status": fact_check_status},
+                provider=None,
+                model=None,
+                job_lease=job_lease,
+            )
+            if fact_check_status == "skipped_unusable_query" and not post_privacy.private_post_restricted:
+                prior_fc = (post.get("previous_analysis") or {})
+                prev_results = prior_fc.get("fact_check_results") or post.get("fact_check_results") or []
+                prev_status = prior_fc.get("fact_check_status") or post.get("fact_check_status")
+                if prev_status == "checked" and prev_results and not fact_check_results:
+                    fact_check_results = prev_results
+        elif fact_check_status == "partially_checked" and not fc_has_failures:
+            # Permanent partial evaluation (e.g. mixed valid claims + permanently excluded/unusable claims, 0 search/LLM failures)
+            db.upsert_stage_checkpoint(
+                post_id=post_id,
+                stage_key="factcheck",
+                input_fingerprint=fc_in_fp,
+                config_fingerprint=fc_cfg_fp,
+                algorithm_version=STAGE_ALGORITHM_VERSIONS["factcheck"],
+                status="partial",
+                output={"results": fact_check_results, "status": fact_check_status},
+                provider=fc_provider,
+                model=fc_model,
+                job_lease=job_lease,
+            )
         elif fact_check_status in ("failed", "error", "unavailable", "deferred", "partially_checked"):
-            # Remove stale/incompatible checkpoint so unsuccessful evaluations are never reused,
+            # Remove stale/incompatible checkpoint so transient unsuccessful evaluations are retried,
             # while preserving prior valid fact-check evidence on failed refresh.
             db.delete_stage_checkpoints(post_id, ["factcheck"])
             if fact_check_status in ("failed", "error", "unavailable", "deferred"):
@@ -1196,14 +1318,18 @@ def _run_pipeline_stages(
                 if prev_status == "checked" and prev_results and not fact_check_results:
                     fact_check_results = prev_results
 
-    if not reconciled.claims:
+    if post_privacy.private_post_restricted or fact_check_status == "skipped_privacy_restricted":
+        tracker.finish_stage("factcheck", "skipped", f"Fact-check withheld by privacy policy.{fc_reused_note}")
+    elif not reconciled.claims:
         tracker.finish_stage("factcheck", "skipped", f"No factual claims were extracted.{fc_reused_note}")
     elif fact_check_status == "skipped_local_only":
         tracker.finish_stage("factcheck", "skipped", f"Fact-check skipped because LOCAL_ONLY_MODE is enabled.{fc_reused_note}")
+    elif fact_check_status == "skipped_unusable_query":
+        tracker.finish_stage("factcheck", "skipped", f"No evaluable search queries remained after sanitization.{fc_reused_note}")
     elif fact_check_status == "not_applicable":
         tracker.finish_stage("factcheck", "skipped", f"Extracted statements were opinions, not checkable claims.{fc_reused_note}")
     elif fact_check_status == "partially_checked":
-        tracker.finish_stage("factcheck", "partial", f"Partially checked {len(fact_check_results)} claim(s); one or more failed.")
+        tracker.finish_stage("factcheck", "partial", f"Partially checked {len(fact_check_results)} claim(s); one or more excluded or failed.")
     elif fact_check_status in ("unavailable", "deferred"):
         tracker.finish_stage("factcheck", "unavailable", "Fact-check unavailable or deferred.")
     elif fact_check_status in ("failed", "error"):
