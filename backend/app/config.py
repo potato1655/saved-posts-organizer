@@ -53,13 +53,30 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.8-flash"
+    # Optional user-entered Google AI Studio ceilings for observability (never invented automatically)
+    gemini_rpm_limit: int | None = None
+    gemini_tpm_limit: int | None = None
+    gemini_rpd_limit: int | None = None
+
+    @field_validator("gemini_rpm_limit", "gemini_tpm_limit", "gemini_rpd_limit", mode="before")
+    @classmethod
+    def _empty_limit_to_none(cls, value: object) -> int | None:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return int(value)  # type: ignore[arg-type]
 
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5vl:7b"
     ollama_text_model: str = "qwen2.5:7b"
+    ollama_fallback_enabled: bool = False
 
-    # auto | gemini | ollama | mock
-    llm_provider: str = "auto"
+    # gemini (default) | auto | ollama | mock
+    llm_provider: str = "gemini"
+
+    @property
+    def ollama_enabled(self) -> bool:
+        mode = self.llm_provider.lower().strip()
+        return mode == "ollama" or (mode == "auto" and self.ollama_fallback_enabled)
 
     confidence_threshold: float = 0.55
     max_similar_posts: int = 5

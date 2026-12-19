@@ -12,7 +12,7 @@ from app.db import Database
 from app.logging_setup import get_stage_logger, setup_logging
 from app.providers.router import ProviderRouter
 from app.queue import QueueWorker
-from app.routes import collections, debug, health, posts, stats
+from app.routes import collections, dashboard, debug, health, posts, stats
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -70,6 +70,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     auth_deps = [Depends(require_api_token)]
     app.include_router(health.router)
+    app.include_router(dashboard.ui_router)
+    app.include_router(dashboard.api_router)
     app.include_router(posts.router, dependencies=auth_deps)
     app.include_router(collections.router, dependencies=auth_deps)
     app.include_router(stats.router, dependencies=auth_deps)

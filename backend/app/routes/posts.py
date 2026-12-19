@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 from urllib.parse import urlsplit
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 from app.budget import get_budget_status
-from app.db import utc_now_iso
+from app.containment import evaluate_analysis_dispatch
+from app.db import AnalysisOwnershipConflictError, utc_now_iso
 from app.logging_setup import get_stage_logger
 from app.models import (
     ConfirmMoveRequest,
@@ -15,6 +17,7 @@ from app.models import (
     PostResponse,
     PostUpdateRequest,
 )
+from app.pipeline.progress import build_initial_progress
 
 router = APIRouter(prefix="/posts", tags=["posts"])
 
@@ -58,7 +61,16 @@ def _to_post_response(post: dict[str, Any]) -> PostResponse:
         moved_at=post.get("moved_at"),
         status=post.get("status", "pending_analysis"),
         last_error=post.get("last_error"),
+        reanalysis_in_progress=bool(post.get("reanalysis_in_progress", False)),
+        reanalysis_last_error=post.get("reanalysis_last_error"),
+        previous_analysis=post.get("previous_analysis"),
+        edit_revision=int(post.get("edit_revision", 0) or 0),
+        evidence_revision=int(post.get("evidence_revision", 1) or 1),
+        analysis_evidence_revision=int(post.get("analysis_evidence_revision", 0) or 0),
+        analysis_stale=bool(post.get("analysis_stale", False)),
+        evidence_changed=bool(post.get("evidence_changed", False)),
         unavailable_layers=post.get("unavailable_layers", []),
+        analysis_progress=post.get("analysis_progress"),
         created_at=post["created_at"],
         updated_at=post["updated_at"],
         analyzed_at=post.get("analyzed_at"),
@@ -114,10 +126,13 @@ def capture_post(payload: PostCaptureRequest, request: Request) -> PostResponse:
 
     if is_new or post["status"] in ("pending_analysis", "failed"):
         db.enqueue_job(post["id"], job_type="full_analysis", max_attempts=settings.queue_max_retries)
+    elif post.get("evidence_changed"):
+        db.enqueue_job(post["id"], job_type="reanalyze", max_attempts=settings.queue_max_retries)
     elif payload.caption and not post.get("ai_summary"):
         db.enqueue_job(post["id"], job_type="full_analysis", max_attempts=settings.queue_max_retries)
 
     refreshed = db.get_post(post["id"]) or post
+    refreshed["evidence_changed"] = bool(post.get("evidence_changed", False))
     return _to_post_response(refreshed)
 
 
@@ -183,7 +198,7 @@ def update_post(post_id: str, payload: PostUpdateRequest, request: Request) -> P
         if clean_col:
             db.ensure_collection(clean_col, is_existing_instagram=False)
 
-    updated_post = db.update_post_fields(post_id, updates) or existing
+    updated_post = db.update_post_fields(post_id, updates, increment_edit_revision=bool(updates)) or existing
 
     if updates:
         updated_snapshot = {
@@ -206,23 +221,62 @@ def update_post(post_id: str, payload: PostUpdateRequest, request: Request) -> P
         )
 
     if payload.reanalyze:
-        db.update_post_fields(post_id, {"status": "pending_analysis"})
-        db.enqueue_job(post_id, job_type="reanalyze", max_attempts=settings.queue_max_retries)
+        try:
+            db.enqueue_reanalysis_safely(
+                post_id,
+                job_type="reanalyze",
+                max_attempts=settings.queue_max_retries,
+                progress=build_initial_progress(
+                    captured_at=existing.get("created_at"),
+                    capture_detail="Post queued for re-analysis.",
+                ),
+            )
+        except AnalysisOwnershipConflictError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(exc),
+                    "code": "analysis_in_progress",
+                    "post_id": post_id,
+                    "conflicting_job_id": exc.job_id,
+                },
+            )
 
     refreshed = db.get_post(post_id) or updated_post
     return _to_post_response(refreshed)
 
 
 @router.post("/{post_id}/reanalyze", response_model=PostResponse)
-def reanalyze_post(post_id: str, request: Request) -> PostResponse:
+def reanalyze_post(post_id: str, request: Request, response: Response) -> Any:
     db = request.app.state.db
     settings = request.app.state.settings
     existing = db.get_post(post_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Post not found")
 
-    db.update_post_fields(post_id, {"status": "pending_analysis", "last_error": None})
-    db.enqueue_job(post_id, job_type="reanalyze", max_attempts=settings.queue_max_retries)
+    try:
+        db.enqueue_reanalysis_safely(
+            post_id,
+            job_type="reanalyze",
+            max_attempts=settings.queue_max_retries,
+            progress=build_initial_progress(
+                captured_at=existing.get("created_at"),
+                capture_detail="Post queued for re-analysis.",
+            ),
+        )
+    except AnalysisOwnershipConflictError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "code": "analysis_in_progress",
+                "post_id": post_id,
+                "conflicting_job_id": exc.job_id,
+            },
+        )
+    processing = evaluate_analysis_dispatch(db, settings)
+    response.headers["X-Analysis-Dispatch-State"] = str(processing["state"])
+    response.headers["X-Analysis-Dispatch-Allowed"] = "true" if processing["dispatch_allowed"] else "false"
     refreshed = db.get_post(post_id) or existing
     return _to_post_response(refreshed)
 
@@ -263,6 +317,7 @@ def confirm_move(post_id: str, payload: ConfirmMoveRequest, request: Request) ->
             "move_confirmed": True,
             "moved_at": now,
         },
+        increment_edit_revision=True,
     )
     db.record_usage("extension", "confirm-move", tokens_used=0, requests_count=1, action_type="move_post", post_id=post_id)
 

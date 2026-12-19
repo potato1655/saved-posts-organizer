@@ -52,7 +52,13 @@ def describe_visuals(
             "Include objects, people, actions, visual tone (satire/meme/news clip/tutorial), and any visible context. "
             "Be concise and factual."
         )
-        resp = router.generate(prompt, post_id=post_id, image_paths=batch, expect_json=False)
+        resp = router.generate(
+            prompt,
+            post_id=post_id,
+            operation="vision_description",
+            image_paths=batch,
+            expect_json=False,
+        )
         if resp.text.strip():
             descriptions.append(resp.text.strip())
     log.info("Vision description complete", extra={"images_count": len(image_paths), "batches": len(descriptions)})
@@ -182,6 +188,7 @@ def reconcile_post_signals(
     resp = router.generate(
         prompt,
         post_id=post_id,
+        operation="reconciliation",
         system_prompt=system_prompt,
         expect_json=True,
         temperature=0.1,

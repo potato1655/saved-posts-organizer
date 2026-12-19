@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  backend-and-js:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Run JavaScript syntax checks (extension + dashboard)
+        run: |
+          node --check extension/config/selectors.js
+          node --check extension/content/url_utils.js
+          node --check extension/content/extractor.js
+          node --check extension/content/overlay.js
+          node --check extension/content/mover.js
+          node --check extension/background/service_worker.js
+          node --check extension/popup/popup.js
+          node --check extension/popup/dashboard_handoff.js
+          node --check backend/app/dashboard/render_utils.js
+          node --check backend/app/dashboard/dashboard.js
+
+      - name: Run complete backend, migration, security, and JS behavioral test suite
+        working-directory: backend
+        run: pytest -v

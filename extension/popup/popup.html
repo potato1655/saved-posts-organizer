@@ -36,6 +36,15 @@
       font-weight: 600;
       cursor: pointer;
     }
+    .btn-secondary {
+      margin-top: 8px;
+      background: #1f2937;
+      border: 1px solid #374151;
+    }
+    .btn-secondary:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
     .status {
       margin-top: 10px;
       padding: 8px;
@@ -43,7 +52,22 @@
       background: #0d0f17;
       border: 1px solid #262b3d;
       font-size: 12px;
+      word-break: break-word;
     }
+    .status.is-error {
+      border-color: #7f1d1d;
+      background: #1f1215;
+      color: #fca5a5;
+    }
+    .manual-link {
+      display: block;
+      margin-top: 8px;
+      text-align: center;
+      font-size: 12px;
+      color: #93c5fd;
+      text-decoration: none;
+    }
+    .manual-link:hover { text-decoration: underline; }
   </style>
 </head>
 <body>
@@ -69,8 +93,12 @@
     <label for="showFakePreview" style="margin:0;">Show preview while pending analysis</label>
   </div>
   <button id="saveBtn" type="button">Save Settings</button>
+  <button id="openDashboardBtn" class="btn-secondary" type="button">Open Dashboard</button>
 
   <div class="status" id="statusBox">Checking backend...</div>
+  <a id="manualDashboardLink" class="manual-link" target="_blank" rel="noopener noreferrer" hidden>
+    Open Dashboard Manually
+  </a>
   <script src="popup.js"></script>
 </body>
 </html>

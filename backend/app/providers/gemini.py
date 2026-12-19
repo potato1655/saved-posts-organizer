@@ -81,23 +81,12 @@ class GeminiProvider(LLMProvider):
                     resp = client.post(endpoint, headers=headers, json=body)
         except httpx.HTTPError as exc:
             safe_msg = sanitize_error_message(f"Gemini HTTP connection error: {exc}", [self.api_key])
-            raise ProviderUnavailableError(safe_msg) from exc
-
-        if resp.status_code == 429:
-            retry_after = float(resp.headers.get("Retry-After", "30") or 30)
-            safe_body = sanitize_error_message(resp.text[:300], [self.api_key])
-            raise RateLimitError(f"Gemini rate limited (429): {safe_body}", retry_after=retry_after)
-
-        if resp.status_code in (403, 503):
-            safe_body = sanitize_error_message(resp.text[:300], [self.api_key])
-            lower = safe_body.lower()
-            if "quota" in lower or "rate" in lower or "resource_exhausted" in lower:
-                raise RateLimitError(f"Gemini quota/capacity error ({resp.status_code}): {safe_body}")
-            raise ProviderUnavailableError(f"Gemini unavailable ({resp.status_code}): {safe_body}")
+            raise ProviderUnavailableError(
+                safe_msg, error_category="timeout_or_network"
+            ) from exc
 
         if resp.status_code >= 400:
-            safe_body = sanitize_error_message(resp.text[:300], [self.api_key])
-            raise ProviderError(f"Gemini error ({resp.status_code}): {safe_body}")
+            self._raise_for_gemini_error(resp)
 
         data = resp.json()
         candidates = data.get("candidates") or []
@@ -117,4 +106,144 @@ class GeminiProvider(LLMProvider):
             tokens_used=tokens,
             parsed_json=parsed,
             raw=data,
+        )
+
+    @staticmethod
+    def _parse_retry_delay_seconds(raw_delay: Any) -> float | None:
+        if raw_delay is None:
+            return None
+        if isinstance(raw_delay, (int, float)):
+            return max(0.0, float(raw_delay))
+        text = str(raw_delay).strip()
+        if not text:
+            return None
+        import re
+
+        m_ms = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)ms", text, re.IGNORECASE)
+        if m_ms:
+            return max(0.001, float(m_ms.group(1)) / 1000.0)
+        m_hms = re.fullmatch(r"(?:([0-9]+)h)?(?:([0-9]+)m)?(?:([0-9]+(?:\.[0-9]+)?)s)?", text, re.IGNORECASE)
+        if m_hms and any(m_hms.groups()):
+            hours = float(m_hms.group(1) or 0)
+            minutes = float(m_hms.group(2) or 0)
+            secs = float(m_hms.group(3) or 0)
+            return max(0.0, hours * 3600.0 + minutes * 60.0 + secs)
+        try:
+            return max(0.0, float(text))
+        except ValueError:
+            return None
+
+    def _raise_for_gemini_error(self, resp: httpx.Response) -> None:
+        safe_body = sanitize_error_message(resp.text[:300], [self.api_key])
+        err_obj: dict[str, Any] = {}
+        try:
+            parsed_body = resp.json()
+            if isinstance(parsed_body, dict) and isinstance(parsed_body.get("error"), dict):
+                err_obj = parsed_body["error"]
+        except ValueError:
+            err_obj = {}
+
+        rpc_status = str(err_obj.get("status") or "").upper()
+        api_msg = sanitize_error_message(str(err_obj.get("message") or ""), [self.api_key])
+        details = err_obj.get("details") if isinstance(err_obj.get("details"), list) else []
+
+        retry_after: float | None = None
+        raw_header_ra = resp.headers.get("Retry-After")
+        if raw_header_ra:
+            retry_after = self._parse_retry_delay_seconds(raw_header_ra)
+
+        quota_ids: list[str] = []
+        quota_metrics: list[str] = []
+        error_reasons: list[str] = []
+        for detail in details:
+            if not isinstance(detail, dict):
+                continue
+            dtype = str(detail.get("@type") or "")
+            if "RetryInfo" in dtype:
+                parsed_delay = self._parse_retry_delay_seconds(detail.get("retryDelay"))
+                if parsed_delay is not None:
+                    retry_after = parsed_delay
+            elif "QuotaFailure" in dtype:
+                for viol in detail.get("violations") or []:
+                    if isinstance(viol, dict):
+                        if viol.get("quotaId"):
+                            quota_ids.append(str(viol["quotaId"]))
+                        if viol.get("quotaMetric"):
+                            quota_metrics.append(str(viol["quotaMetric"]))
+            elif "ErrorInfo" in dtype:
+                if detail.get("reason"):
+                    error_reasons.append(str(detail["reason"]).upper())
+
+        summary_msg = api_msg or safe_body
+        lower = f"{summary_msg} {' '.join(quota_ids)} {' '.join(quota_metrics)}".lower()
+
+        if (
+            resp.status_code == 401
+            or rpc_status == "UNAUTHENTICATED"
+            or "API_KEY_INVALID" in error_reasons
+            or "api key not valid" in lower
+            or "invalid api key" in lower
+        ):
+            raise ProviderError(
+                f"Gemini authentication failed ({resp.status_code}): {summary_msg[:260]}",
+                status_code=resp.status_code,
+                error_category="auth_error",
+                requires_manual_action=True,
+            )
+
+        if resp.status_code == 429 or rpc_status == "RESOURCE_EXHAUSTED":
+            is_daily = any(
+                "perday" in q.lower() or "per_day" in q.lower() or "rpd" in q.lower() or "daily" in q.lower()
+                for q in [*quota_ids, *quota_metrics]
+            ) or ("per day" in lower or "daily" in lower)
+            is_minute = any("perminute" in q.lower() or "per_minute" in q.lower() for q in [*quota_ids, *quota_metrics])
+            if is_daily:
+                cat = "daily_quota_exhausted"
+                eff_retry = retry_after if retry_after is not None else 3600.0
+            elif is_minute:
+                cat = "rate_limit"
+                eff_retry = retry_after if retry_after is not None else 60.0
+            elif "quota" in lower or quota_ids or quota_metrics:
+                cat = "quota_exhausted"
+                eff_retry = retry_after if retry_after is not None else 300.0
+            else:
+                cat = "rate_limit"
+                eff_retry = retry_after if retry_after is not None else 30.0
+            raise RateLimitError(
+                f"Gemini quota/rate limit ({resp.status_code}, {cat}): {summary_msg[:260]}",
+                retry_after=eff_retry,
+                status_code=resp.status_code,
+                error_category=cat,
+                quota_metric=(quota_ids[0] if quota_ids else (quota_metrics[0] if quota_metrics else None)),
+            )
+
+        if resp.status_code == 403 or rpc_status == "PERMISSION_DENIED":
+            raise ProviderUnavailableError(
+                f"Gemini permission/billing denied ({resp.status_code}): {summary_msg[:260]}",
+                status_code=resp.status_code,
+                error_category="billing_or_permission",
+                requires_manual_action=True,
+            )
+
+        if resp.status_code == 404 or rpc_status == "NOT_FOUND":
+            raise ProviderError(
+                f"Gemini model unavailable ({resp.status_code}): {summary_msg[:260]}",
+                status_code=resp.status_code,
+                error_category="model_invalid",
+                requires_manual_action=True,
+            )
+
+        if resp.status_code == 503 or rpc_status == "UNAVAILABLE":
+            raise ProviderUnavailableError(
+                f"Gemini service overload ({resp.status_code}): {summary_msg[:260]}",
+                status_code=resp.status_code,
+                error_category="service_overload",
+                retry_after=retry_after if retry_after is not None else 60.0,
+            )
+
+        cat = "bad_request" if resp.status_code == 400 else "provider_error"
+        raise ProviderError(
+            f"Gemini error ({resp.status_code}): {summary_msg[:260]}",
+            status_code=resp.status_code,
+            error_category=cat,
         )

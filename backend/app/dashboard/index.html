@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Saved Posts Organizer — Local Dashboard</title>
+  <link rel="stylesheet" href="/dashboard/assets/dashboard.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">SP</div>
+        <div>
+          <h1 class="brand-title">Saved Posts Organizer</h1>
+          <p class="brand-subtitle">Local Analysis &amp; Queue Observatory</p>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Dashboard sections" role="tablist">
+        <button type="button" class="nav-tab is-active" data-view="overview" role="tab" aria-selected="true">Overview</button>
+        <button type="button" class="nav-tab" data-view="posts" role="tab" aria-selected="false">All Posts</button>
+        <button type="button" class="nav-tab" data-view="queue" role="tab" aria-selected="false">Processing Queue</button>
+        <button type="button" class="nav-tab" data-view="inspector" role="tab" aria-selected="false">Post Inspector</button>
+      </nav>
+
+      <div class="topbar-controls">
+        <span id="connection-badge" class="status-pill status-neutral">Connecting…</span>
+        <span id="last-refresh-label" class="muted-meta" title="Last successful refresh">Not synced</span>
+        <button type="button" id="refresh-btn" class="btn btn-secondary">Refresh</button>
+        <button type="button" id="logout-btn" class="btn btn-ghost" hidden>Log Out</button>
+      </div>
+    </header>
+
+    <div id="offline-banner" class="banner banner-danger" role="alert" hidden>
+      <strong>Backend Disconnected:</strong>
+      <span id="offline-banner-text">Cannot reach local FastAPI backend at 127.0.0.1. Retrying automatically…</span>
+    </div>
+
+    <main class="main-content">
+      <section id="auth-panel" class="card auth-card" aria-labelledby="auth-heading" hidden>
+        <h2 id="auth-heading">Dashboard Authentication</h2>
+        <p class="muted-text">
+          For passwordless local sign-in via an <code>HttpOnly</code> session cookie, click
+          <strong>Open Dashboard</strong> inside the Chrome extension popup. Or use manual recovery
+          below by entering <code>LOCAL_API_TOKEN</code> (kept only in tab-scoped
+          <code>sessionStorage</code>).
+        </p>
+        <form id="auth-form" class="auth-form">
+          <label for="token-input" class="sr-only">Local API Token</label>
+          <input
+            id="token-input"
+            type="password"
+            class="input"
+            placeholder="Paste LOCAL_API_TOKEN"
+            autocomplete="off"
+            spellcheck="false"
+            required
+          />
+          <button type="submit" class="btn btn-primary">Unlock Dashboard</button>
+        </form>
+        <p id="auth-error" class="form-error" role="alert" hidden></p>
+      </section>
+
+      <div id="dashboard-workspace" hidden>
+        <!-- OVERVIEW VIEW -->
+        <section id="view-overview" class="view-section is-active" aria-label="Overview">
+          <div id="overview-loading" class="loading-bar" hidden>Loading overview metrics…</div>
+
+          <section class="card worker-control-card" aria-label="Analysis Processing Controls">
+            <div class="worker-control-row">
+              <div class="worker-control-status">
+                <span class="kv-key">Processing State</span>
+                <div class="worker-control-headline">
+                  <span id="processing-state-pill" class="status-pill status-neutral">Checking…</span>
+                  <span id="processing-state-detail" class="muted-meta"></span>
+                </div>
+              </div>
+              <div class="worker-control-actions">
+                <button type="button" id="worker-pause-btn" class="btn btn-secondary">Pause Analysis</button>
+                <button type="button" id="worker-resume-btn" class="btn btn-primary" hidden>Resume Analysis</button>
+                <button type="button" id="clear-suspension-btn" class="btn btn-ghost" hidden>Clear Suspension</button>
+              </div>
+            </div>
+          </section>
+
+          <div class="metrics-grid" id="overview-post-cards">
+            <article class="metric-card">
+              <span class="metric-label">Total Captured</span>
+              <strong class="metric-value" data-metric="total">0</strong>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Pending Analysis</span>
+              <strong class="metric-value metric-warn" data-metric="pending_analysis">0</strong>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Currently Analyzing</span>
+              <strong class="metric-value metric-info" data-metric="analyzing">0</strong>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Analyzed</span>
+              <strong class="metric-value metric-ok" data-metric="analyzed">0</strong>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Needs Review</span>
+              <strong class="metric-value metric-amber" data-metric="needs_review">0</strong>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Failed Posts</span>
+              <strong class="metric-value metric-danger" data-metric="failed">0</strong>
+            </article>
+          </div>
+
+          <div class="two-col-grid">
+            <section class="card">
+              <div class="card-header">
+                <h2>Queue &amp; System Health</h2>
+                <span id="system-health-pill" class="status-pill status-neutral">Checking</span>
+              </div>
+              <div class="kv-grid" id="queue-health-grid"></div>
+              <div class="divider"></div>
+              <div class="kv-grid" id="system-runtime-grid"></div>
+            </section>
+
+            <section class="card">
+              <div class="card-header">
+                <h2>Monthly AI Processing Budget</h2>
+                <span id="budget-pill" class="status-pill status-ok">Healthy</span>
+              </div>
+              <div id="budget-alert" class="banner banner-warn" hidden></div>
+              <div class="budget-bars">
+                <div class="progress-block">
+                  <div class="progress-header">
+                    <span>Requests Used</span>
+                    <span id="budget-req-label">0 / 0</span>
+                  </div>
+                  <div class="progress-track" aria-hidden="true">
+                    <div id="budget-req-bar" class="progress-fill" style="width: 0%"></div>
+                  </div>
+                </div>
+                <div class="progress-block">
+                  <div class="progress-header">
+                    <span>Tokens Used</span>
+                    <span id="budget-tok-label">0 / 0</span>
+                  </div>
+                  <div class="progress-track" aria-hidden="true">
+                    <div id="budget-tok-bar" class="progress-fill" style="width: 0%"></div>
+                  </div>
+                </div>
+              </div>
+              <div class="kv-grid compact" id="budget-meta-grid"></div>
+            </section>
+          </div>
+
+          <div class="two-col-grid">
+            <section class="card">
+              <div class="card-header">
+                <h2>AI Provider, Models &amp; Rate Observability</h2>
+                <span id="provider-mode-pill" class="status-pill status-neutral">Mode: auto</span>
+              </div>
+              <div id="cooldown-alert" class="banner banner-warn" hidden></div>
+              <div class="kv-grid" id="provider-config-grid"></div>
+              <div class="divider"></div>
+              <h3 class="sub-heading">User-Configured Provider Limits vs. Observed Usage</h3>
+              <p class="muted-meta section-note" id="provider-limits-note">
+                Locally observed calls/tokens vs. user-entered AI Studio ceilings (unset limits are never invented).
+              </p>
+              <div class="kv-grid" id="provider-limits-grid"></div>
+              <div class="divider"></div>
+              <div class="kv-grid" id="provider-health-grid"></div>
+            </section>
+
+            <section class="card">
+              <div class="card-header">
+                <h2>Provider &amp; Model Usage Breakdown</h2>
+                <span class="muted-meta">Actual &amp; estimated tokens from provider ledger</span>
+              </div>
+              <div id="provider-models-table" class="table-wrap"></div>
+            </section>
+          </div>
+
+          <section class="card">
+            <div class="card-header">
+              <h2>Recent AI Provider &amp; Model Call Events</h2>
+              <span class="muted-meta">Sanitized operational telemetry (no prompts, private content, or secrets stored)</span>
+            </div>
+            <div id="provider-events-table" class="table-wrap"></div>
+          </section>
+
+          <div class="three-col-grid">
+            <section class="card">
+              <div class="card-header">
+                <h2>Recent Captured Posts</h2>
+              </div>
+              <div id="recent-posts-list" class="activity-list"></div>
+            </section>
+
+            <section class="card">
+              <div class="card-header">
+                <h2>Recent Completed Jobs</h2>
+              </div>
+              <div id="recent-jobs-list" class="activity-list"></div>
+            </section>
+
+            <section class="card">
+              <div class="card-header">
+                <h2>Recent Analysis Failures</h2>
+              </div>
+              <div id="recent-failures-list" class="activity-list"></div>
+            </section>
+          </div>
+        </section>
+
+        <!-- ALL POSTS VIEW -->
+        <section id="view-posts" class="view-section" aria-label="All Posts" hidden>
+          <section class="card">
+            <div class="toolbar">
+              <div class="filter-chips" id="posts-status-filters" role="group" aria-label="Filter posts by status">
+                <button type="button" class="chip is-active" data-status="all">All</button>
+                <button type="button" class="chip" data-status="pending_analysis">Pending</button>
+                <button type="button" class="chip" data-status="analyzing">Analyzing</button>
+                <button type="button" class="chip" data-status="analyzed">Analyzed</button>
+                <button type="button" class="chip" data-status="needs_review">Needs Review</button>
+                <button type="button" class="chip" data-status="failed">Failed</button>
+                <button type="button" class="chip" data-status="incomplete_media">Incomplete Media</button>
+              </div>
+              <div class="search-controls">
+                <label for="posts-platform-filter" class="sr-only">Filter by platform</label>
+                <select id="posts-platform-filter" class="input input-select">
+                  <option value="all" selected>All Platforms</option>
+                  <option value="instagram">Instagram</option>
+                </select>
+                <label for="posts-search-input" class="sr-only">Search posts</label>
+                <input
+                  id="posts-search-input"
+                  type="search"
+                  class="input input-search"
+                  placeholder="Search author, caption, tags, collection…"
+                />
+                <label for="posts-page-size" class="sr-only">Page size</label>
+                <select id="posts-page-size" class="input input-select">
+                  <option value="15">15 / page</option>
+                  <option value="25" selected>25 / page</option>
+                  <option value="50">50 / page</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="posts-loading" class="loading-bar" hidden>Loading posts…</div>
+            <div id="posts-container" class="table-wrap"></div>
+
+            <div class="pagination-bar" id="posts-pagination">
+              <button type="button" id="posts-prev-btn" class="btn btn-secondary">Previous</button>
+              <span id="posts-page-info" class="muted-meta">Page 1 of 1</span>
+              <button type="button" id="posts-next-btn" class="btn btn-secondary">Next</button>
+            </div>
+          </section>
+        </section>
+
+        <!-- QUEUE VIEW -->
+        <section id="view-queue" class="view-section" aria-label="Processing Queue" hidden>
+          <section class="card">
+            <div class="toolbar">
+              <div class="filter-chips" id="queue-status-filters" role="group" aria-label="Filter jobs by status">
+                <button type="button" class="chip is-active" data-status="all">All Jobs</button>
+                <button type="button" class="chip" data-status="queued">Queued</button>
+                <button type="button" class="chip" data-status="running">Running</button>
+                <button type="button" class="chip" data-status="retry_wait">Retry Waiting</button>
+                <button type="button" class="chip" data-status="completed">Completed</button>
+                <button type="button" class="chip" data-status="failed">Permanently Failed</button>
+              </div>
+              <div class="queue-counts-strip" id="queue-counts-strip"></div>
+            </div>
+
+            <div id="queue-loading" class="loading-bar" hidden>Loading queue telemetry…</div>
+            <div id="queue-container" class="table-wrap"></div>
+
+            <div class="pagination-bar" id="queue-pagination">
+              <button type="button" id="queue-prev-btn" class="btn btn-secondary">Previous</button>
+              <span id="queue-page-info" class="muted-meta">Page 1 of 1</span>
+              <button type="button" id="queue-next-btn" class="btn btn-secondary">Next</button>
+            </div>
+          </section>
+        </section>
+
+        <!-- INSPECTOR VIEW -->
+        <section id="view-inspector" class="view-section" aria-label="Post Inspector" hidden>
+          <div id="inspector-empty" class="card">
+            <div class="empty-state">
+              <p class="empty-title">No post selected</p>
+              <p class="empty-detail">
+                Choose any post from Overview, All Posts, or Processing Queue to inspect its persisted
+                10-stage pipeline map, metadata, signals reconciliation, notes, and fact-checks.
+              </p>
+              <button type="button" id="inspector-browse-btn" class="btn btn-primary">Browse All Posts</button>
+            </div>
+          </div>
+
+          <div id="inspector-content" hidden>
+            <section class="card inspector-hero">
+              <div class="inspector-hero-left">
+                <button type="button" id="inspector-back-btn" class="btn btn-ghost">← Back to All Posts</button>
+                <div class="inspector-title-group">
+                  <div class="inspector-badges" id="inspector-badges"></div>
+                  <h2 id="inspector-title">Post Inspector</h2>
+                  <p id="inspector-subtitle" class="muted-meta"></p>
+                </div>
+              </div>
+              <div class="inspector-actions">
+                <span id="inspector-source-link-slot"></span>
+                <button type="button" id="inspector-reanalyze-btn" class="btn btn-primary">
+                  Re-analyze Post
+                </button>
+              </div>
+            </section>
+
+            <div id="inspector-warning-slot"></div>
+
+            <section class="card pipeline-card">
+              <div class="card-header">
+                <h2>Persisted Analysis Pipeline Map</h2>
+                <span class="muted-meta">Stage execution telemetry &amp; persistent reusable checkpoints</span>
+              </div>
+              <div id="inspector-pipeline-map"></div>
+              <div id="inspector-checkpoints-strip" class="checkpoints-strip"></div>
+            </section>
+
+            <div class="two-col-grid">
+              <section class="card">
+                <div class="card-header">
+                  <h2>Original Capture &amp; Media Availability</h2>
+                </div>
+                <div id="inspector-capture-panel" class="inspector-stack"></div>
+              </section>
+
+              <section class="card">
+                <div class="card-header">
+                  <h2>AI Understanding &amp; Reconciliation</h2>
+                </div>
+                <div id="inspector-ai-panel" class="inspector-stack"></div>
+              </section>
+            </div>
+
+            <div class="two-col-grid">
+              <section class="card">
+                <div class="card-header">
+                  <h2>Independent Fact-Checking</h2>
+                </div>
+                <div id="inspector-factcheck-panel" class="inspector-stack"></div>
+              </section>
+
+              <section class="card">
+                <div class="card-header">
+                  <h2>Personal Notes &amp; Correction History</h2>
+                </div>
+                <div id="inspector-notes-panel" class="inspector-stack"></div>
+              </section>
+            </div>
+
+            <section class="card">
+              <div class="card-header">
+                <h2>Provider &amp; Model Calls for This Post</h2>
+                <span class="muted-meta">Operation, actual/estimated tokens, latency, and fallback status</span>
+              </div>
+              <div id="inspector-provider-events" class="table-wrap"></div>
+            </section>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="/dashboard/assets/render_utils.js"></script>
+  <script src="/dashboard/assets/dashboard.js"></script>
+</body>
+</html>

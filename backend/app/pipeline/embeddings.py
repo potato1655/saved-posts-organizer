@@ -138,10 +138,11 @@ def update_post_embedding(
     post: dict[str, Any],
     *,
     embed_fn: Callable[[str], list[float]] | None = None,
+    job_lease: Any = None,
 ) -> list[float]:
     text = post_to_embedding_text(post)
     vec = compute_embedding(text, settings, embed_fn=embed_fn)
-    db.update_post_fields(post["id"], {"embedding": vec})
+    db.update_post_fields(post["id"], {"embedding": vec}, job_lease=job_lease)
     sync_post_to_sqlite_vec(db, post["id"], vec)
     return vec
 
