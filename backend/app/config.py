@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     gemini_rpm_limit: int | None = None
     gemini_tpm_limit: int | None = None
     gemini_rpd_limit: int | None = None
+    gemini_quota_reset_timezone: str = "America/Los_Angeles"
+    gemini_model_catalog_json: str = ""
+    gemini_allow_paid_models: bool = False
+    quota_reservation_ttl_seconds: float = 120.0
 
     @field_validator("gemini_rpm_limit", "gemini_tpm_limit", "gemini_rpd_limit", mode="before")
     @classmethod

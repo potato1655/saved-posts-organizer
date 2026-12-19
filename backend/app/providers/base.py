@@ -17,10 +17,10 @@ def sanitize_error_message(message: str, secrets: Iterable[str] = ()) -> str:
         s = (secret or "").strip()
         if len(s) >= 4:
             cleaned = cleaned.replace(s, "[REDACTED]")
-    cleaned = re.sub(r"([?&]key=)[^&\s'\"\\]+", r"\1[REDACTED]", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"([?&]|\b)(?:key=)[^&\s'\"\\]+", lambda m: m.group(0).split("=", 1)[0] + "=[REDACTED]", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"(x-goog-api-key\s*[:=]\s*)\S+", r"\1[REDACTED]", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"AIza[0-9A-Za-z_-]{16,}", "[REDACTED]", cleaned)
+    cleaned = re.sub(r"AIza[0-9A-Za-z_-]{12,}", "[REDACTED]", cleaned)
     return cleaned
 
 
