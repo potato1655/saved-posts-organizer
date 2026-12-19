@@ -27,6 +27,11 @@ from app.pipeline.checkpoints import (
 from app.pipeline.collections import choose_collection
 from app.pipeline.embeddings import find_similar_posts, update_post_embedding
 from app.pipeline.factcheck import run_fact_check_pass
+from app.privacy import (
+    is_media_cloud_restricted,
+    prepare_reconciliation_inputs,
+    resolve_outbound_privacy_policy,
+)
 from app.pipeline.media import (
     MediaExtractionResult,
     _safe_post_cache_dir,
@@ -833,12 +838,20 @@ def _run_pipeline_stages(
     _assert_lease_if_bound(db, job_lease, post_id)
     ensure_analysis_dispatch_allowed(db, settings, operation="vision")
     tracker.start_stage("vision", "Describing visual content...")
+    privacy_policy = resolve_outbound_privacy_policy(settings)
+    privacy_fp = privacy_policy.fingerprint()
+    media_cloud_restricted = is_media_cloud_restricted(post, settings=settings, policy=privacy_policy)
+    if media_cloud_restricted and media_res.image_paths and "visual_analysis" not in unavail_set:
+        media_res.unavailable_layers.append("visual_privacy_restricted")
+        unavail_set.add("visual_privacy_restricted")
+
     vis_provider, vis_model = active_llm_descriptor(settings, modality="vision")
     vis_in_fp = fingerprint_data(
         {
             "image_digests": hash_paths(media_res.image_paths),
             "media_type": post.get("media_type", "unknown"),
             "visual_unavailable": "visual_analysis" in unavail_set,
+            "media_cloud_restricted": media_cloud_restricted,
         }
     )
     vis_cfg_fp = fingerprint_data(
@@ -846,6 +859,7 @@ def _run_pipeline_stages(
             "provider": vis_provider,
             "model": vis_model,
             "local_only_mode": settings.local_only_mode,
+            "privacy": privacy_fp,
         }
     )
     vis_cp = select_reusable_checkpoint(
@@ -859,6 +873,22 @@ def _run_pipeline_stages(
     if vis_cp is not None:
         visual_descriptions = list(vis_cp["output"].get("visual_descriptions") or [])
         vis_reused_note = " (reused checkpoint)"
+    elif media_cloud_restricted:
+        visual_descriptions = []
+        vis_status = "skipped"
+        db.upsert_stage_checkpoint(
+            post_id=post_id,
+            stage_key="vision",
+            input_fingerprint=vis_in_fp,
+            config_fingerprint=vis_cfg_fp,
+            algorithm_version=STAGE_ALGORITHM_VERSIONS["vision"],
+            status=vis_status,
+            output={"visual_descriptions": [], "privacy_restricted": True},
+            provider=vis_provider,
+            model=vis_model,
+            job_lease=job_lease,
+        )
+        vis_reused_note = ""
     else:
         visual_descriptions = describe_visuals(
             router,
@@ -885,7 +915,9 @@ def _run_pipeline_stages(
         )
         vis_reused_note = ""
 
-    if "visual_analysis" in unavail_set:
+    if media_cloud_restricted and media_res.image_paths:
+        tracker.finish_stage("vision", "skipped", f"Visual upload withheld by cloud media privacy policy.{vis_reused_note}")
+    elif "visual_analysis" in unavail_set:
         tracker.finish_stage("vision", "unavailable", f"Visual analysis unavailable (missing/invalid media).{vis_reused_note}")
     elif not media_res.image_paths:
         tracker.finish_stage("vision", "skipped", f"No visual assets to describe.{vis_reused_note}")
@@ -913,27 +945,23 @@ def _run_pipeline_stages(
     ensure_analysis_dispatch_allowed(db, settings, operation="reconciliation")
     tracker.start_stage("reconcile", "Reconciling signals with AI model...")
     rec_provider, rec_model = active_llm_descriptor(settings, modality="text")
-    rec_in_fp = fingerprint_data(
-        {
-            "caption": post.get("caption"),
-            "hashtags": post.get("hashtags") or [],
-            "top_comments": post.get("top_comments") or [],
-            "author": post.get("author"),
-            "ocr_text": ocr_res.combined_text,
-            "transcript": audio_res.transcript,
-            "audio_classification": audio_res.classification,
-            "visual_descriptions": visual_descriptions,
-            "user_note": post.get("user_note"),
-            "user_reason": post.get("user_reason"),
-            "user_tags": post.get("user_tags") or [],
-            "existing_collections": existing_collections,
-        }
+    rec_outbound_payload = prepare_reconciliation_inputs(
+        post,
+        ocr_text=ocr_res.combined_text,
+        transcript=audio_res.transcript,
+        audio_classification=audio_res.classification,
+        visual_descriptions=visual_descriptions,
+        existing_collections=existing_collections,
+        similar_posts=similar_posts,
+        policy=privacy_policy,
     )
+    rec_in_fp = fingerprint_data(rec_outbound_payload)
     rec_cfg_fp = fingerprint_data(
         {
             "provider": rec_provider,
             "model": rec_model,
             "local_only_mode": settings.local_only_mode,
+            "privacy": privacy_fp,
         }
     )
     rec_cp = select_reusable_checkpoint(
@@ -971,6 +999,7 @@ def _run_pipeline_stages(
             visual_descriptions=visual_descriptions,
             existing_collections=existing_collections,
             similar_posts=similar_posts,
+            privacy_policy=privacy_policy,
         )
         db.upsert_stage_checkpoint(
             post_id=post_id,
@@ -1007,7 +1036,7 @@ def _run_pipeline_stages(
         + rec_reused_note,
     )
 
-    # 8. Collection suggestion refinement (checkpointed)
+    # 8. Collection suggestion refinement (checkpointed, local deterministic personalization)
     tracker.start_stage("collection", "Evaluating collection recommendation...")
     col_in_fp = fingerprint_data(
         {
@@ -1017,9 +1046,16 @@ def _run_pipeline_stages(
             "suggested_collection": reconciled.suggested_collection,
             "existing_collections": existing_collections,
             "final_collection": post.get("final_collection"),
+            "user_note": post.get("user_note"),
+            "user_reason": post.get("user_reason"),
+            "user_tags": post.get("user_tags") or [],
+            "similar_collections": [
+                (sp.get("id"), sp.get("final_collection") or sp.get("suggested_collection"))
+                for sp in similar_posts
+            ],
         }
     )
-    col_cfg_fp = fingerprint_data({"algo": "collection_pref_v1"})
+    col_cfg_fp = fingerprint_data({"algo": "collection_pref_v2"})
     col_cp = select_reusable_checkpoint(
         checkpoints,
         "collection",
@@ -1097,12 +1133,13 @@ def _run_pipeline_stages(
     # 9. Separate fact-check pass (checkpointed when claims/config unchanged & not error)
     tracker.start_stage("factcheck", "Checking extracted factual claims...")
     fc_provider, fc_model = active_llm_descriptor(settings, modality="text")
-    fc_in_fp = fingerprint_data({"claims": reconciled.claims, "url": post.get("url"), "author": post.get("author")})
+    fc_in_fp = fingerprint_data({"claims": reconciled.claims})
     fc_cfg_fp = fingerprint_data(
         {
             "local_only_mode": settings.local_only_mode,
             "provider": fc_provider,
             "model": fc_model,
+            "privacy": privacy_fp,
         }
     )
     fc_cp = select_reusable_checkpoint(

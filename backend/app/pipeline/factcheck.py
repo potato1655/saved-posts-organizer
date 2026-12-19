@@ -6,10 +6,12 @@ from dataclasses import dataclass
 import json
 import re
 from typing import Any, Callable, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from app.containment import AnalysisDispatchBlockedError, ensure_analysis_dispatch_allowed
 from app.db import utc_now_iso
 from app.logging_setup import get_stage_logger
+from app.privacy import OutboundPrivacyPolicy, sanitize_outbound_text, sanitize_search_query
 from app.providers.base import (
     BudgetExceededError,
     ProviderError,
@@ -128,6 +130,65 @@ def _classify_search_exception(exc: Exception) -> SearchError:
     return SearchServiceError()
 
 
+def _is_valid_external_http_url(url: str) -> bool:
+    if not url or len(url) > 2000:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname or not parsed.netloc:
+        return False
+    if hostname.startswith(".") or hostname.endswith(".") or ".." in hostname:
+        return False
+    if "." not in hostname and ":" not in hostname:
+        return False
+    return True
+
+
+def _canonical_search_url_key(url: str) -> str:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = f":{parsed.port}" if parsed.port else ""
+    netloc = f"{host}{port}"
+    path = parsed.path or "/"
+    return urlunsplit((scheme, netloc, path, parsed.query, ""))
+
+
+def _is_legitimate_ddgs_no_results_exception(exc: Exception, ddgs_module: Any) -> bool:
+    """
+    In ddgs>=9.x, DDGS._search_sync raises exact DDGSException("No results found.") when all
+    search engines complete cleanly with zero hits. Never match TimeoutException,
+    RatelimitException, generic RuntimeError, or error messages merely mentioning "no results".
+    """
+    exc_type = type(exc)
+    is_exact_ddgs_base = False
+    ddgs_exc_cls = getattr(ddgs_module, "DDGSException", None)
+    if ddgs_exc_cls is None:
+        try:
+            from ddgs.exceptions import DDGSException as real_ddgs_exc_cls  # type: ignore
+
+            ddgs_exc_cls = real_ddgs_exc_cls
+        except Exception:
+            ddgs_exc_cls = None
+    if ddgs_exc_cls is not None and exc_type is ddgs_exc_cls:
+        is_exact_ddgs_base = True
+    elif exc_type.__name__ == "DDGSException" and exc_type.__module__.startswith("ddgs"):
+        is_exact_ddgs_base = True
+
+    if not is_exact_ddgs_base:
+        return False
+    msg = str(exc).strip().lower()
+    return msg in ("no results found", "no results found.")
+
+
 def _normalize_search_items(raw_items: Any) -> list[dict[str, str]]:
     if raw_items is None or isinstance(raw_items, (str, bytes, dict)):
         raise SearchMalformedResponseError()
@@ -137,22 +198,38 @@ def _normalize_search_items(raw_items: Any) -> list[dict[str, str]]:
         raise SearchMalformedResponseError() from exc
 
     normalized: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
     for item in materialized:
         if not isinstance(item, dict):
             raise SearchMalformedResponseError()
         raw_url = item.get("href") if item.get("href") is not None else item.get("url")
         if raw_url is not None and not isinstance(raw_url, str):
             raise SearchMalformedResponseError()
+
+        raw_title = item.get("title")
+        if raw_title is not None and not isinstance(raw_title, str):
+            raise SearchMalformedResponseError()
+
+        raw_snippet = item.get("body") if item.get("body") is not None else item.get("snippet")
+        if raw_snippet is not None and not isinstance(raw_snippet, str):
+            raise SearchMalformedResponseError()
+
         url_s = (raw_url or "").strip()
-        if not url_s:
+        if not _is_valid_external_http_url(url_s):
             continue
-        title = item.get("title")
-        snippet = item.get("body") if item.get("body") is not None else item.get("snippet")
+
+        dedup_key = _canonical_search_url_key(url_s)
+        if dedup_key in seen_urls:
+            continue
+        seen_urls.add(dedup_key)
+
+        clean_title = " ".join((raw_title or "").split())[:300]
+        clean_snippet = " ".join((raw_snippet or "").split())[:600]
         normalized.append(
             {
-                "title": str(title or ""),
-                "url": url_s,
-                "snippet": str(snippet or ""),
+                "title": clean_title,
+                "url": url_s[:2000],
+                "snippet": clean_snippet,
             }
         )
     if materialized and not normalized:
@@ -168,8 +245,9 @@ def search_web_ddgs(
 ) -> list[dict[str, str]]:
     """
     Free web search using DuckDuckGo (ddgs).
-    Raises typed SearchError subclasses on dependency, timeout, rate-limit,
-    service, disabled, or malformed-response failures rather than returning [].
+    Handles ddgs 9.x legitimate DDGSException("No results found.") as [] while raising
+    typed SearchError subclasses on dependency, timeout, rate-limit, service, disabled,
+    or malformed-response failures.
     """
     if local_only_mode:
         raise SearchDisabledError()
@@ -186,6 +264,8 @@ def search_web_ddgs(
         with ddgs_cls() as client:
             raw_items = client.text(query, max_results=max_results)
     except Exception as exc:
+        if _is_legitimate_ddgs_no_results_exception(exc, ddgs_module):
+            return []
         raise _classify_search_exception(exc) from exc
 
     return _normalize_search_items(raw_items)
@@ -267,8 +347,11 @@ def run_fact_check_pass(
     search_malformed_count = 0
 
     for idx, claim in enumerate(checkable[:5]):
+        search_query = sanitize_search_query(claim, post)
+        if not search_query:
+            continue
         outcome = execute_web_search(
-            claim,
+            search_query,
             local_only_mode=local_only_mode,
             max_results=4,
             search_fn=search_fn,
@@ -304,14 +387,19 @@ def run_fact_check_pass(
             )
             continue
 
+        privacy_policy = OutboundPrivacyPolicy()
+        safe_claim = sanitize_search_query(claim, post, policy=privacy_policy, max_chars=400) or sanitize_outbound_text(
+            claim, policy=privacy_policy, max_chars=400
+        )
         sources_text = "\n".join(
-            f"- [{s.get('title', 'Source')}]({s.get('url', '')}): {s.get('snippet', '')}"
+            f"- [{sanitize_outbound_text(s.get('title', 'Source'), policy=privacy_policy, max_chars=160)}]({s.get('url', '')}): "
+            f"{sanitize_outbound_text(s.get('snippet', ''), policy=privacy_policy, max_chars=320)}"
             for s in sources[:4]
         )
         # Deliberately excludes user_note and user_reason
         prompt = (
             f"Evaluate claim against the retrieved web search sources.\n"
-            f"Claim: {claim}\n\n"
+            f"Claim: {safe_claim}\n\n"
             f"Retrieved sources:\n{sources_text}\n\n"
             f'Return STRICT JSON: {{"verdict": "supported" | "disputed" | "unverifiable", "explanation": "brief reason citing sources"}}'
         )

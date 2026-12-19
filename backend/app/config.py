@@ -65,6 +65,14 @@ class Settings(BaseSettings):
             return None
         return int(value)  # type: ignore[arg-type]
 
+    # Privacy controls for outbound cloud LLM & web-search calls
+    cloud_share_personal_annotations: bool = False
+    cloud_share_identifying_metadata: bool = False
+    cloud_redact_inline_identifiers: bool = True
+    cloud_max_comments: int = 3
+    cloud_max_comment_chars: int = 200
+    cloud_allow_media_upload: bool = True
+
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5vl:7b"
     ollama_text_model: str = "qwen2.5:7b"

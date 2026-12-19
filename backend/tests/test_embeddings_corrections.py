@@ -72,7 +72,8 @@ def test_embeddings_similarity_and_sqlite_vec(tmp_path: Path):
     assert similar[0]["id"] == p_bread1["id"]
     assert db.sqlite_vec_enabled is True
 
-    # Ensure prompt includes similar past posts and user correction note
+    # Ensure outbound prompt excludes similar-post private notes/reasons by default,
+    # while keeping collection buckets for category suggestion.
     prompt = build_reconciliation_prompt(
         p_new,
         ocr_text="",
@@ -82,13 +83,16 @@ def test_embeddings_similarity_and_sqlite_vec(tmp_path: Path):
         existing_collections=["Sourdough Recipes", "Workouts"],
         similar_posts=similar,
     )
-    assert "75% hydration works best" in prompt
+    assert "75% hydration works best" not in prompt
+    assert "Want to bake on weekend" not in prompt
     assert "Sourdough Recipes" in prompt
 
 
-def test_reanalysis_uses_user_note_as_context(tmp_path: Path):
+def test_reanalysis_keeps_user_note_local_and_personalizes_collection(tmp_path: Path):
     db = Database(tmp_path / "test.db")
     db.init_schema()
+    db.ensure_collection("Photography Gear")
+    db.ensure_collection("General")
     settings = Settings(
         db_path=str(tmp_path / "test.db"),
         media_cache_dir=str(tmp_path / "media_cache"),
@@ -112,9 +116,16 @@ def test_reanalysis_uses_user_note_as_context(tmp_path: Path):
     )
     db.update_post_fields(
         post["id"],
-        {"user_note": "Actually a photography lighting rig for studio shoots", "user_reason": "Gear wishlist"},
+        {
+            "user_note": "Actually a photography lighting rig for studio shoots",
+            "user_reason": "Gear wishlist",
+            "user_tags": ["photography"],
+        },
     )
 
-    run_post_analysis(db, settings, router, post["id"])
-    assert any("photography lighting rig for studio shoots" in p for p in captured_prompts)
-    assert any("Gear wishlist" in p for p in captured_prompts)
+    analyzed = run_post_analysis(db, settings, router, post["id"])
+    assert all("photography lighting rig for studio shoots" not in p for p in captured_prompts)
+    assert all("Gear wishlist" not in p for p in captured_prompts)
+    assert analyzed["user_note"] == "Actually a photography lighting rig for studio shoots"
+    assert analyzed["user_reason"] == "Gear wishlist"
+    assert analyzed["suggested_collection"] == "Photography Gear"

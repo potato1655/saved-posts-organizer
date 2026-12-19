@@ -9,6 +9,11 @@ from typing import Any
 
 from app.config import Settings
 from app.logging_setup import get_stage_logger
+from app.privacy import (
+    OutboundPrivacyPolicy,
+    prepare_reconciliation_inputs,
+    resolve_outbound_privacy_policy,
+)
 from app.providers.base import extract_json_from_text
 from app.providers.router import ProviderRouter
 
@@ -74,68 +79,83 @@ def build_reconciliation_prompt(
     visual_descriptions: list[str],
     existing_collections: list[str],
     similar_posts: list[dict[str, Any]] | None = None,
+    privacy_policy: OutboundPrivacyPolicy | None = None,
 ) -> str:
-    comments = post.get("top_comments") or []
-    comment_lines = []
-    for c in comments[:5]:
-        if isinstance(c, dict):
-            comment_lines.append(f"- @{c.get('author', 'user')}: {c.get('text', '')}")
-        else:
-            comment_lines.append(f"- {c}")
+    policy = privacy_policy or OutboundPrivacyPolicy()
+    sanitized = prepare_reconciliation_inputs(
+        post,
+        ocr_text=ocr_text,
+        transcript=transcript,
+        audio_classification=audio_classification,
+        visual_descriptions=visual_descriptions,
+        existing_collections=existing_collections,
+        similar_posts=similar_posts,
+        policy=policy,
+    )
+
+    comment_lines = sanitized["comments"]
 
     similar_section = "None yet."
-    if similar_posts:
+    if sanitized["similar_posts"]:
         sim_lines = []
-        for sp in similar_posts:
-            sim_lines.append(
-                f"- Past post ({sp.get('content_type', 'unknown')}): summary={sp.get('ai_summary', '')} | "
-                f"final_collection={sp.get('final_collection') or sp.get('suggested_collection')} | "
-                f"user_reason={sp.get('user_reason') or sp.get('why_saved')} | user_note={sp.get('user_note') or ''}"
+        for sp in sanitized["similar_posts"]:
+            line = (
+                f"- Past post ({sp.get('content_type', 'unknown')}): summary={sp.get('summary', '')} | "
+                f"collection={sp.get('collection') or 'none'}"
             )
+            if policy.share_personal_annotations and (sp.get("user_reason") or sp.get("user_note")):
+                line += f" | user_reason={sp.get('user_reason', '')} | user_note={sp.get('user_note', '')}"
+            sim_lines.append(line)
         similar_section = "\n".join(sim_lines)
 
     audio_note = (
         "BACKGROUND MUSIC (trending song — DO NOT treat song lyrics as the post's content)"
         if audio_classification == "background_music"
-        else f"{audio_classification} | transcript: {transcript or '(none)'}"
+        else f"{sanitized['audio_classification']} | transcript: {sanitized['transcript'] or '(none)'}"
     )
 
     user_context = ""
-    if post.get("user_note") or post.get("user_reason") or post.get("user_tags"):
+    if policy.share_personal_annotations and (
+        sanitized.get("user_note") or sanitized.get("user_reason") or sanitized.get("user_tags")
+    ):
         user_context = (
             f"\nUser's own edits/notes (use as extra context for why saved & grouping, NOT for overriding facts):\n"
-            f"- User reason: {post.get('user_reason') or ''}\n"
-            f"- User note: {post.get('user_note') or ''}\n"
-            f"- User tags: {', '.join(post.get('user_tags') or [])}\n"
+            f"- User reason: {sanitized.get('user_reason') or ''}\n"
+            f"- User note: {sanitized.get('user_note') or ''}\n"
+            f"- User tags: {', '.join(sanitized.get('user_tags') or [])}\n"
         )
 
-    cols_str = ", ".join(existing_collections) if existing_collections else "None"
+    metadata_lines = [f"- Media type: {sanitized['media_type']}"]
+    if policy.share_identifying_metadata:
+        metadata_lines.insert(0, f"- URL: {sanitized.get('url') or '(omitted)'}")
+        metadata_lines.insert(1, f"- Author: @{sanitized.get('author') or 'unknown'}")
+        metadata_lines.append(f"- Posted at: {sanitized.get('posted_at') or 'unknown'}")
+    metadata_lines.append(f"- Caption: {sanitized['caption'] or '(none)'}")
+    metadata_lines.append(f"- Hashtags: {', '.join(sanitized['hashtags']) or '(none)'}")
+    metadata_block = "\n".join(metadata_lines)
 
-    return f"""Analyze all signals from this saved Instagram post and reconcile them into a single JSON object.
+    cols_str = ", ".join(sanitized["existing_collections"]) if sanitized["existing_collections"] else "None"
+
+    return f"""Analyze all signals from this saved social post and reconcile them into a single JSON object.
 
 Post metadata:
-- URL: {post.get('url')}
-- Author: @{post.get('author') or 'unknown'}
-- Media type: {post.get('media_type', 'unknown')}
-- Posted at: {post.get('posted_at') or 'unknown'}
-- Caption: {post.get('caption') or '(none)'}
-- Hashtags: {', '.join(post.get('hashtags') or []) or '(none)'}
+{metadata_block}
 
 Top comments (watch for warnings like "old footage", "fake", "satire"):
 {chr(10).join(comment_lines) if comment_lines else '(none)'}
 
 On-screen OCR text:
-{ocr_text or '(none)'}
+{sanitized['ocr_text'] or '(none)'}
 
 Visual descriptions (frames/slides):
-{chr(10).join(f'- {d}' for d in visual_descriptions) if visual_descriptions else '(none)'}
+{chr(10).join(f'- {d}' for d in sanitized['visual_descriptions']) if sanitized['visual_descriptions'] else '(none)'}
 
 Audio / Speech:
 {audio_note}
 {user_context}
 Existing collections: {cols_str}
 
-Similar past posts & user corrections (few-shot examples):
+Similar past posts (anonymized category signals):
 {similar_section}
 
 Return STRICT JSON with exactly these keys:
@@ -145,7 +165,7 @@ Return STRICT JSON with exactly these keys:
   "summary": "concise 2-3 sentence summary",
   "tags": ["3-6 lowercase topic tags"],
   "claims": ["checkable factual claims made by the post; empty list [] if none or purely opinion/joke"],
-  "why_saved": "likely reason the user saved this post",
+  "why_saved": "likely reason a user saved this post",
   "suggested_collection": "pick from Existing collections if one fits; only propose a new collection name if nothing fits",
   "propose_new_collection": false,
   "confidence": 0.0 to 1.0,
@@ -166,9 +186,11 @@ def reconcile_post_signals(
     visual_descriptions: list[str],
     existing_collections: list[str],
     similar_posts: list[dict[str, Any]] | None = None,
+    privacy_policy: OutboundPrivacyPolicy | None = None,
 ) -> ReconciledAnalysis:
     post_id = post["id"]
     log = get_stage_logger("reconcile", post_id=post_id)
+    policy = privacy_policy or resolve_outbound_privacy_policy(settings)
 
     prompt = build_reconciliation_prompt(
         post,
@@ -178,6 +200,7 @@ def reconcile_post_signals(
         visual_descriptions=visual_descriptions,
         existing_collections=existing_collections,
         similar_posts=similar_posts,
+        privacy_policy=policy,
     )
     system_prompt = (
         "You are an objective post-analysis assistant. Reconcile caption, comments, OCR, visuals, and speech. "
