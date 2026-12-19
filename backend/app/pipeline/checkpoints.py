@@ -21,7 +21,7 @@ STAGE_ALGORITHM_VERSIONS: dict[str, str] = {
     "similar_posts": "1",
     "reconcile": "1",
     "collection": "1",
-    "factcheck": "2",
+    "factcheck": "3",
     "embedding": "1",
 }
 

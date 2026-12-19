@@ -2272,6 +2272,9 @@ class Database:
             tags_json, user_tags_json, ai_summary, suggested_collection, final_collection,
             confidence, fact_check_status, signals_mismatch, unavailable_layers_json,
             analysis_progress_json, status, last_error, reanalysis_in_progress, reanalysis_last_error,
+            COALESCE(evidence_revision, 1) AS evidence_revision,
+            COALESCE(analysis_evidence_revision, 0) AS analysis_evidence_revision,
+            COALESCE(analysis_stale, 0) AS analysis_stale,
             created_at, updated_at, analyzed_at
         """
         with self.connect() as conn:
@@ -2320,6 +2323,9 @@ class Database:
                     "last_error": row["last_error"],
                     "reanalysis_in_progress": bool(row["reanalysis_in_progress"]),
                     "reanalysis_last_error": row["reanalysis_last_error"],
+                    "evidence_revision": int(row["evidence_revision"] or 1),
+                    "analysis_evidence_revision": int(row["analysis_evidence_revision"] or 0),
+                    "analysis_stale": bool(row["analysis_stale"]),
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
                     "analyzed_at": row["analyzed_at"],

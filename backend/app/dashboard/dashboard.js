@@ -885,10 +885,22 @@
                 className: statusPillClass(post.status),
                 text: Utils.formatPostStatus(post.status),
               }),
+              post.analysis_stale
+                ? Utils.createEl(doc, "span", {
+                    className: "status-pill status-warn",
+                    text: post.reanalysis_in_progress ? "Stale — Refresh Pending" : "Analysis Stale",
+                  })
+                : null,
               Utils.createEl(doc, "div", {
                 className: "muted-meta",
                 text: `Stage: ${post.current_stage || "capture"}`,
               }),
+              post.analysis_stale && post.ai_summary
+                ? Utils.createEl(doc, "div", {
+                    className: "muted-meta",
+                    text: `Showing prior analysis (rev ${post.analysis_evidence_revision || 0} of ${post.evidence_revision || 1})`,
+                  })
+                : null,
               Utils.createEl(doc, "div", {
                 className: "muted-meta",
                 text: `LLM: ${llmInfo.mode_label || "Pending / Not called"} • Conf: ${Utils.formatConfidence(post.confidence)}`,
@@ -1138,6 +1150,14 @@
             })
           );
         }
+        if (post.analysis_stale) {
+          badges.appendChild(
+            Utils.createEl(doc, "span", {
+              className: "status-pill status-warn",
+              text: "Analysis Stale",
+            })
+          );
+        }
       }
 
       const titleEl = $("inspector-title");
@@ -1163,6 +1183,17 @@
       const warningSlot = $("inspector-warning-slot");
       if (warningSlot) {
         warningSlot.textContent = "";
+        if (post.analysis_stale) {
+          const staleMsg = post.previous_analysis || post.ai_summary
+            ? `Analysis Stale (analyzed evidence rev ${post.analysis_evidence_revision || 0}, current capture rev ${post.evidence_revision || 1}) — previous valid analysis is preserved until the pending/running refresh completes.`
+            : `Analysis Stale (capture evidence changed mid-run to rev ${post.evidence_revision || 1}) — awaiting incremental refresh before marking current.`;
+          warningSlot.appendChild(
+            Utils.createEl(doc, "div", {
+              className: "banner banner-warn",
+              text: staleMsg,
+            })
+          );
+        }
         if (post.reanalysis_in_progress) {
           warningSlot.appendChild(
             Utils.createEl(doc, "div", {

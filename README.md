@@ -85,6 +85,7 @@ Key `.env` options:
 - `MEDIA_ALLOWED_HOST_SUFFIXES`: JSON list of allowed CDN hostname suffixes for remote media downloads (defaults to `["cdninstagram.com","fbcdn.net","instagram.com"]`). Cannot be empty (fails closed).
 - `MONTHLY_REQUEST_BUDGET` / `MONTHLY_TOKEN_BUDGET`: Monthly API usage caps.
 - `DAILY_MOVE_CAP`: Daily confirm-to-move limit (default `25`).
+- `ENABLE_BACKGROUND_WORKER`: `true` (default) or `false`. Must be set to `false` **before** startup for guaranteed capture-only mode (hard override that blocks all queue and manual/debug AI dispatches regardless of persisted pause state).
 - `DEBUG_MODE`: `false` (default). Set to `true` only when troubleshooting to save intermediate frames, OCR text, transcript, and raw LLM JSON under `backend/data/debug_output/{post_id}/`.
 
 Run the local backend (or double-click [start-backend.bat](start-backend.bat)):
@@ -94,16 +95,27 @@ cd backend
 ..\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8765 --reload
 ```
 
-**Safe capture-only startup (without automatic AI dispatches):**
+**Guaranteed capture-only startup (zero AI dispatches):**
 
-If you want to capture new Instagram posts, browse the dashboard, edit notes, and inspect dry-run recovery telemetry without consuming Gemini quota:
-- Either set `ENABLE_BACKGROUND_WORKER=false` in `.env` (hard override regardless of persisted pause/resume state) and start uvicorn normally, **OR** click **Pause Analysis** inside `http://127.0.0.1:8765/dashboard` (persisted across restarts in `worker_control_state`).
-- Inspect queued, interrupted, and recoverable failed jobs safely without mutating your database using:
+If you want to capture new Instagram posts, browse the dashboard, edit notes, and inspect dry-run recovery telemetry with **guaranteed zero Gemini/provider calls**:
+1. Set `ENABLE_BACKGROUND_WORKER=false` in `.env` (or in your shell environment) **before** starting uvicorn.
+   - **Why clicking Pause Analysis after startup is NOT enough:** If `ENABLE_BACKGROUND_WORKER=true`, the background worker thread starts during FastAPI lifespan and can claim pre-existing `queued` or `retry_wait` jobs and dispatch a provider call immediately before your first `/dashboard` click arrives.
+2. **Containment precedence (evaluated in order across queue, debug replay, fixtures, and direct pipeline paths):**
+   1. **Hard worker-disable override (`ENABLE_BACKGROUND_WORKER=false`)**: Unconditionally blocks all AI dispatches even if **Resume Analysis** was previously clicked or persisted in SQLite.
+   2. **Persisted manual pause (`worker_control_state.analysis_paused`)**: Controlled via **Pause Analysis** / **Resume Analysis** inside `/dashboard` and persisted across restarts while `ENABLE_BACKGROUND_WORKER=true`.
+   3. **Provider suspension (`provider_suspensions`)**: Automatically blocks affected cloud dispatches on quota exhaustion (`429`), invalid credentials, or billing/model errors until cooldown expiry or explicit clearance.
+   4. **Normal operation**: Enabled, unpaused, and no active blocking suspension.
+3. **Verify safe processing state (without dispatching jobs):**
+   - Check `/dashboard` **Overview** for the processing pill **`Worker Disabled (ENV Override)`** (`dispatch_allowed: false`), or query `GET /dashboard/api/worker/state` (authenticated) alongside `GET /health`. Capture (`POST /posts/capture`) continues storing raw posts and queuing jobs safely with zero AI dispatch.
+4. **Inspect queued, interrupted, and recoverable failed jobs safely without mutating your database:**
 
 ```powershell
 cd backend
 ..\.venv\Scripts\python.exe scripts\recover_jobs.py
 ```
+
+5. **Return to normal analysis operation intentionally:**
+   - Remove or change `ENABLE_BACKGROUND_WORKER=false` to `ENABLE_BACKGROUND_WORKER=true`, inspect `/dashboard` (click **Resume Analysis** if manually paused, and clear any resolved provider suspensions), then restart uvicorn.
 
 Verify health and open the local dashboard:
 - Open `http://127.0.0.1:8765/health` (or `http://127.0.0.1:8765/docs` for OpenAPI Swagger UI).

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from app.containment import AnalysisDispatchBlockedError, ensure_analysis_dispatch_allowed
 from app.db import utc_now_iso
@@ -52,24 +53,183 @@ def is_opinion_not_claim(text: str) -> bool:
     return any(m in low for m in OPINION_MARKERS) and not bool(re.search(r"\d{2,}|%|study|report|percent", low))
 
 
-def search_web_ddgs(query: str, max_results: int = 4) -> list[dict[str, str]]:
-    """Free web search using DuckDuckGo (ddgs)."""
-    try:
-        from ddgs import DDGS  # type: ignore
+class SearchError(RuntimeError):
+    """Base typed exception for web search failures (never includes private claims/queries)."""
 
-        results: list[dict[str, str]] = []
-        with DDGS() as ddgs:
-            for item in ddgs.text(query, max_results=max_results):
-                results.append(
-                    {
-                        "title": str(item.get("title") or ""),
-                        "url": str(item.get("href") or item.get("url") or ""),
-                        "snippet": str(item.get("body") or item.get("snippet") or ""),
-                    }
-                )
-        return [r for r in results if r["url"]]
-    except Exception:
-        return []
+    def __init__(self, message: str, *, error_category: str = "search_service_unavailable") -> None:
+        self.error_category = error_category
+        super().__init__(message)
+
+
+class SearchTimeoutError(SearchError):
+    def __init__(self, message: str = "Web search timed out") -> None:
+        super().__init__(message, error_category="search_timeout")
+
+
+class SearchRateLimitError(SearchError):
+    def __init__(self, message: str = "Web search rate-limited") -> None:
+        super().__init__(message, error_category="search_rate_limit")
+
+
+class SearchDependencyError(SearchError):
+    def __init__(self, message: str = "Web search dependency unavailable") -> None:
+        super().__init__(message, error_category="search_dependency_missing")
+
+
+class SearchMalformedResponseError(SearchError):
+    def __init__(self, message: str = "Web search returned a malformed response") -> None:
+        super().__init__(message, error_category="search_malformed_response")
+
+
+class SearchServiceError(SearchError):
+    def __init__(self, message: str = "Web search service unavailable") -> None:
+        super().__init__(message, error_category="search_service_unavailable")
+
+
+class SearchDisabledError(SearchError):
+    def __init__(self, message: str = "Web search disabled in local-only mode") -> None:
+        super().__init__(message, error_category="search_disabled")
+
+
+SearchOutcomeStatus = Literal[
+    "ok_results",
+    "ok_empty",
+    "timeout",
+    "rate_limited",
+    "service_unavailable",
+    "dependency_missing",
+    "malformed_response",
+    "disabled",
+]
+
+
+@dataclass(frozen=True)
+class SearchOutcome:
+    status: SearchOutcomeStatus
+    results: list[dict[str, str]]
+    error_category: str | None = None
+
+
+def _classify_search_exception(exc: Exception) -> SearchError:
+    if isinstance(exc, SearchError):
+        return exc
+    if isinstance(exc, (ImportError, ModuleNotFoundError)):
+        return SearchDependencyError()
+    if isinstance(exc, TimeoutError):
+        return SearchTimeoutError()
+    if isinstance(exc, json.JSONDecodeError):
+        return SearchMalformedResponseError()
+    name_l = type(exc).__name__.lower()
+    msg_l = str(exc).lower()
+    if "timeout" in name_l or "timed out" in msg_l or "timeout" in msg_l:
+        return SearchTimeoutError()
+    if "ratelimit" in name_l or "rate limit" in msg_l or "429" in msg_l or "too many requests" in msg_l or "202 ratelimit" in msg_l:
+        return SearchRateLimitError()
+    return SearchServiceError()
+
+
+def _normalize_search_items(raw_items: Any) -> list[dict[str, str]]:
+    if raw_items is None or isinstance(raw_items, (str, bytes, dict)):
+        raise SearchMalformedResponseError()
+    try:
+        materialized = list(raw_items)
+    except (TypeError, ValueError) as exc:
+        raise SearchMalformedResponseError() from exc
+
+    normalized: list[dict[str, str]] = []
+    for item in materialized:
+        if not isinstance(item, dict):
+            raise SearchMalformedResponseError()
+        raw_url = item.get("href") if item.get("href") is not None else item.get("url")
+        if raw_url is not None and not isinstance(raw_url, str):
+            raise SearchMalformedResponseError()
+        url_s = (raw_url or "").strip()
+        if not url_s:
+            continue
+        title = item.get("title")
+        snippet = item.get("body") if item.get("body") is not None else item.get("snippet")
+        normalized.append(
+            {
+                "title": str(title or ""),
+                "url": url_s,
+                "snippet": str(snippet or ""),
+            }
+        )
+    if materialized and not normalized:
+        raise SearchMalformedResponseError()
+    return normalized
+
+
+def search_web_ddgs(
+    query: str,
+    max_results: int = 4,
+    *,
+    local_only_mode: bool = False,
+) -> list[dict[str, str]]:
+    """
+    Free web search using DuckDuckGo (ddgs).
+    Raises typed SearchError subclasses on dependency, timeout, rate-limit,
+    service, disabled, or malformed-response failures rather than returning [].
+    """
+    if local_only_mode:
+        raise SearchDisabledError()
+    try:
+        import ddgs as ddgs_module  # type: ignore
+
+        ddgs_cls = getattr(ddgs_module, "DDGS", None)
+        if ddgs_cls is None:
+            raise SearchDependencyError()
+    except ImportError as exc:
+        raise SearchDependencyError() from exc
+
+    try:
+        with ddgs_cls() as client:
+            raw_items = client.text(query, max_results=max_results)
+    except Exception as exc:
+        raise _classify_search_exception(exc) from exc
+
+    return _normalize_search_items(raw_items)
+
+
+def execute_web_search(
+    query: str,
+    *,
+    local_only_mode: bool = False,
+    max_results: int = 4,
+    search_fn: Callable[[str], Any] | None = None,
+) -> SearchOutcome:
+    """Executes web search via default DDGS adapter or test double and returns explicit SearchOutcome."""
+    if local_only_mode and search_fn is None:
+        return SearchOutcome(status="disabled", results=[], error_category="search_disabled")
+
+    try:
+        if search_fn is not None:
+            raw = search_fn(query)
+        else:
+            raw = search_web_ddgs(query, max_results=max_results, local_only_mode=local_only_mode)
+
+        if isinstance(raw, SearchOutcome):
+            return raw
+        results = _normalize_search_items(raw)
+        return SearchOutcome(
+            status="ok_results" if results else "ok_empty",
+            results=results,
+        )
+    except Exception as exc:
+        typed = _classify_search_exception(exc)
+        status_map: dict[str, SearchOutcomeStatus] = {
+            "search_timeout": "timeout",
+            "search_rate_limit": "rate_limited",
+            "search_dependency_missing": "dependency_missing",
+            "search_malformed_response": "malformed_response",
+            "search_disabled": "disabled",
+            "search_service_unavailable": "service_unavailable",
+        }
+        return SearchOutcome(
+            status=status_map.get(typed.error_category, "service_unavailable"),
+            results=[],
+            error_category=typed.error_category,
+        )
 
 
 def run_fact_check_pass(
@@ -78,13 +238,14 @@ def run_fact_check_pass(
     claims: list[str],
     *,
     local_only_mode: bool = False,
-    search_fn: Callable[[str], list[dict[str, str]]] | None = None,
+    search_fn: Callable[[str], Any] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """
     Fact-checks extracted factual claims in a separate pass.
     - Ignores pure opinions.
     - NEVER includes user_note or user_reason so personal notes never override fact-checking.
     - Skips outbound web search when local_only_mode=True.
+    - Distinguishes empty searches from search failures and never marks failed searches as 'checked'.
     """
     post_id = post.get("id")
     log = get_stage_logger("factcheck", post_id=post_id)
@@ -97,26 +258,40 @@ def run_fact_check_pass(
         log.info("LOCAL_ONLY_MODE enabled; skipping external fact-check web search")
         return [], "skipped_local_only"
 
-    searcher = search_fn or search_web_ddgs
     ensure_analysis_dispatch_allowed(router.db, router.settings, operation="factcheck_pass")
 
     results: list[dict[str, Any]] = []
     success_count = 0
     failed_count = 0
-    search_failed_count = 0
+    search_unavailable_count = 0
+    search_malformed_count = 0
 
     for idx, claim in enumerate(checkable[:5]):
-        try:
-            sources = searcher(claim)
-        except Exception as exc:
-            search_failed_count += 1
+        outcome = execute_web_search(
+            claim,
+            local_only_mode=local_only_mode,
+            max_results=4,
+            search_fn=search_fn,
+        )
+        if outcome.status not in ("ok_results", "ok_empty"):
+            if outcome.status == "malformed_response":
+                search_malformed_count += 1
+            else:
+                search_unavailable_count += 1
             log.warning(
                 "Web search failed for claim",
-                extra={"claim_index": idx, "error_type": type(exc).__name__},
+                extra={
+                    "claim_index": idx,
+                    "search_status": outcome.status,
+                    "error_category": outcome.error_category,
+                },
             )
+            if outcome.status in ("rate_limited", "dependency_missing", "disabled"):
+                break
             continue
 
-        if not sources:
+        sources = outcome.results
+        if outcome.status == "ok_empty" or not sources:
             success_count += 1
             results.append(
                 {
@@ -213,13 +388,14 @@ def run_fact_check_pass(
             }
         )
 
-    total_failures = failed_count + search_failed_count
-    if success_count == 0 and search_failed_count > 0 and failed_count == 0:
+    total_search_failures = search_unavailable_count + search_malformed_count
+    total_failures = failed_count + total_search_failures
+    if success_count > 0 and total_failures > 0:
+        status = "partially_checked"
+    elif success_count == 0 and search_unavailable_count > 0 and failed_count == 0:
         status = "unavailable"
     elif success_count == 0 and total_failures > 0:
         status = "failed"
-    elif total_failures > 0 and success_count > 0:
-        status = "partially_checked"
     else:
         status = "checked"
 
@@ -228,7 +404,8 @@ def run_fact_check_pass(
         extra={
             "claims_succeeded": success_count,
             "claims_failed": failed_count,
-            "search_failed": search_failed_count,
+            "search_unavailable": search_unavailable_count,
+            "search_malformed": search_malformed_count,
             "status": status,
         },
     )
