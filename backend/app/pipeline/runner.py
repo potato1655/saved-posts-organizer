@@ -28,7 +28,9 @@ from app.pipeline.collections import choose_collection
 from app.pipeline.embeddings import find_similar_posts, update_post_embedding
 from app.pipeline.factcheck import evaluate_fact_check_pass, run_fact_check_pass
 from app.privacy import (
+    PrivacyRevokedMidRunError,
     classify_post_privacy,
+    ensure_outbound_privacy_allowed,
     is_media_cloud_restricted,
     prepare_reconciliation_inputs,
     resolve_outbound_privacy_policy,
@@ -143,6 +145,7 @@ def run_post_analysis(
 
         expected_edit_revision = int(post.get("edit_revision") or 0)
         expected_evidence_revision = int(post.get("evidence_revision") or 1)
+        expected_privacy_revision = int(post.get("privacy_revision") or 1)
         has_prior = bool(post.get("previous_analysis")) or (
             post.get("status") in ("analyzed", "needs_review")
             and bool(post.get("ai_summary"))
@@ -180,6 +183,7 @@ def run_post_analysis(
                 force_full_reanalysis=force_full_reanalysis,
                 expected_edit_revision=expected_edit_revision,
                 expected_evidence_revision=expected_evidence_revision,
+                expected_privacy_revision=expected_privacy_revision,
                 job_lease=active_lease,
                 log=log,
             )
@@ -192,6 +196,32 @@ def run_post_analysis(
                 if not committed:
                     raise StaleLeaseError(f"Lost lease ownership before direct completion for post {post_id}")
             return result
+        except PrivacyRevokedMidRunError as exc:
+            log.warning(
+                "Aborted analysis run immediately after mid-run privacy restriction change",
+                extra={"reason": exc.reason, "operation": exc.operation},
+            )
+            try:
+                tracker.fail_active_stage(f"Withheld by privacy restriction ({exc.reason}).")
+                final_prog = tracker.complete_pipeline("needs_review")
+                revoked_post = db.record_privacy_revoked_state(
+                    post_id,
+                    reason=exc.reason,
+                    unavailable_layers=[exc.reason],
+                    progress=final_prog,
+                    job_lease=active_lease,
+                )
+            except StaleLeaseError:
+                raise
+            if owned_lease is not None:
+                committed = db.complete_job(
+                    owned_lease.job_id,
+                    claim_token=owned_lease.claim_token,
+                    claim_generation=owned_lease.claim_generation,
+                )
+                if not committed:
+                    raise StaleLeaseError(f"Lost lease ownership before privacy completion for post {post_id}")
+            return revoked_post or db.get_post(post_id) or post
         except StaleLeaseError:
             log.warning("Stopping stale worker cooperatively after lease loss")
             raise
@@ -640,6 +670,7 @@ def _run_pipeline_stages(
     force_full_reanalysis: bool = False,
     expected_edit_revision: int = 0,
     expected_evidence_revision: int = 1,
+    expected_privacy_revision: int = 1,
     job_lease: JobLeaseContext | None = None,
     log: Any = None,
 ) -> dict[str, Any]:
@@ -839,6 +870,17 @@ def _run_pipeline_stages(
     # 5. Visual description (checkpointed)
     _assert_lease_if_bound(db, job_lease, post_id)
     ensure_analysis_dispatch_allowed(db, settings, operation="vision")
+    # Refresh live persisted post state right before outbound vision decision
+    live_post_before_vision = db.get_post(post_id)
+    if live_post_before_vision is not None:
+        if int(live_post_before_vision.get("privacy_revision") or 1) != expected_privacy_revision:
+            raise PrivacyRevokedMidRunError(
+                f"Privacy revision changed ({expected_privacy_revision} -> {int(live_post_before_vision.get('privacy_revision') or 1)}) before vision stage.",
+                post_id=post_id,
+                operation="vision",
+                reason="privacy_revision_changed",
+            )
+        post = live_post_before_vision
     tracker.start_stage("vision", "Describing visual content...")
     privacy_policy = resolve_outbound_privacy_policy(settings)
     post_privacy = classify_post_privacy(post, settings=settings, policy=privacy_policy)
@@ -899,6 +941,7 @@ def _run_pipeline_stages(
                 provider=vis_provider,
                 model=vis_model,
                 job_lease=job_lease,
+                expected_privacy_revision=expected_privacy_revision,
             )
             vis_reused_note = ""
         else:
@@ -912,6 +955,7 @@ def _run_pipeline_stages(
             media_res.image_paths,
             post_id=post_id,
             media_type=post.get("media_type", "unknown"),
+            expected_privacy_revision=expected_privacy_revision,
         )
         vis_status = (
             "unavailable"
@@ -929,6 +973,7 @@ def _run_pipeline_stages(
             provider=vis_provider,
             model=vis_model,
             job_lease=job_lease,
+            expected_privacy_revision=expected_privacy_revision,
         )
         vis_reused_note = ""
 
@@ -960,6 +1005,26 @@ def _run_pipeline_stages(
     # 7. Reconciliation LLM call across all signals (checkpointed)
     _assert_lease_if_bound(db, job_lease, post_id)
     ensure_analysis_dispatch_allowed(db, settings, operation="reconciliation")
+    # Revalidate live persisted privacy state right after similar_posts retrieval (prevents TOCTOU race)
+    live_post_before_rec = db.get_post(post_id)
+    if live_post_before_rec is not None:
+        if int(live_post_before_rec.get("privacy_revision") or 1) != expected_privacy_revision:
+            raise PrivacyRevokedMidRunError(
+                f"Privacy revision changed ({expected_privacy_revision} -> {int(live_post_before_rec.get('privacy_revision') or 1)}) before reconciliation.",
+                post_id=post_id,
+                operation="reconciliation",
+                reason="privacy_revision_changed",
+            )
+        post = live_post_before_rec
+    # Reload fresh DB rows for retrieved similar_posts so concurrently marked private/sensitive posts are caught
+    refreshed_similar: list[dict[str, Any]] = []
+    for sp in similar_posts:
+        sp_id = str(sp.get("id") or "").strip()
+        fresh_sp = db.get_post(sp_id) if sp_id else None
+        refreshed_similar.append(fresh_sp if fresh_sp is not None else sp)
+    similar_posts = refreshed_similar
+    post_privacy = classify_post_privacy(post, settings=settings, policy=privacy_policy)
+    privacy_fp["post"] = post_privacy.fingerprint()
     tracker.start_stage("reconcile", "Reconciling signals with AI model...")
     rec_provider, rec_model = active_llm_descriptor(settings, modality="text")
     rec_outbound_payload = prepare_reconciliation_inputs(
@@ -1045,6 +1110,7 @@ def _run_pipeline_stages(
             provider="local_privacy_guard",
             model="withheld",
             job_lease=job_lease,
+            expected_privacy_revision=expected_privacy_revision,
         )
         rec_reused_note = ""
     else:
@@ -1059,6 +1125,7 @@ def _run_pipeline_stages(
             existing_collections=existing_collections,
             similar_posts=similar_posts,
             privacy_policy=privacy_policy,
+            expected_privacy_revision=expected_privacy_revision,
         )
         db.upsert_stage_checkpoint(
             post_id=post_id,
@@ -1083,6 +1150,7 @@ def _run_pipeline_stages(
             provider=rec_provider,
             model=rec_model,
             job_lease=job_lease,
+            expected_privacy_revision=expected_privacy_revision,
         )
         rec_reused_note = ""
 
@@ -1248,6 +1316,13 @@ def _run_pipeline_stages(
         elif reconciled.claims:
             _assert_lease_if_bound(db, job_lease, post_id)
             ensure_analysis_dispatch_allowed(db, settings, operation="factcheck")
+            ensure_outbound_privacy_allowed(
+                db,
+                settings,
+                post_id=post_id,
+                expected_privacy_revision=expected_privacy_revision,
+                operation="factcheck_pass",
+            )
             if fact_checker_fn is not None:
                 fact_check_results, fact_check_status = fact_checker_fn(post, reconciled.claims)
                 fc_has_failures = fact_check_status in ("failed", "error", "unavailable", "deferred", "partially_checked")
@@ -1259,6 +1334,7 @@ def _run_pipeline_stages(
                     local_only_mode=settings.local_only_mode,
                     settings=settings,
                     restricted_evidence_texts=restricted_ev_texts,
+                    expected_privacy_revision=expected_privacy_revision,
                 )
 
         if fact_check_status == "checked":
@@ -1273,6 +1349,7 @@ def _run_pipeline_stages(
                 provider=fc_provider if reconciled.claims else None,
                 model=fc_model if reconciled.claims else None,
                 job_lease=job_lease,
+                expected_privacy_revision=expected_privacy_revision,
             )
         elif fact_check_status in ("not_applicable", "skipped_local_only", "skipped_privacy_restricted", "skipped_unusable_query"):
             db.upsert_stage_checkpoint(
@@ -1286,6 +1363,7 @@ def _run_pipeline_stages(
                 provider=None,
                 model=None,
                 job_lease=job_lease,
+                expected_privacy_revision=expected_privacy_revision,
             )
             if fact_check_status == "skipped_unusable_query" and not post_privacy.private_post_restricted:
                 prior_fc = (post.get("previous_analysis") or {})
@@ -1306,6 +1384,7 @@ def _run_pipeline_stages(
                 provider=fc_provider,
                 model=fc_model,
                 job_lease=job_lease,
+                expected_privacy_revision=expected_privacy_revision,
             )
         elif fact_check_status in ("failed", "error", "unavailable", "deferred", "partially_checked"):
             # Remove stale/incompatible checkpoint so transient unsuccessful evaluations are retried,
@@ -1368,6 +1447,7 @@ def _run_pipeline_stages(
         },
         expected_edit_revision=expected_edit_revision,
         expected_evidence_revision=expected_evidence_revision,
+        expected_privacy_revision=expected_privacy_revision,
         job_lease=job_lease,
     )
 

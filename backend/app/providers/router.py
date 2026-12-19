@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from pathlib import Path
+from typing import Callable, Sequence
 
 from app.budget import ensure_llm_budget
 from app.config import Settings
 from app.containment import AnalysisDispatchBlockedError, ensure_analysis_dispatch_allowed
 from app.db import Database
 from app.logging_setup import get_stage_logger
+from app.privacy import PrivacyRevokedMidRunError, ensure_outbound_privacy_allowed
 from app.providers.base import (
     BudgetExceededError,
     LLMProvider,
@@ -79,18 +82,29 @@ class ProviderRouter:
         temperature: float,
         estimated_tokens: int,
         used_fallback: bool,
+        expected_privacy_revision: int | None = None,
+        similar_post_ids: Sequence[str] = (),
+        preflight_check: Callable[[], None] | None = None,
     ) -> LLMResponse:
         provider_name = getattr(provider_obj, "name", "unknown")
         model_id = self._default_model_id(provider_obj, image_paths)
         started = time.monotonic()
         try:
-            resp = provider_obj.generate(
-                prompt,
-                system_prompt=system_prompt,
-                image_paths=image_paths,
-                expect_json=expect_json,
-                temperature=temperature,
-            )
+            gen_kwargs: dict = {
+                "system_prompt": system_prompt,
+                "image_paths": image_paths,
+                "expect_json": expect_json,
+                "temperature": temperature,
+            }
+            if preflight_check is not None:
+                try:
+                    sig = inspect.signature(provider_obj.generate)
+                    if "preflight_check" in sig.parameters:
+                        gen_kwargs["preflight_check"] = preflight_check
+                except (TypeError, ValueError):
+                    pass
+
+            resp = provider_obj.generate(prompt, **gen_kwargs)
             elapsed_ms = int((time.monotonic() - started) * 1000)
             self.db.record_usage(resp.provider, resp.model, tokens_used=resp.tokens_used, post_id=post_id)
             self.db.record_provider_event(
@@ -104,7 +118,32 @@ class ProviderRouter:
                 estimated_input_tokens=estimated_tokens,
                 used_fallback=used_fallback,
             )
+            if provider_name == "gemini" and (post_id or similar_post_ids):
+                ensure_outbound_privacy_allowed(
+                    self.db,
+                    self.settings,
+                    post_id=post_id,
+                    expected_privacy_revision=expected_privacy_revision,
+                    operation=operation,
+                    similar_post_ids=similar_post_ids,
+                )
             return resp
+        except PrivacyRevokedMidRunError as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            self.db.record_provider_event(
+                post_id=post_id,
+                operation=operation,
+                provider=provider_name,
+                model_id=model_id,
+                outcome="blocked",
+                duration_ms=elapsed_ms,
+                actual_tokens=0,
+                estimated_input_tokens=estimated_tokens,
+                error_category="privacy_revoked",
+                used_fallback=used_fallback,
+                sanitized_error=self._safe_error(exc),
+            )
+            raise
         except Exception as exc:
             elapsed_ms = int((time.monotonic() - started) * 1000)
             category, http_status, retry_after = classify_provider_exception(exc)
@@ -199,6 +238,8 @@ class ProviderRouter:
         image_paths: list[Path] | None = None,
         expect_json: bool = False,
         temperature: float = 0.2,
+        expected_privacy_revision: int | None = None,
+        similar_post_ids: Sequence[str] = (),
     ) -> LLMResponse:
         log = get_stage_logger("llm_router", post_id=post_id)
         mode = self.settings.llm_provider.lower().strip()
@@ -209,6 +250,14 @@ class ProviderRouter:
             self.settings,
             operation=operation,
             target_provider=mode if mode in ("gemini", "ollama", "mock") else None,
+        )
+        ensure_outbound_privacy_allowed(
+            self.db,
+            self.settings,
+            post_id=post_id,
+            expected_privacy_revision=expected_privacy_revision,
+            operation=operation,
+            similar_post_ids=similar_post_ids,
         )
 
         if self.settings.local_only_mode and mode == "gemini":
@@ -264,6 +313,14 @@ class ProviderRouter:
                 target_model=self.settings.gemini_model,
             )
             self._ensure_cloud_budget(post_id=post_id, operation=operation, estimated_tokens=estimated_tokens)
+            preflight = lambda: ensure_outbound_privacy_allowed(
+                self.db,
+                self.settings,
+                post_id=post_id,
+                expected_privacy_revision=expected_privacy_revision,
+                operation=operation,
+                similar_post_ids=similar_post_ids,
+            )
             return self._call_and_record(
                 self.gemini,
                 prompt,
@@ -275,6 +332,9 @@ class ProviderRouter:
                 temperature=temperature,
                 estimated_tokens=estimated_tokens,
                 used_fallback=False,
+                expected_privacy_revision=expected_privacy_revision,
+                similar_post_ids=similar_post_ids,
+                preflight_check=preflight,
             )
 
         # auto mode: Gemini primary; Ollama fallback only when explicitly opted-in (OLLAMA_FALLBACK_ENABLED=true)
@@ -305,6 +365,14 @@ class ProviderRouter:
                     target_model=self.settings.gemini_model,
                 )
                 self._ensure_cloud_budget(post_id=post_id, operation=operation, estimated_tokens=estimated_tokens)
+                preflight = lambda: ensure_outbound_privacy_allowed(
+                    self.db,
+                    self.settings,
+                    post_id=post_id,
+                    expected_privacy_revision=expected_privacy_revision,
+                    operation=operation,
+                    similar_post_ids=similar_post_ids,
+                )
                 return self._call_and_record(
                     self.gemini,
                     prompt,
@@ -316,7 +384,12 @@ class ProviderRouter:
                     temperature=temperature,
                     estimated_tokens=estimated_tokens,
                     used_fallback=False,
+                    expected_privacy_revision=expected_privacy_revision,
+                    similar_post_ids=similar_post_ids,
+                    preflight_check=preflight,
                 )
+            except PrivacyRevokedMidRunError:
+                raise
             except AnalysisDispatchBlockedError as exc:
                 if exc.state != "provider_suspended" or not self.settings.ollama_fallback_enabled:
                     raise

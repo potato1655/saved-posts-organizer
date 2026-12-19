@@ -14,7 +14,9 @@ from app.db import utc_now_iso
 from app.logging_setup import get_stage_logger
 from app.privacy import (
     OutboundPrivacyPolicy,
+    PrivacyRevokedMidRunError,
     classify_post_privacy,
+    ensure_outbound_privacy_allowed,
     resolve_outbound_privacy_policy,
     sanitize_outbound_text,
     sanitize_search_query_detailed,
@@ -328,6 +330,7 @@ def evaluate_fact_check_pass(
     settings: Settings | None = None,
     restricted_evidence_texts: Sequence[str] = (),
     search_fn: Callable[[str], Any] | None = None,
+    expected_privacy_revision: int | None = None,
 ) -> tuple[list[dict[str, Any]], str, bool]:
     """
     Fact-checks extracted factual claims in a separate pass and reports
@@ -379,11 +382,33 @@ def evaluate_fact_check_pass(
     unusable_query_count = 0
 
     for idx, claim in enumerate(checkable[:5]):
+        live_post = (router.db.get_post(str(post_id)) if post_id and getattr(router, "db", None) is not None else None) or post
+        if post_id and eff_settings is not None:
+            ensure_outbound_privacy_allowed(
+                router.db,
+                eff_settings,
+                post_id=str(post_id),
+                expected_privacy_revision=expected_privacy_revision,
+                operation="web_search",
+            )
+        live_priv = classify_post_privacy(live_post, settings=eff_settings, policy=eff_policy)
+        claim_restricted_pool = list(derived_restricted)
+        if live_priv.derived_media_evidence_restricted:
+            claim_restricted_pool.extend(
+                x
+                for x in (
+                    str(live_post.get("ocr_text") or ""),
+                    str(live_post.get("transcript") or ""),
+                    *[str(v or "") for v in (live_post.get("visual_descriptions") or [])],
+                )
+                if x.strip() and x not in claim_restricted_pool
+            )
+
         search_query, skip_reason = sanitize_search_query_detailed(
             claim,
-            post,
+            live_post,
             policy=eff_policy,
-            restricted_evidence_texts=derived_restricted,
+            restricted_evidence_texts=claim_restricted_pool,
         )
         if not search_query:
             if skip_reason == "excluded_privacy":
@@ -396,6 +421,14 @@ def evaluate_fact_check_pass(
             )
             continue
 
+        if post_id and eff_settings is not None:
+            ensure_outbound_privacy_allowed(
+                router.db,
+                eff_settings,
+                post_id=str(post_id),
+                expected_privacy_revision=expected_privacy_revision,
+                operation="web_search",
+            )
         outcome = execute_web_search(
             search_query,
             local_only_mode=local_only_mode,
@@ -453,6 +486,14 @@ def evaluate_fact_check_pass(
         )
 
         try:
+            if post_id and eff_settings is not None:
+                ensure_outbound_privacy_allowed(
+                    router.db,
+                    eff_settings,
+                    post_id=str(post_id),
+                    expected_privacy_revision=expected_privacy_revision,
+                    operation="factcheck_evaluation",
+                )
             resp = router.generate(
                 prompt,
                 post_id=post_id,
@@ -460,8 +501,9 @@ def evaluate_fact_check_pass(
                 system_prompt=system_prompt,
                 expect_json=True,
                 temperature=0.0,
+                expected_privacy_revision=expected_privacy_revision,
             )
-        except (AnalysisDispatchBlockedError, RateLimitError, BudgetExceededError, ProviderUnavailableError) as exc:
+        except (AnalysisDispatchBlockedError, PrivacyRevokedMidRunError, RateLimitError, BudgetExceededError, ProviderUnavailableError) as exc:
             log.warning(
                 "Fact-check aborted on provider/containment error",
                 extra={"claim_index": idx, "error_type": type(exc).__name__, "error_category": getattr(exc, "error_category", None)},

@@ -10,11 +10,19 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.models import PostCaptureRequest, normalize_completeness_flag
 from app.pipeline.progress import build_initial_progress, normalize_analysis_progress
+from app.privacy import (
+    _PRIVATE_POST_TAGS,
+    _SENSITIVE_MEDIA_TAGS,
+    PrivacyRevokedMidRunError,
+    classify_post_privacy,
+    merge_capture_privacy_and_raw_captured,
+    strip_privacy_flags_for_explicit_relaxation,
+)
 
 
 class StaleLeaseError(RuntimeError):
@@ -516,6 +524,60 @@ class Database:
             ("phase2b1_evidence_revisions", now),
         )
 
+        # Migration 5: Phase 2B.2.0B durable privacy state & privacy revisions
+        mig5_done = conn.execute("SELECT 1 FROM schema_migrations WHERE version = 5").fetchone() is not None
+        self._ensure_table_columns(
+            conn,
+            "posts",
+            [
+                ("privacy_is_private", "INTEGER NOT NULL DEFAULT 0"),
+                ("privacy_sensitive_media", "INTEGER NOT NULL DEFAULT 0"),
+                ("privacy_source", "TEXT NOT NULL DEFAULT 'default'"),
+                ("privacy_revision", "INTEGER NOT NULL DEFAULT 1"),
+                ("analysis_privacy_revision", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        )
+        if not mig5_done:
+            legacy_rows = conn.execute(
+                """
+                SELECT id, raw_captured_json, hashtags_json, user_tags_json, unavailable_layers_json,
+                       status, ai_summary, analyzed_at, COALESCE(analysis_evidence_revision, 0) AS analysis_evidence_revision,
+                       COALESCE(privacy_revision, 1) AS privacy_revision
+                FROM posts
+                """
+            ).fetchall()
+            for r in legacy_rows:
+                cand_post = {
+                    "raw_captured": _json_loads(r["raw_captured_json"], {}),
+                    "hashtags": _json_loads(r["hashtags_json"], []),
+                    "user_tags": _json_loads(r["user_tags_json"], []),
+                }
+                priv_cls = classify_post_privacy(cand_post)
+                p_priv = 1 if priv_cls.private_post_restricted else 0
+                p_sens = 1 if priv_cls.sensitive_media_restricted else 0
+                p_src = "capture" if (p_priv or p_sens) else "default"
+                has_done_analysis = (
+                    r["status"] in ("analyzed", "needs_review")
+                    or (bool(r["ai_summary"]) and bool(r["analyzed_at"]))
+                    or int(r["analysis_evidence_revision"] or 0) > 0
+                )
+                a_priv_rev = int(r["privacy_revision"] or 1) if has_done_analysis else 0
+                conn.execute(
+                    """
+                    UPDATE posts
+                    SET privacy_is_private = MAX(COALESCE(privacy_is_private, 0), ?),
+                        privacy_sensitive_media = MAX(COALESCE(privacy_sensitive_media, 0), ?),
+                        privacy_source = CASE WHEN (? = 1 OR ? = 1) AND COALESCE(privacy_source, 'default') = 'default' THEN ? ELSE COALESCE(privacy_source, 'default') END,
+                        analysis_privacy_revision = CASE WHEN COALESCE(analysis_privacy_revision, 0) = 0 THEN ? ELSE analysis_privacy_revision END
+                    WHERE id = ?
+                    """,
+                    (p_priv, p_sens, p_priv, p_sens, p_src, a_priv_rev, r["id"]),
+                )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (5, ?, ?)",
+            ("phase2b2_durable_privacy", now),
+        )
+
     def ping(self) -> bool:
         try:
             with self.connect() as conn:
@@ -578,6 +640,11 @@ class Database:
             "evidence_revision": int(row["evidence_revision"] or 1) if "evidence_revision" in row_keys else 1,
             "analysis_evidence_revision": int(row["analysis_evidence_revision"] or 0) if "analysis_evidence_revision" in row_keys else 0,
             "analysis_stale": bool(row["analysis_stale"]) if "analysis_stale" in row_keys else False,
+            "privacy_is_private": bool(row["privacy_is_private"]) if "privacy_is_private" in row_keys else False,
+            "privacy_sensitive_media": bool(row["privacy_sensitive_media"]) if "privacy_sensitive_media" in row_keys else False,
+            "privacy_source": str(row["privacy_source"] or "default") if "privacy_source" in row_keys else "default",
+            "privacy_revision": int(row["privacy_revision"] or 1) if "privacy_revision" in row_keys else 1,
+            "analysis_privacy_revision": int(row["analysis_privacy_revision"] or 0) if "analysis_privacy_revision" in row_keys else 0,
             "unavailable_layers": _json_loads(row["unavailable_layers_json"], []),
             "analysis_progress": _json_loads(row["analysis_progress_json"], {}),
             "embedding": _json_loads(row["embedding_json"], None),
@@ -1117,14 +1184,26 @@ class Database:
             if existing is None:
                 post_id = str(uuid.uuid4())
                 initial_progress = build_initial_progress(captured_at=now)
+                init_priv = classify_post_privacy(
+                    {
+                        "raw_captured": raw_dump,
+                        "hashtags": payload.hashtags,
+                        "user_tags": [],
+                    }
+                )
+                init_is_priv = 1 if init_priv.private_post_restricted else 0
+                init_is_sens = 1 if init_priv.sensitive_media_restricted else 0
+                init_priv_src = "capture" if (init_is_priv or init_is_sens) else "default"
                 conn.execute(
                     """
                     INSERT INTO posts (
                         id, url, platform, shortcode, platform_post_id, author, caption, hashtags_json,
                         posted_at, top_comments_json, media_urls_json, media_type,
                         raw_captured_json, analysis_progress_json, evidence_revision,
-                        analysis_evidence_revision, analysis_stale, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 'pending_analysis', ?, ?)
+                        analysis_evidence_revision, analysis_stale,
+                        privacy_is_private, privacy_sensitive_media, privacy_source, privacy_revision, analysis_privacy_revision,
+                        status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?, ?, 1, 0, 'pending_analysis', ?, ?)
                     """,
                     (
                         post_id,
@@ -1141,6 +1220,9 @@ class Database:
                         payload.media_type,
                         _json_dumps(raw_dump),
                         _json_dumps(initial_progress),
+                        init_is_priv,
+                        init_is_sens,
+                        init_priv_src,
                         now,
                         now,
                     ),
@@ -1229,6 +1311,13 @@ class Database:
                 media_complete=media_complete_flag,
             )
 
+            row_keys = set(existing.keys())
+            existing_user_tags = _json_loads(existing["user_tags_json"], [])
+            cur_is_priv = bool(existing["privacy_is_private"]) if "privacy_is_private" in row_keys else False
+            cur_is_sens = bool(existing["privacy_sensitive_media"]) if "privacy_sensitive_media" in row_keys else False
+            cur_priv_src = str(existing["privacy_source"] or "default") if "privacy_source" in row_keys else "default"
+            cur_priv_rev = int(existing["privacy_revision"] or 1) if "privacy_revision" in row_keys else 1
+
             merged_raw = dict(old_raw)
             for key, val in raw_dump.items():
                 if key == "unsupported_media":
@@ -1243,7 +1332,7 @@ class Database:
                 elif key == "from_grid_tile":
                     if old_rank <= 1:
                         merged_raw["from_grid_tile"] = val
-                elif key in ("capture_complete", "media_complete", "caption_complete", "comments_complete"):
+                elif key in ("capture_complete", "media_complete", "caption_complete", "comments_complete", "raw_captured"):
                     continue
                 elif val not in (None, "", [], {}):
                     if key == "caption" and merged_caption:
@@ -1258,6 +1347,17 @@ class Database:
                         merged_raw["media_type"] = merged_media_type
                     else:
                         merged_raw[key] = val
+
+            merged_nested_raw, next_is_priv, next_is_sens, next_priv_src = merge_capture_privacy_and_raw_captured(
+                old_raw,
+                payload.raw_captured,
+                existing_is_private=cur_is_priv,
+                existing_sensitive_media=cur_is_sens,
+                existing_privacy_source=cur_priv_src,
+                merged_hashtags=merged_hashtags,
+                existing_user_tags=existing_user_tags,
+            )
+            merged_raw["raw_captured"] = merged_nested_raw
             merged_raw["media_urls"] = merged_media
             merged_raw["media_type"] = merged_media_type
             merged_raw["top_comments"] = merged_comments
@@ -1265,6 +1365,33 @@ class Database:
             merged_raw["completeness_resolved"] = completeness
             if media_merge_meta:
                 merged_raw["media_merge"] = media_merge_meta
+
+            old_priv_class = classify_post_privacy(
+                {
+                    "privacy_is_private": cur_is_priv,
+                    "privacy_sensitive_media": cur_is_sens,
+                    "privacy_source": cur_priv_src,
+                    "raw_captured": old_raw,
+                    "hashtags": old_tags,
+                    "user_tags": existing_user_tags,
+                }
+            )
+            new_priv_class = classify_post_privacy(
+                {
+                    "privacy_is_private": next_is_priv,
+                    "privacy_sensitive_media": next_is_sens,
+                    "privacy_source": next_priv_src,
+                    "raw_captured": merged_raw,
+                    "hashtags": merged_hashtags,
+                    "user_tags": existing_user_tags,
+                }
+            )
+            privacy_escalated = (
+                (not old_priv_class.private_post_restricted and new_priv_class.private_post_restricted)
+                or (not old_priv_class.sensitive_media_restricted and new_priv_class.sensitive_media_restricted)
+                or (bool(next_is_priv) != bool(cur_is_priv))
+                or (bool(next_is_sens) != bool(cur_is_sens))
+            )
 
             merged_author = existing["author"]
             if payload.author and payload.author.strip():
@@ -1293,14 +1420,14 @@ class Database:
                     "raw_captured": merged_raw,
                 }
             )
-            evidence_changed = before_fp != after_fp
+            evidence_changed = (before_fp != after_fp) or privacy_escalated
 
-            row_keys = set(existing.keys())
             cur_ev_rev = int(existing["evidence_revision"] or 1) if "evidence_revision" in row_keys else 1
             cur_stale = int(existing["analysis_stale"] or 0) if "analysis_stale" in row_keys else 0
             cur_reanalysis = int(existing["reanalysis_in_progress"] or 0) if "reanalysis_in_progress" in row_keys else 0
             snapshot_json = existing["previous_analysis_json"] if "previous_analysis_json" in row_keys else None
 
+            new_priv_rev = (cur_priv_rev + 1) if privacy_escalated else cur_priv_rev
             new_ev_rev = cur_ev_rev
             new_stale = cur_stale
             new_reanalysis = cur_reanalysis
@@ -1347,6 +1474,10 @@ class Database:
                     evidence_revision = ?,
                     analysis_stale = ?,
                     reanalysis_in_progress = ?,
+                    privacy_is_private = ?,
+                    privacy_sensitive_media = ?,
+                    privacy_source = ?,
+                    privacy_revision = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -1365,6 +1496,10 @@ class Database:
                     new_ev_rev,
                     new_stale,
                     new_reanalysis,
+                    1 if next_is_priv else 0,
+                    1 if next_is_sens else 0,
+                    next_priv_src,
+                    new_priv_rev,
                     now,
                     post_id,
                 ),
@@ -1431,6 +1566,203 @@ class Database:
             if k in json_map:
                 assignments.append(f"{json_map[k]} = ?")
                 values.append(_json_dumps(v) if v is not None else None)
+            elif k in ("signals_mismatch", "move_confirmed", "reanalysis_in_progress", "privacy_is_private", "privacy_sensitive_media"):
+                assignments.append(f"{k} = ?")
+                values.append(1 if v else 0)
+            else:
+                assignments.append(f"{k} = ?")
+                values.append(v)
+
+        if increment_edit_revision:
+            assignments.append("edit_revision = COALESCE(edit_revision, 0) + 1")
+
+        assignments.append("updated_at = ?")
+        now = utc_now_iso()
+        values.append(now)
+        values.append(post_id)
+
+        sql = f"UPDATE posts SET {', '.join(assignments)} WHERE id = ?"
+        with self.connect() as conn:
+            if job_lease is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                if not self._verify_job_lease_conn(conn, job_lease, now_iso=now):
+                    raise StaleLeaseError(f"Stale or expired lease blocked update_post_fields for post {post_id}")
+            conn.execute(sql, values)
+        return self.get_post(post_id)
+
+    def update_post_privacy(
+        self,
+        post_id: str,
+        *,
+        is_private: bool | None = None,
+        sensitive_media: bool | None = None,
+        confirmed_by_user: bool = False,
+    ) -> dict[str, Any] | None:
+        """
+        Explicit user-controlled privacy management.
+        Tightening privacy is always permitted. Relaxing an active private or
+        sensitive-media restriction requires explicit `confirmed_by_user=True`,
+        preserves all local evidence/annotations/previous valid analyses, and
+        increments `privacy_revision` cleanly.
+        """
+        if is_private is None and sensitive_media is None:
+            return self.get_post(post_id)
+
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if not row:
+                return None
+
+            row_keys = set(row.keys())
+            cur_dict = self.row_to_post_dict(row, include_history=False)
+            cur_class = classify_post_privacy(cur_dict)
+            cur_is_priv = bool(cur_class.private_post_restricted)
+            cur_is_sens = bool(cur_class.sensitive_media_restricted)
+            cur_priv_rev = int(row["privacy_revision"] or 1) if "privacy_revision" in row_keys else 1
+            cur_ev_rev = int(row["evidence_revision"] or 1) if "evidence_revision" in row_keys else 1
+
+            relaxing_private = is_private is False and cur_is_priv
+            relaxing_sensitive = sensitive_media is False and cur_is_sens
+            if (relaxing_private or relaxing_sensitive) and not confirmed_by_user:
+                raise PermissionError(
+                    "Explicit user confirmation (confirm_privacy_relaxation=true) is required to relax active privacy restrictions."
+                )
+
+            target_priv = cur_is_priv if is_private is None else bool(is_private)
+            target_sens = cur_is_sens if sensitive_media is None else bool(sensitive_media)
+            changed = (target_priv != cur_is_priv) or (target_sens != cur_is_sens)
+
+            raw_outer = _json_loads(row["raw_captured_json"], {})
+            hashtags = _json_loads(row["hashtags_json"], [])
+            user_tags = _json_loads(row["user_tags_json"], [])
+
+            if relaxing_private or relaxing_sensitive:
+                raw_outer = strip_privacy_flags_for_explicit_relaxation(
+                    raw_outer,
+                    clear_private=relaxing_private,
+                    clear_sensitive=relaxing_sensitive,
+                )
+            if relaxing_private:
+                hashtags = [t for t in hashtags if str(t or "").strip().lower().lstrip("#") not in _PRIVATE_POST_TAGS]
+                user_tags = [t for t in user_tags if str(t or "").strip().lower().lstrip("#") not in _PRIVATE_POST_TAGS]
+            if relaxing_sensitive:
+                hashtags = [t for t in hashtags if str(t or "").strip().lower().lstrip("#") not in _SENSITIVE_MEDIA_TAGS]
+                user_tags = [t for t in user_tags if str(t or "").strip().lower().lstrip("#") not in _SENSITIVE_MEDIA_TAGS]
+
+            nested = raw_outer.get("raw_captured") if isinstance(raw_outer.get("raw_captured"), dict) else {}
+            if not isinstance(nested, dict):
+                nested = {}
+            else:
+                nested = dict(nested)
+            if target_priv:
+                nested["is_private"] = True
+            if target_sens:
+                nested["sensitive_media"] = True
+            raw_outer["raw_captured"] = nested
+            raw_outer["hashtags"] = hashtags
+
+            new_priv_rev = (cur_priv_rev + 1) if changed else cur_priv_rev
+            new_ev_rev = (cur_ev_rev + 1) if changed else cur_ev_rev
+            new_stale = int(row["analysis_stale"] or 0)
+            snapshot_json = row["previous_analysis_json"] if "previous_analysis_json" in row_keys else None
+
+            if changed:
+                has_prior = bool(row["status"] in ("analyzed", "needs_review") or (row["ai_summary"] and row["analyzed_at"]))
+                if has_prior and not snapshot_json:
+                    snapshot_json = _json_dumps(self._build_analysis_snapshot_dict(row))
+                if has_prior or row["status"] == "analyzing":
+                    new_stale = 1
+                conn.execute(
+                    """
+                    UPDATE analysis_jobs
+                    SET followup_requested = 1, updated_at = ?
+                    WHERE post_id = ? AND status = 'running'
+                    """,
+                    (now, post_id),
+                )
+
+            conn.execute(
+                """
+                UPDATE posts
+                SET privacy_is_private = ?,
+                    privacy_sensitive_media = ?,
+                    privacy_source = 'user_explicit',
+                    privacy_revision = ?,
+                    evidence_revision = ?,
+                    analysis_stale = ?,
+                    previous_analysis_json = COALESCE(?, previous_analysis_json),
+                    raw_captured_json = ?,
+                    hashtags_json = ?,
+                    user_tags_json = ?,
+                    edit_revision = COALESCE(edit_revision, 0) + 1,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    1 if target_priv else 0,
+                    1 if target_sens else 0,
+                    new_priv_rev,
+                    new_ev_rev,
+                    new_stale,
+                    snapshot_json,
+                    _json_dumps(raw_outer),
+                    _json_dumps(hashtags),
+                    _json_dumps(user_tags),
+                    now,
+                    post_id,
+                ),
+            )
+            if changed:
+                ver_row = conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) AS max_ver FROM correction_history WHERE post_id = ?",
+                    (post_id,),
+                ).fetchone()
+                next_ver = int(ver_row["max_ver"]) + 1
+                conn.execute(
+                    """
+                    INSERT INTO correction_history (
+                        post_id, version, previous_json, updated_json,
+                        user_note, user_reason, user_tags_json, final_collection, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        post_id,
+                        next_ver,
+                        _json_dumps({"is_private": cur_is_priv, "sensitive_media": cur_is_sens}),
+                        _json_dumps({"is_private": target_priv, "sensitive_media": target_sens, "confirmed_by_user": bool(confirmed_by_user)}),
+                        row["user_note"],
+                        row["user_reason"],
+                        _json_dumps(user_tags),
+                        row["final_collection"],
+                        now,
+                    ),
+                )
+            updated_row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            return self.row_to_post_dict(updated_row) if updated_row else None
+        json_map = {
+            "hashtags": "hashtags_json",
+            "top_comments": "top_comments_json",
+            "media_urls": "media_urls_json",
+            "raw_captured": "raw_captured_json",
+            "media_paths": "media_paths_json",
+            "visual_descriptions": "visual_descriptions_json",
+            "tags": "tags_json",
+            "claims": "claims_json",
+            "fact_check_results": "fact_check_json",
+            "user_tags": "user_tags_json",
+            "unavailable_layers": "unavailable_layers_json",
+            "analysis_progress": "analysis_progress_json",
+            "embedding": "embedding_json",
+            "previous_analysis": "previous_analysis_json",
+        }
+        assignments: list[str] = []
+        values: list[Any] = []
+        for k, v in fields.items():
+            if k in json_map:
+                assignments.append(f"{json_map[k]} = ?")
+                values.append(_json_dumps(v) if v is not None else None)
             elif k in ("signals_mismatch", "move_confirmed", "reanalysis_in_progress"):
                 assignments.append(f"{k} = ?")
                 values.append(1 if v else 0)
@@ -1454,6 +1786,158 @@ class Database:
                     raise StaleLeaseError(f"Stale or expired lease blocked update_post_fields for post {post_id}")
             conn.execute(sql, values)
         return self.get_post(post_id)
+
+    def update_post_privacy(
+        self,
+        post_id: str,
+        *,
+        is_private: bool | None = None,
+        sensitive_media: bool | None = None,
+        confirmed_by_user: bool = False,
+    ) -> dict[str, Any] | None:
+        """
+        Explicit user-controlled privacy management.
+        Tightening privacy is always permitted. Relaxing an active private or
+        sensitive-media restriction requires explicit `confirmed_by_user=True`,
+        preserves all local evidence/annotations/previous valid analyses, and
+        increments `privacy_revision` cleanly.
+        """
+        if is_private is None and sensitive_media is None:
+            return self.get_post(post_id)
+
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if not row:
+                return None
+
+            row_keys = set(row.keys())
+            cur_dict = self.row_to_post_dict(row, include_history=False)
+            cur_class = classify_post_privacy(cur_dict)
+            cur_is_priv = bool(cur_class.private_post_restricted)
+            cur_is_sens = bool(cur_class.sensitive_media_restricted)
+            cur_priv_rev = int(row["privacy_revision"] or 1) if "privacy_revision" in row_keys else 1
+            cur_ev_rev = int(row["evidence_revision"] or 1) if "evidence_revision" in row_keys else 1
+
+            relaxing_private = is_private is False and cur_is_priv
+            relaxing_sensitive = sensitive_media is False and cur_is_sens
+            if (relaxing_private or relaxing_sensitive) and not confirmed_by_user:
+                raise PermissionError(
+                    "Explicit user confirmation (confirm_privacy_relaxation=true) is required to relax active privacy restrictions."
+                )
+
+            target_priv = cur_is_priv if is_private is None else bool(is_private)
+            target_sens = cur_is_sens if sensitive_media is None else bool(sensitive_media)
+            changed = (target_priv != cur_is_priv) or (target_sens != cur_is_sens)
+
+            raw_outer = _json_loads(row["raw_captured_json"], {})
+            hashtags = _json_loads(row["hashtags_json"], [])
+            user_tags = _json_loads(row["user_tags_json"], [])
+
+            if relaxing_private or relaxing_sensitive:
+                raw_outer = strip_privacy_flags_for_explicit_relaxation(
+                    raw_outer,
+                    clear_private=relaxing_private,
+                    clear_sensitive=relaxing_sensitive,
+                )
+            if relaxing_private:
+                hashtags = [t for t in hashtags if str(t or "").strip().lower().lstrip("#") not in _PRIVATE_POST_TAGS]
+                user_tags = [t for t in user_tags if str(t or "").strip().lower().lstrip("#") not in _PRIVATE_POST_TAGS]
+            if relaxing_sensitive:
+                hashtags = [t for t in hashtags if str(t or "").strip().lower().lstrip("#") not in _SENSITIVE_MEDIA_TAGS]
+                user_tags = [t for t in user_tags if str(t or "").strip().lower().lstrip("#") not in _SENSITIVE_MEDIA_TAGS]
+
+            nested = raw_outer.get("raw_captured") if isinstance(raw_outer.get("raw_captured"), dict) else {}
+            if not isinstance(nested, dict):
+                nested = {}
+            else:
+                nested = dict(nested)
+            if target_priv:
+                nested["is_private"] = True
+            if target_sens:
+                nested["sensitive_media"] = True
+            raw_outer["raw_captured"] = nested
+            raw_outer["hashtags"] = hashtags
+
+            new_priv_rev = (cur_priv_rev + 1) if changed else cur_priv_rev
+            new_ev_rev = (cur_ev_rev + 1) if changed else cur_ev_rev
+            new_stale = int(row["analysis_stale"] or 0)
+            snapshot_json = row["previous_analysis_json"] if "previous_analysis_json" in row_keys else None
+
+            if changed:
+                has_prior = bool(row["status"] in ("analyzed", "needs_review") or (row["ai_summary"] and row["analyzed_at"]))
+                if has_prior and not snapshot_json:
+                    snapshot_json = _json_dumps(self._build_analysis_snapshot_dict(row))
+                if has_prior or row["status"] == "analyzing":
+                    new_stale = 1
+                conn.execute(
+                    """
+                    UPDATE analysis_jobs
+                    SET followup_requested = 1, updated_at = ?
+                    WHERE post_id = ? AND status = 'running'
+                    """,
+                    (now, post_id),
+                )
+
+            conn.execute(
+                """
+                UPDATE posts
+                SET privacy_is_private = ?,
+                    privacy_sensitive_media = ?,
+                    privacy_source = 'user_explicit',
+                    privacy_revision = ?,
+                    evidence_revision = ?,
+                    analysis_stale = ?,
+                    previous_analysis_json = COALESCE(?, previous_analysis_json),
+                    raw_captured_json = ?,
+                    hashtags_json = ?,
+                    user_tags_json = ?,
+                    edit_revision = COALESCE(edit_revision, 0) + 1,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    1 if target_priv else 0,
+                    1 if target_sens else 0,
+                    new_priv_rev,
+                    new_ev_rev,
+                    new_stale,
+                    snapshot_json,
+                    _json_dumps(raw_outer),
+                    _json_dumps(hashtags),
+                    _json_dumps(user_tags),
+                    now,
+                    post_id,
+                ),
+            )
+            if changed:
+                ver_row = conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) AS max_ver FROM correction_history WHERE post_id = ?",
+                    (post_id,),
+                ).fetchone()
+                next_ver = int(ver_row["max_ver"]) + 1
+                conn.execute(
+                    """
+                    INSERT INTO correction_history (
+                        post_id, version, previous_json, updated_json,
+                        user_note, user_reason, user_tags_json, final_collection, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        post_id,
+                        next_ver,
+                        _json_dumps({"is_private": cur_is_priv, "sensitive_media": cur_is_sens}),
+                        _json_dumps({"is_private": target_priv, "sensitive_media": target_sens, "confirmed_by_user": bool(confirmed_by_user)}),
+                        row["user_note"],
+                        row["user_reason"],
+                        _json_dumps(user_tags),
+                        row["final_collection"],
+                        now,
+                    ),
+                )
+            updated_row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            return self.row_to_post_dict(updated_row) if updated_row else None
 
     def add_correction_history(
         self,
@@ -3361,15 +3845,28 @@ class Database:
         provider: str | None = None,
         model: str | None = None,
         job_lease: JobLeaseContext | dict[str, Any] | None = None,
+        expected_privacy_revision: int | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self.connect() as conn:
-            if job_lease is not None:
+            if job_lease is not None or expected_privacy_revision is not None:
                 conn.execute("BEGIN IMMEDIATE")
-                if not self._verify_job_lease_conn(conn, job_lease, now_iso=now):
+                if job_lease is not None and not self._verify_job_lease_conn(conn, job_lease, now_iso=now):
                     raise StaleLeaseError(
                         f"Stale or expired lease blocked checkpoint commit ({stage_key}) for post {post_id}"
                     )
+                if expected_privacy_revision is not None:
+                    p_row = conn.execute(
+                        "SELECT COALESCE(privacy_revision, 1) AS privacy_revision FROM posts WHERE id = ?",
+                        (post_id,),
+                    ).fetchone()
+                    if p_row is not None and int(p_row["privacy_revision"] or 1) != expected_privacy_revision:
+                        raise PrivacyRevokedMidRunError(
+                            f"Privacy revision changed ({expected_privacy_revision} -> {int(p_row['privacy_revision'] or 1)}) before committing checkpoint {stage_key}.",
+                            post_id=post_id,
+                            operation=f"checkpoint:{stage_key}",
+                            reason="privacy_revision_changed",
+                        )
             conn.execute(
                 """
                 INSERT INTO analysis_stage_checkpoints (
@@ -3548,12 +4045,13 @@ class Database:
         *,
         expected_edit_revision: int | None = None,
         expected_evidence_revision: int | None = None,
+        expected_privacy_revision: int | None = None,
         job_lease: JobLeaseContext | dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, bool]:
         """
         Atomically publishes analysis outputs while NEVER overwriting user-owned fields
         (`user_note`, `user_reason`, `user_tags_json`, `final_collection`, `move_confirmed`, `moved_at`),
-        and preventing outdated analysis from presenting as current when evidence changed mid-run.
+        and preventing outdated analysis from presenting as current when evidence or privacy changed mid-run.
         Returns (updated_post, user_edited_concurrently).
         """
         user_owned_keys = {
@@ -3568,6 +4066,11 @@ class Database:
             "evidence_revision",
             "analysis_evidence_revision",
             "analysis_stale",
+            "privacy_is_private",
+            "privacy_sensitive_media",
+            "privacy_source",
+            "privacy_revision",
+            "analysis_privacy_revision",
         }
         json_map = {
             "media_paths": "media_paths_json",
@@ -3586,7 +4089,10 @@ class Database:
                 raise StaleLeaseError(f"Stale or expired lease blocked publish_analysis_atomically for post {post_id}")
             row = conn.execute(
                 """
-                SELECT edit_revision, COALESCE(evidence_revision, 1) AS evidence_revision,
+                SELECT edit_revision,
+                       COALESCE(evidence_revision, 1) AS evidence_revision,
+                       COALESCE(privacy_revision, 1) AS privacy_revision,
+                       COALESCE(privacy_is_private, 0) AS privacy_is_private,
                        previous_analysis_json, status, ai_summary, analyzed_at
                 FROM posts WHERE id = ?
                 """,
@@ -3597,12 +4103,12 @@ class Database:
             current_rev = int(row["edit_revision"] or 0)
             concurrent_edit = expected_edit_revision is not None and current_rev != expected_edit_revision
             current_ev_rev = int(row["evidence_revision"] or 1)
+            current_priv_rev = int(row["privacy_revision"] or 1)
             stale_evidence_mid_run = expected_evidence_revision is not None and current_ev_rev > expected_evidence_revision
+            stale_privacy_mid_run = expected_privacy_revision is not None and current_priv_rev != expected_privacy_revision
 
-            if stale_evidence_mid_run:
-                # Material evidence changed while this run was executing: do NOT mark analysis current!
-                # Preserve prior valid analysis if one existed, or keep non-current status with analysis_stale=1,
-                # and ensure the active job flags follow-up refresh.
+            if stale_evidence_mid_run or stale_privacy_mid_run:
+                # Material evidence or privacy changed while this run was executing: NEVER mark stale output current!
                 conn.execute(
                     """
                     UPDATE analysis_jobs
@@ -3614,7 +4120,10 @@ class Database:
                 has_prior = bool(row["previous_analysis_json"]) or (
                     row["status"] in ("analyzed", "needs_review") and bool(row["ai_summary"]) and bool(row["analyzed_at"])
                 )
-                non_current_status = row["status"] if has_prior else "pending_analysis"
+                if stale_privacy_mid_run and bool(row["privacy_is_private"]):
+                    non_current_status = "needs_review" if not has_prior else row["status"]
+                else:
+                    non_current_status = row["status"] if has_prior else "pending_analysis"
                 conn.execute(
                     """
                     UPDATE posts
@@ -3628,7 +4137,7 @@ class Database:
                     WHERE id = ?
                     """,
                     (
-                        int(expected_evidence_revision),
+                        int(expected_evidence_revision if expected_evidence_revision is not None else current_ev_rev),
                         non_current_status,
                         _json_dumps(analysis_fields["analysis_progress"]) if "analysis_progress" in analysis_fields else None,
                         now,
@@ -3646,8 +4155,9 @@ class Database:
                 "last_error = NULL",
                 "analysis_stale = 0",
                 "analysis_evidence_revision = ?",
+                "analysis_privacy_revision = ?",
             ]
-            values: list[Any] = [analyzed_rev]
+            values: list[Any] = [analyzed_rev, current_priv_rev]
             for k, v in analysis_fields.items():
                 if k in user_owned_keys:
                     continue
@@ -3732,5 +4242,82 @@ class Database:
                         post_id,
                     ),
                 )
+            updated = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            return self.row_to_post_dict(updated) if updated else None
+
+    def record_privacy_revoked_state(
+        self,
+        post_id: str,
+        *,
+        reason: str,
+        unavailable_layers: Sequence[str] = (),
+        progress: dict[str, Any] | None = None,
+        job_lease: JobLeaseContext | dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Records an honest privacy-restricted state after mid-run privacy escalation/revocation.
+        - Discards pending/stale cloud results without overwriting prior valid local evidence/notes.
+        - Deletes incompatible external checkpoints while retaining local OCR/audio extraction.
+        """
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if job_lease is not None and not self._verify_job_lease_conn(conn, job_lease, now_iso=now):
+                raise StaleLeaseError(f"Stale or expired lease blocked record_privacy_revoked_state for post {post_id}")
+            row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if not row:
+                return None
+
+            row_keys = set(row.keys())
+            existing_unavail = _json_loads(row["unavailable_layers_json"], [])
+            merged_unavail = list(existing_unavail)
+            for layer in unavailable_layers:
+                if layer and layer not in merged_unavail:
+                    merged_unavail.append(layer)
+            if "cloud_privacy_restricted" not in merged_unavail:
+                merged_unavail.append("cloud_privacy_restricted")
+
+            conn.execute(
+                "DELETE FROM analysis_stage_checkpoints WHERE post_id = ? AND stage_key IN ('vision', 'reconcile', 'factcheck')",
+                (post_id,),
+            )
+
+            cur_priv_rev = int(row["privacy_revision"] or 1) if "privacy_revision" in row_keys else 1
+            cur_ev_rev = int(row["evidence_revision"] or 1) if "evidence_revision" in row_keys else 1
+            cur_summary = str(row["ai_summary"] or "").strip()
+            notice = "[Privacy-restricted — post restricted mid-run; stale cloud results withheld]"
+            new_summary = cur_summary if cur_summary else notice
+
+            conn.execute(
+                """
+                UPDATE posts
+                SET status = 'needs_review',
+                    ai_summary = ?,
+                    unavailable_layers_json = ?,
+                    reanalysis_in_progress = 0,
+                    reanalysis_last_error = NULL,
+                    last_error = ?,
+                    analysis_stale = 0,
+                    analysis_evidence_revision = ?,
+                    analysis_privacy_revision = ?,
+                    analysis_progress_json = COALESCE(?, analysis_progress_json),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_summary,
+                    _json_dumps(merged_unavail),
+                    f"Privacy restriction enforced ({reason}).",
+                    cur_ev_rev,
+                    cur_priv_rev,
+                    _json_dumps(progress) if progress is not None else None,
+                    now,
+                    post_id,
+                ),
+            )
+            conn.execute(
+                "UPDATE analysis_jobs SET followup_requested = 0, updated_at = ? WHERE post_id = ? AND status = 'running'",
+                (now, post_id),
+            )
             updated = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
             return self.row_to_post_dict(updated) if updated else None

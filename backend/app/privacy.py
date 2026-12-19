@@ -1,4 +1,4 @@
-"""Centralized outbound privacy boundary for cloud AI analysis and external web searches."""
+"""Centralized outbound privacy boundary, durable privacy merge helpers, and pre-dispatch guards."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 from typing import Any, Sequence
 
 from app.config import Settings
+from app.providers.base import ProviderError
 
 CLOUD_PRIVACY_POLICY_VERSION = "2"
 
@@ -19,6 +20,7 @@ _PRIVATE_POST_TAGS = frozenset({"private", "private-post", "personal-only", "con
 
 _SENSITIVE_MEDIA_FLAG_KEYS = ("sensitive_media", "private_media", "skip_cloud_media", "is_sensitive")
 _PRIVATE_POST_FLAG_KEYS = ("is_private", "private", "private_post", "privacy")
+ALL_PRIVACY_METADATA_KEYS = frozenset((*_SENSITIVE_MEDIA_FLAG_KEYS, *_PRIVATE_POST_FLAG_KEYS))
 
 _EXPLICIT_TRUE_STRINGS = frozenset({"true", "1", "yes", "on", "restricted", "private", "sensitive"})
 _EXPLICIT_FALSE_STRINGS = frozenset({"false", "0", "no", "off", "public", "none", ""})
@@ -47,6 +49,31 @@ _USABLE_STOPWORDS = frozenset(
 )
 
 
+class PrivacyRevokedMidRunError(ProviderError):
+    """
+    Raised immediately when live persisted privacy state changes or blocks an
+    outbound dispatch or stale checkpoint/publication attempt.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        post_id: str | None = None,
+        operation: str = "outbound_dispatch",
+        reason: str = "privacy_revoked",
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=409,
+            error_category="privacy_revoked",
+            requires_manual_action=False,
+        )
+        self.post_id = post_id
+        self.operation = operation
+        self.reason = reason
+
+
 def _interpret_conservative_flag(value: Any, *, key: str) -> tuple[bool, bool]:
     """
     Interprets a privacy/sensitivity metadata field conservatively.
@@ -68,7 +95,6 @@ def _interpret_conservative_flag(value: Any, *, key: str) -> tuple[bool, bool]:
         if low in _EXPLICIT_TRUE_STRINGS:
             return True, False
         return True, True
-    # Lists, dicts, etc. are ambiguous -> treat conservatively as restricted.
     return True, True
 
 
@@ -101,9 +127,9 @@ class PostPrivacyClassification:
     """
     Effective privacy regime distinguishing the four security/privacy levels:
     1. local_only_mode: global LOCAL_ONLY_MODE=true (zero outbound HTTP/search/cloud LLM).
-    2. cloud_media_upload_restricted: global CLOUD_ALLOW_MEDIA_UPLOAD=false (withholds media & media-derived evidence from external services).
-    3. sensitive_media_restricted: post-level sensitive media / ambiguous sensitivity (withholds images/frames/audio/OCR/transcripts/visuals/search/similar-post leaks).
-    4. private_post_restricted: post-level private content / #private / ambiguous privacy (withholds entire post from external cloud LLM & search; prefers local-only or honest needs_review state).
+    2. cloud_media_upload_restricted: global CLOUD_ALLOW_MEDIA_UPLOAD=false.
+    3. sensitive_media_restricted: post-level sensitive media / ambiguous sensitivity.
+    4. private_post_restricted: post-level private content / #private / ambiguous privacy.
     """
 
     local_only_mode: bool = False
@@ -164,6 +190,119 @@ def resolve_target_is_external_cloud(settings: Settings | None) -> bool:
     return True
 
 
+def _extract_flags_from_mapping(cand: dict[str, Any] | None) -> tuple[bool, bool, bool]:
+    """Returns (private_post, sensitive_media, ambiguous) from one dict."""
+    if not isinstance(cand, dict):
+        return False, False, False
+    priv = False
+    sens = False
+    amb = False
+    for key in _SENSITIVE_MEDIA_FLAG_KEYS:
+        if key in cand:
+            res, is_amb = _interpret_conservative_flag(cand.get(key), key=key)
+            sens = sens or res
+            amb = amb or is_amb
+    for key in _PRIVATE_POST_FLAG_KEYS:
+        if key in cand:
+            res, is_amb = _interpret_conservative_flag(cand.get(key), key=key)
+            priv = priv or res
+            amb = amb or is_amb
+    return priv, sens, amb
+
+
+def merge_capture_privacy_and_raw_captured(
+    old_raw_outer: dict[str, Any] | None,
+    new_nested_raw: dict[str, Any] | None,
+    *,
+    existing_is_private: bool = False,
+    existing_sensitive_media: bool = False,
+    existing_privacy_source: str = "default",
+    merged_hashtags: Sequence[str] = (),
+    existing_user_tags: Sequence[str] = (),
+) -> tuple[dict[str, Any], bool, bool, str]:
+    """
+    Monotonically merges nested `raw_captured` metadata during untrusted POST /posts/capture recaptures.
+    - Non-privacy fields (e.g. likes/metrics) update cleanly without erasing prior privacy flags.
+    - Missing, partial, engagement-only, or explicit false privacy flags in untrusted recaptures
+      NEVER weaken existing privacy restrictions.
+    - Ambiguous or conflicting privacy signals resolve conservatively as restricted.
+    Returns (merged_nested_raw, is_private, sensitive_media, privacy_source).
+    """
+    old_outer = old_raw_outer if isinstance(old_raw_outer, dict) else {}
+    old_nested = old_outer.get("raw_captured") if isinstance(old_outer.get("raw_captured"), dict) else {}
+    inc_nested = new_nested_raw if isinstance(new_nested_raw, dict) else {}
+
+    merged_nested: dict[str, Any] = dict(old_nested)
+    for k, v in inc_nested.items():
+        if k in ALL_PRIVACY_METADATA_KEYS:
+            continue
+        if v is not None:
+            merged_nested[k] = v
+
+    old_priv_flag, old_sens_flag, old_amb = _extract_flags_from_mapping(old_nested)
+    top_priv_flag, top_sens_flag, top_amb = _extract_flags_from_mapping(old_outer)
+    new_priv_flag, new_sens_flag, new_amb = _extract_flags_from_mapping(inc_nested)
+
+    tag_priv = False
+    tag_sens = False
+    for raw_tag in [*merged_hashtags, *existing_user_tags]:
+        norm_tag = str(raw_tag or "").strip().lower().lstrip("#")
+        if norm_tag in _PRIVATE_POST_TAGS:
+            tag_priv = True
+        elif norm_tag in _SENSITIVE_MEDIA_TAGS:
+            tag_sens = True
+
+    final_priv = bool(existing_is_private or old_priv_flag or top_priv_flag or new_priv_flag or tag_priv)
+    final_sens = bool(existing_sensitive_media or old_sens_flag or top_sens_flag or new_sens_flag or tag_sens)
+
+    # Preserve or escalate conservative canonical flags inside merged nested raw_captured
+    if final_priv:
+        merged_nested["is_private"] = True
+        if "privacy" in merged_nested:
+            merged_nested["privacy"] = "private"
+    elif "privacy" in inc_nested and inc_nested.get("privacy") is not None:
+        merged_nested["privacy"] = inc_nested.get("privacy")
+
+    if final_sens:
+        merged_nested["sensitive_media"] = True
+
+    if (new_priv_flag or new_sens_flag or new_amb or tag_priv or tag_sens) and existing_privacy_source != "user_explicit":
+        final_source = "capture"
+    elif (final_priv or final_sens) and existing_privacy_source == "default":
+        final_source = "capture"
+    elif (new_priv_flag and not existing_is_private) or (new_sens_flag and not existing_sensitive_media):
+        final_source = "capture"
+    else:
+        final_source = existing_privacy_source or "default"
+
+    return merged_nested, final_priv, final_sens, final_source
+
+
+def strip_privacy_flags_for_explicit_relaxation(
+    raw_outer: dict[str, Any] | None,
+    *,
+    clear_private: bool,
+    clear_sensitive: bool,
+) -> dict[str, Any]:
+    """Removes capture-level privacy flags from raw_captured JSON only on explicit user relaxation."""
+    out = dict(raw_outer or {}) if isinstance(raw_outer, dict) else {}
+    keys_to_clear: set[str] = set()
+    if clear_private:
+        keys_to_clear.update(_PRIVATE_POST_FLAG_KEYS)
+    if clear_sensitive:
+        keys_to_clear.update(_SENSITIVE_MEDIA_FLAG_KEYS)
+
+    for k in keys_to_clear:
+        out.pop(k, None)
+    nested = out.get("raw_captured")
+    if isinstance(nested, dict):
+        cleaned_nested = dict(nested)
+        for k in keys_to_clear:
+            cleaned_nested.pop(k, None)
+        out["raw_captured"] = cleaned_nested
+    return out
+
+
 def classify_post_privacy(
     post: dict[str, Any] | None,
     *,
@@ -172,7 +311,7 @@ def classify_post_privacy(
 ) -> PostPrivacyClassification:
     """
     Computes conservative post privacy classification across global settings,
-    metadata flags, hashtags/user_tags, and prior privacy restriction markers.
+    durable post-level privacy columns, metadata flags, and hashtags/user_tags.
     """
     pol = policy or resolve_outbound_privacy_policy(settings)
     local_only = bool(settings.local_only_mode) if settings is not None else False
@@ -183,20 +322,19 @@ def classify_post_privacy(
     ambiguous = False
 
     if isinstance(post, dict):
+        if bool(post.get("privacy_is_private")):
+            private_post = True
+        if bool(post.get("privacy_sensitive_media")):
+            sensitive_media = True
+
         raw_cap = post.get("raw_captured") if isinstance(post.get("raw_captured"), dict) else {}
         nested_raw = raw_cap.get("raw_captured") if isinstance(raw_cap.get("raw_captured"), dict) else {}
 
         for cand in (post, raw_cap, nested_raw):
-            for key in _SENSITIVE_MEDIA_FLAG_KEYS:
-                if key in cand:
-                    res, amb = _interpret_conservative_flag(cand.get(key), key=key)
-                    sensitive_media = sensitive_media or res
-                    ambiguous = ambiguous or amb
-            for key in _PRIVATE_POST_FLAG_KEYS:
-                if key in cand:
-                    res, amb = _interpret_conservative_flag(cand.get(key), key=key)
-                    private_post = private_post or res
-                    ambiguous = ambiguous or amb
+            c_priv, c_sens, c_amb = _extract_flags_from_mapping(cand)
+            private_post = private_post or c_priv
+            sensitive_media = sensitive_media or c_sens
+            ambiguous = ambiguous or c_amb
 
         for tag_key in ("user_tags", "hashtags"):
             for raw_tag in post.get(tag_key) or []:
@@ -213,6 +351,78 @@ def classify_post_privacy(
         private_post_restricted=private_post,
         ambiguous_classification=ambiguous,
     )
+
+
+def ensure_outbound_privacy_allowed(
+    db: Any,
+    settings: Settings,
+    *,
+    post_id: str | None = None,
+    expected_privacy_revision: int | None = None,
+    operation: str = "outbound_dispatch",
+    similar_post_ids: Sequence[str] = (),
+) -> PostPrivacyClassification | None:
+    """
+    Centralized live pre-dispatch privacy guard executed immediately before any external
+    vision, reconciliation, fact-check, or web search call (without holding DB write locks).
+    Revalidates persisted live DB privacy state for the target post and any referenced similar posts.
+    """
+    if db is None:
+        return None
+
+    target_is_cloud = resolve_target_is_external_cloud(settings)
+    live_class: PostPrivacyClassification | None = None
+
+    if post_id:
+        live_post = db.get_post(post_id)
+        if live_post is not None:
+            current_priv_rev = int(live_post.get("privacy_revision") or 1)
+            live_class = classify_post_privacy(live_post, settings=settings)
+
+            if expected_privacy_revision is not None and current_priv_rev != expected_privacy_revision:
+                raise PrivacyRevokedMidRunError(
+                    f"Privacy state changed mid-run for post {post_id} ({expected_privacy_revision} -> {current_priv_rev}).",
+                    post_id=post_id,
+                    operation=operation,
+                    reason="privacy_revision_changed",
+                )
+
+            op_low = (operation or "").strip().lower()
+            is_search_op = op_low in ("web_search", "factcheck", "factcheck_pass", "factcheck_evaluation")
+
+            if live_class.private_post_restricted and (target_is_cloud or is_search_op):
+                raise PrivacyRevokedMidRunError(
+                    f"Private post restriction active for post {post_id}; outbound {operation} blocked.",
+                    post_id=post_id,
+                    operation=operation,
+                    reason="private_post_restricted",
+                )
+
+            if op_low in ("vision", "vision_description") and live_class.derived_media_evidence_restricted and (
+                target_is_cloud or live_class.sensitive_media_restricted or live_class.private_post_restricted
+            ):
+                raise PrivacyRevokedMidRunError(
+                    f"Media privacy restriction active for post {post_id}; outbound vision upload blocked.",
+                    post_id=post_id,
+                    operation=operation,
+                    reason="derived_media_evidence_restricted",
+                )
+
+    pol = resolve_outbound_privacy_policy(settings)
+    if similar_post_ids and target_is_cloud:
+        for sp_id in similar_post_ids:
+            if not sp_id:
+                continue
+            sp_row = db.get_post(sp_id)
+            if sp_row is None or _is_similar_post_restricted_for_cloud(sp_row, policy=pol):
+                raise PrivacyRevokedMidRunError(
+                    f"Similar post {sp_id} became privacy-restricted before outbound {operation} dispatch.",
+                    post_id=post_id,
+                    operation=operation,
+                    reason="similar_post_restricted",
+                )
+
+    return live_class
 
 
 def collect_private_annotation_fragments(post: dict[str, Any] | None) -> tuple[str, ...]:
@@ -410,9 +620,11 @@ def is_media_cloud_restricted(
     """
     classification = classify_post_privacy(post, settings=settings, policy=policy)
     if settings is not None and not resolve_target_is_external_cloud(settings):
-        # Local mock/ollama or local_only_mode never sends media bytes off-device; however,
-        # explicit post-level flags & CLOUD_ALLOW_MEDIA_UPLOAD=false still govern derived outbound filtering.
-        if settings.llm_provider.strip().lower() in ("mock", "ollama") and not classification.sensitive_media_restricted and not classification.private_post_restricted:
+        if (
+            settings.llm_provider.strip().lower() in ("mock", "ollama")
+            and not classification.sensitive_media_restricted
+            and not classification.private_post_restricted
+        ):
             return False
     return classification.derived_media_evidence_restricted
 
@@ -429,7 +641,6 @@ def _is_similar_post_restricted_for_cloud(
     if sp_unavail & {"cloud_privacy_restricted", "reconciliation_privacy_restricted", "visual_privacy_restricted", "factcheck_privacy_restricted"}:
         return True
     if not policy.allow_media_upload:
-        # When global cloud media upload is disabled, do not export summaries from past posts that were derived from media.
         if sp.get("visual_descriptions") or sp.get("ocr_text") or sp.get("transcript"):
             return True
     return False
@@ -449,15 +660,11 @@ def prepare_reconciliation_inputs(
 ) -> dict[str, Any]:
     """
     Builds the privacy-filtered payload used for outbound reconciliation prompt construction and input fingerprinting.
-    - Excludes private notes/reasons/tags, post URLs, usernames, signed media URLs, and excess comments by default.
-    - Withholds OCR text, transcripts, audio metadata, and visual descriptions whenever media or the post is privacy-restricted.
-    - Excludes similar posts that are private, media-sensitive, or contain derived restricted evidence.
     """
     pol = policy or resolve_outbound_privacy_policy(settings)
     post_priv = classify_post_privacy(post, settings=settings, policy=pol)
     frags = collect_private_annotation_fragments(post)
 
-    # Explicitly private posts must never export content to outbound reconciliation payloads.
     if post_priv.private_post_restricted:
         return {
             "privacy_restricted": True,

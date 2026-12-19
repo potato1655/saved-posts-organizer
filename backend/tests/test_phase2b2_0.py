@@ -861,8 +861,8 @@ def test_factcheck_sanitization_exclusions_checkpoints_and_policy_recovery(tmp_p
     run_post_analysis(db, settings, router, p_rec["id"])
     assert len(ddgs_queries) == ddgs_locked
 
-    # Now user removes #private -> privacy fingerprint changes -> fact-check runs cleanly using valid mock claim
-    db.update_post_fields(p_rec["id"], {"hashtags": ["energy"]})
+    # Now user explicitly relaxes privacy -> privacy_revision changes -> skipped checkpoint invalidated
+    db.update_post_privacy(p_rec["id"], is_private=False, confirmed_by_user=True)
     # Override reconcile stub to extract checkable claim from caption on public post
     calls_before_pub = len(ddgs_queries)
     res_pub, st_pub = run_fact_check_pass(

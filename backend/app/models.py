@@ -122,6 +122,16 @@ class PostUpdateRequest(BaseModel):
     user_tags: list[str] | None = None
     final_collection: str | None = None
     reanalyze: bool = False
+    is_private: bool | None = None
+    sensitive_media: bool | None = None
+    confirm_privacy_relaxation: bool = False
+
+
+class PostPrivacyUpdateRequest(BaseModel):
+    is_private: bool | None = None
+    sensitive_media: bool | None = None
+    confirm_privacy_relaxation: bool = False
+    reanalyze: bool = False
 
 
 class ConfirmMoveRequest(BaseModel):
@@ -191,6 +201,9 @@ class PostResponse(BaseModel):
     analysis_evidence_revision: int = 0
     analysis_stale: bool = False
     evidence_changed: bool = False
+    privacy_is_private: bool = False
+    privacy_sensitive_media: bool = False
+    privacy_revision: int = 1
     unavailable_layers: list[str] = Field(default_factory=list)
     analysis_progress: AnalysisProgressModel | dict[str, Any] | None = None
     created_at: str

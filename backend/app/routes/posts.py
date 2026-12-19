@@ -14,6 +14,7 @@ from app.logging_setup import get_stage_logger
 from app.models import (
     ConfirmMoveRequest,
     PostCaptureRequest,
+    PostPrivacyUpdateRequest,
     PostResponse,
     PostUpdateRequest,
 )
@@ -69,6 +70,9 @@ def _to_post_response(post: dict[str, Any]) -> PostResponse:
         analysis_evidence_revision=int(post.get("analysis_evidence_revision", 0) or 0),
         analysis_stale=bool(post.get("analysis_stale", False)),
         evidence_changed=bool(post.get("evidence_changed", False)),
+        privacy_is_private=bool(post.get("privacy_is_private", False)),
+        privacy_sensitive_media=bool(post.get("privacy_sensitive_media", False)),
+        privacy_revision=int(post.get("privacy_revision", 1) or 1),
         unavailable_layers=post.get("unavailable_layers", []),
         analysis_progress=post.get("analysis_progress"),
         created_at=post["created_at"],
@@ -200,6 +204,20 @@ def update_post(post_id: str, payload: PostUpdateRequest, request: Request) -> P
 
     updated_post = db.update_post_fields(post_id, updates, increment_edit_revision=bool(updates)) or existing
 
+    if payload.is_private is not None or payload.sensitive_media is not None:
+        try:
+            updated_post = (
+                db.update_post_privacy(
+                    post_id,
+                    is_private=payload.is_private,
+                    sensitive_media=payload.sensitive_media,
+                    confirmed_by_user=payload.confirm_privacy_relaxation,
+                )
+                or updated_post
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     if updates:
         updated_snapshot = {
             "user_note": updated_post.get("user_note"),
@@ -243,6 +261,43 @@ def update_post(post_id: str, payload: PostUpdateRequest, request: Request) -> P
             )
 
     refreshed = db.get_post(post_id) or updated_post
+    return _to_post_response(refreshed)
+
+
+@router.post("/{post_id}/privacy", response_model=PostResponse)
+def update_post_privacy_endpoint(post_id: str, payload: PostPrivacyUpdateRequest, request: Request) -> PostResponse:
+    """Explicit authenticated endpoint to tighten or intentionally relax per-post privacy controls."""
+    db = request.app.state.db
+    settings = request.app.state.settings
+    existing = db.get_post(post_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    try:
+        updated = db.update_post_privacy(
+            post_id,
+            is_private=payload.is_private,
+            sensitive_media=payload.sensitive_media,
+            confirmed_by_user=payload.confirm_privacy_relaxation,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if payload.reanalyze:
+        try:
+            db.enqueue_reanalysis_safely(
+                post_id,
+                job_type="reanalyze",
+                max_attempts=settings.queue_max_retries,
+                progress=build_initial_progress(
+                    captured_at=existing.get("created_at"),
+                    capture_detail="Post queued for re-analysis after privacy update.",
+                ),
+            )
+        except AnalysisOwnershipConflictError:
+            pass
+
+    refreshed = db.get_post(post_id) or updated or existing
     return _to_post_response(refreshed)
 
 

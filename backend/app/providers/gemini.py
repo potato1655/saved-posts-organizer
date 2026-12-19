@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import mimetypes
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 import httpx
 
 from app.providers.base import (
@@ -55,6 +55,7 @@ class GeminiProvider(LLMProvider):
         image_paths: list[Path] | None = None,
         expect_json: bool = False,
         temperature: float = 0.2,
+        preflight_check: Callable[[], None] | None = None,
     ) -> LLMResponse:
         if not self.api_key:
             raise ProviderUnavailableError("GEMINI_API_KEY is not configured")
@@ -72,6 +73,9 @@ class GeminiProvider(LLMProvider):
             body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
         if expect_json:
             body["generationConfig"]["responseMimeType"] = "application/json"
+
+        if preflight_check is not None:
+            preflight_check()
 
         try:
             if self._client is not None:
