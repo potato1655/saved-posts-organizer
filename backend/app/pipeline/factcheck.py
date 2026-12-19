@@ -10,13 +10,14 @@ from urllib.parse import urlsplit, urlunsplit
 
 from app.config import Settings
 from app.containment import AnalysisDispatchBlockedError, ensure_analysis_dispatch_allowed
-from app.db import utc_now_iso
+from app.db import StaleLeaseError, utc_now_iso
 from app.logging_setup import get_stage_logger
 from app.privacy import (
     OutboundPrivacyPolicy,
     PrivacyRevokedMidRunError,
+    StaleEvidenceMidRunError,
     classify_post_privacy,
-    ensure_outbound_privacy_allowed,
+    ensure_outbound_dispatch_authorized,
     resolve_outbound_privacy_policy,
     sanitize_outbound_text,
     sanitize_search_query_detailed,
@@ -331,6 +332,9 @@ def evaluate_fact_check_pass(
     restricted_evidence_texts: Sequence[str] = (),
     search_fn: Callable[[str], Any] | None = None,
     expected_privacy_revision: int | None = None,
+    expected_evidence_revision: int | None = None,
+    job_lease: Any = None,
+    similar_post_dependencies: Sequence[dict[str, Any]] = (),
 ) -> tuple[list[dict[str, Any]], str, bool]:
     """
     Fact-checks extracted factual claims in a separate pass and reports
@@ -360,6 +364,23 @@ def evaluate_fact_check_pass(
         return [], "skipped_privacy_restricted", False
 
     ensure_analysis_dispatch_allowed(router.db, router.settings, operation="factcheck_pass")
+    require_strict = bool(
+        expected_privacy_revision is not None
+        or expected_evidence_revision is not None
+        or job_lease is not None
+    )
+    if eff_settings is not None:
+        ensure_outbound_dispatch_authorized(
+            router.db,
+            eff_settings,
+            post_id=str(post_id) if post_id else None,
+            expected_privacy_revision=expected_privacy_revision,
+            expected_evidence_revision=expected_evidence_revision,
+            job_lease=job_lease,
+            operation="factcheck_pass",
+            similar_post_dependencies=similar_post_dependencies,
+            require_post_record=require_strict,
+        )
 
     derived_restricted: list[str] = [str(x) for x in restricted_evidence_texts if str(x or "").strip()]
     if post_privacy.derived_media_evidence_restricted:
@@ -383,13 +404,17 @@ def evaluate_fact_check_pass(
 
     for idx, claim in enumerate(checkable[:5]):
         live_post = (router.db.get_post(str(post_id)) if post_id and getattr(router, "db", None) is not None else None) or post
-        if post_id and eff_settings is not None:
-            ensure_outbound_privacy_allowed(
+        if eff_settings is not None and (post_id or similar_post_dependencies or require_strict):
+            ensure_outbound_dispatch_authorized(
                 router.db,
                 eff_settings,
-                post_id=str(post_id),
+                post_id=str(post_id) if post_id else None,
                 expected_privacy_revision=expected_privacy_revision,
+                expected_evidence_revision=expected_evidence_revision,
+                job_lease=job_lease,
                 operation="web_search",
+                similar_post_dependencies=similar_post_dependencies,
+                require_post_record=require_strict,
             )
         live_priv = classify_post_privacy(live_post, settings=eff_settings, policy=eff_policy)
         claim_restricted_pool = list(derived_restricted)
@@ -421,13 +446,17 @@ def evaluate_fact_check_pass(
             )
             continue
 
-        if post_id and eff_settings is not None:
-            ensure_outbound_privacy_allowed(
+        if eff_settings is not None and (post_id or similar_post_dependencies or require_strict):
+            ensure_outbound_dispatch_authorized(
                 router.db,
                 eff_settings,
-                post_id=str(post_id),
+                post_id=str(post_id) if post_id else None,
                 expected_privacy_revision=expected_privacy_revision,
+                expected_evidence_revision=expected_evidence_revision,
+                job_lease=job_lease,
                 operation="web_search",
+                similar_post_dependencies=similar_post_dependencies,
+                require_post_record=require_strict,
             )
         outcome = execute_web_search(
             search_query,
@@ -486,13 +515,17 @@ def evaluate_fact_check_pass(
         )
 
         try:
-            if post_id and eff_settings is not None:
-                ensure_outbound_privacy_allowed(
+            if eff_settings is not None and (post_id or similar_post_dependencies or require_strict):
+                ensure_outbound_dispatch_authorized(
                     router.db,
                     eff_settings,
-                    post_id=str(post_id),
+                    post_id=str(post_id) if post_id else None,
                     expected_privacy_revision=expected_privacy_revision,
+                    expected_evidence_revision=expected_evidence_revision,
+                    job_lease=job_lease,
                     operation="factcheck_evaluation",
+                    similar_post_dependencies=similar_post_dependencies,
+                    require_post_record=require_strict,
                 )
             resp = router.generate(
                 prompt,
@@ -502,8 +535,20 @@ def evaluate_fact_check_pass(
                 expect_json=True,
                 temperature=0.0,
                 expected_privacy_revision=expected_privacy_revision,
+                expected_evidence_revision=expected_evidence_revision,
+                job_lease=job_lease,
+                similar_post_dependencies=similar_post_dependencies,
+                require_post_record=require_strict,
             )
-        except (AnalysisDispatchBlockedError, PrivacyRevokedMidRunError, RateLimitError, BudgetExceededError, ProviderUnavailableError) as exc:
+        except (
+            AnalysisDispatchBlockedError,
+            PrivacyRevokedMidRunError,
+            StaleEvidenceMidRunError,
+            StaleLeaseError,
+            RateLimitError,
+            BudgetExceededError,
+            ProviderUnavailableError,
+        ) as exc:
             log.warning(
                 "Fact-check aborted on provider/containment error",
                 extra={"claim_index": idx, "error_type": type(exc).__name__, "error_category": getattr(exc, "error_category", None)},

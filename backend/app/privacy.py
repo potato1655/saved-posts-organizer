@@ -15,8 +15,12 @@ _URL_RE = re.compile(r"(?i)\b(?:https?|blob|data):[^\s<>\"')\]]+")
 _EMAIL_RE = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
 _HANDLE_RE = re.compile(r"(?<![\w.])@[A-Za-z0-9_.]{2,32}\b")
 
-_SENSITIVE_MEDIA_TAGS = frozenset({"sensitive", "personal-sensitive", "no-cloud-media"})
-_PRIVATE_POST_TAGS = frozenset({"private", "private-post", "personal-only", "confidential", "do-not-upload"})
+_SENSITIVE_MEDIA_TAGS = frozenset(
+    {"sensitive", "sensitive-media", "personal-sensitive", "no-cloud-media", "private-media"}
+)
+_PRIVATE_POST_TAGS = frozenset(
+    {"private", "private-post", "personal-only", "confidential", "do-not-upload", "is-private"}
+)
 
 _SENSITIVE_MEDIA_FLAG_KEYS = ("sensitive_media", "private_media", "skip_cloud_media", "is_sensitive")
 _PRIVATE_POST_FLAG_KEYS = ("is_private", "private", "private_post", "privacy")
@@ -49,6 +53,26 @@ _USABLE_STOPWORDS = frozenset(
 )
 
 
+def normalize_privacy_tag(raw_tag: Any) -> str:
+    """Canonical tag normalization matching hashtags, user tags, and underscores/spaces."""
+    return str(raw_tag or "").strip().lower().lstrip("#").replace("_", "-").replace(" ", "-")
+
+
+def extract_tag_privacy_flags(tags: Sequence[Any] | None) -> tuple[bool, bool]:
+    """Returns (has_private_tag, has_sensitive_tag) across a tag collection."""
+    has_priv = False
+    has_sens = False
+    for raw_tag in tags or ():
+        norm_tag = normalize_privacy_tag(raw_tag)
+        if not norm_tag:
+            continue
+        if norm_tag in _PRIVATE_POST_TAGS:
+            has_priv = True
+        elif norm_tag in _SENSITIVE_MEDIA_TAGS:
+            has_sens = True
+    return has_priv, has_sens
+
+
 class PrivacyRevokedMidRunError(ProviderError):
     """
     Raised immediately when live persisted privacy state changes or blocks an
@@ -67,6 +91,50 @@ class PrivacyRevokedMidRunError(ProviderError):
             message,
             status_code=409,
             error_category="privacy_revoked",
+            requires_manual_action=False,
+        )
+        self.post_id = post_id
+        self.operation = operation
+        self.reason = reason
+
+
+class DependencyPrivacyRevokedError(PrivacyRevokedMidRunError):
+    """
+    Raised when a tracked related-post dependency becomes restricted, missing,
+    or changes privacy/evidence revision mid-run or prior to checkpoint reuse.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        post_id: str | None = None,
+        dependency_post_id: str | None = None,
+        operation: str = "outbound_dispatch",
+        reason: str = "similar_post_restricted",
+    ) -> None:
+        super().__init__(message, post_id=post_id, operation=operation, reason=reason)
+        self.dependency_post_id = dependency_post_id
+
+
+class StaleEvidenceMidRunError(ProviderError):
+    """
+    Raised when a post's material evidence revision changes mid-run or a required
+    record is missing prior to outbound dispatch or fallback.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        post_id: str | None = None,
+        operation: str = "outbound_dispatch",
+        reason: str = "evidence_revision_changed",
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=409,
+            error_category="stale_evidence",
             requires_manual_action=False,
         )
         self.post_id = post_id
@@ -243,14 +311,7 @@ def merge_capture_privacy_and_raw_captured(
     top_priv_flag, top_sens_flag, top_amb = _extract_flags_from_mapping(old_outer)
     new_priv_flag, new_sens_flag, new_amb = _extract_flags_from_mapping(inc_nested)
 
-    tag_priv = False
-    tag_sens = False
-    for raw_tag in [*merged_hashtags, *existing_user_tags]:
-        norm_tag = str(raw_tag or "").strip().lower().lstrip("#")
-        if norm_tag in _PRIVATE_POST_TAGS:
-            tag_priv = True
-        elif norm_tag in _SENSITIVE_MEDIA_TAGS:
-            tag_sens = True
+    tag_priv, tag_sens = extract_tag_privacy_flags([*merged_hashtags, *existing_user_tags])
 
     final_priv = bool(existing_is_private or old_priv_flag or top_priv_flag or new_priv_flag or tag_priv)
     final_sens = bool(existing_sensitive_media or old_sens_flag or top_sens_flag or new_sens_flag or tag_sens)
@@ -337,12 +398,9 @@ def classify_post_privacy(
             ambiguous = ambiguous or c_amb
 
         for tag_key in ("user_tags", "hashtags"):
-            for raw_tag in post.get(tag_key) or []:
-                norm_tag = str(raw_tag or "").strip().lower().lstrip("#")
-                if norm_tag in _PRIVATE_POST_TAGS:
-                    private_post = True
-                elif norm_tag in _SENSITIVE_MEDIA_TAGS:
-                    sensitive_media = True
+            t_priv, t_sens = extract_tag_privacy_flags(post.get(tag_key) or [])
+            private_post = private_post or t_priv
+            sensitive_media = sensitive_media or t_sens
 
     return PostPrivacyClassification(
         local_only_mode=local_only,
@@ -353,21 +411,114 @@ def classify_post_privacy(
     )
 
 
-def ensure_outbound_privacy_allowed(
+def build_similar_post_dependencies(
+    similar_posts: Sequence[dict[str, Any]] | None,
+    *,
+    policy: OutboundPrivacyPolicy | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Returns revision-pinned dependency descriptors for non-restricted similar posts included
+    in reconciliation without persisting any private source text in checkpoint metadata.
+    """
+    pol = policy or OutboundPrivacyPolicy()
+    deps_by_id: dict[str, dict[str, Any]] = {}
+    for sp in similar_posts or ():
+        if not isinstance(sp, dict):
+            continue
+        sp_id = str(sp.get("id") or "").strip()
+        if not sp_id or _is_similar_post_restricted_for_cloud(sp, policy=pol):
+            continue
+        deps_by_id[sp_id] = {
+            "post_id": sp_id,
+            "privacy_revision": int(sp.get("privacy_revision") or 1),
+            "evidence_revision": int(sp.get("evidence_revision") or 1),
+        }
+    return [deps_by_id[k] for k in sorted(deps_by_id)]
+
+
+def validate_similar_post_dependencies(
+    db: Any,
+    settings: Settings | None,
+    dependencies: Sequence[dict[str, Any]] | None,
+) -> tuple[bool, str | None, str | None]:
+    """
+    Fails closed unless every tracked similar-post dependency still exists, remains
+    unrestricted for outbound reuse, and retains matching privacy and evidence revisions.
+    Returns (is_valid, offending_post_id, failure_reason).
+    """
+    deps = [d for d in (dependencies or ()) if isinstance(d, dict) and str(d.get("post_id") or "").strip()]
+    if not deps:
+        return True, None, None
+    if db is None:
+        first_id = str(deps[0].get("post_id") or "").strip() or None
+        return False, first_id, "missing_database"
+
+    pol = resolve_outbound_privacy_policy(settings)
+    for dep in deps:
+        dep_id = str(dep.get("post_id") or "").strip()
+        sp_row = db.get_post(dep_id)
+        if sp_row is None:
+            return False, dep_id, "similar_post_missing"
+        if _is_similar_post_restricted_for_cloud(sp_row, policy=pol):
+            return False, dep_id, "similar_post_restricted"
+        cur_priv_rev = int(sp_row.get("privacy_revision") or 1)
+        cur_ev_rev = int(sp_row.get("evidence_revision") or 1)
+        if dep.get("privacy_revision") is not None and cur_priv_rev != int(dep["privacy_revision"]):
+            return False, dep_id, "similar_post_privacy_changed"
+        if dep.get("evidence_revision") is not None and cur_ev_rev != int(dep["evidence_revision"]):
+            return False, dep_id, "similar_post_evidence_changed"
+    return True, None, None
+
+
+def ensure_outbound_dispatch_authorized(
     db: Any,
     settings: Settings,
     *,
     post_id: str | None = None,
     expected_privacy_revision: int | None = None,
+    expected_evidence_revision: int | None = None,
+    job_lease: Any = None,
     operation: str = "outbound_dispatch",
     similar_post_ids: Sequence[str] = (),
+    similar_post_dependencies: Sequence[dict[str, Any]] = (),
+    require_post_record: bool = False,
 ) -> PostPrivacyClassification | None:
     """
-    Centralized live pre-dispatch privacy guard executed immediately before any external
-    vision, reconciliation, fact-check, or web search call (without holding DB write locks).
-    Revalidates persisted live DB privacy state for the target post and any referenced similar posts.
+    Centralized live pre-dispatch authorization guard executed immediately before any
+    external vision, reconciliation, fact-check, web-search, or fallback call.
+    Validates current job ownership, persisted privacy & evidence revisions, target privacy
+    state, and related-post dependency revisions without holding SQLite write transactions.
     """
+    require_strict = bool(
+        require_post_record
+        or expected_privacy_revision is not None
+        or expected_evidence_revision is not None
+        or job_lease is not None
+    )
+
+    if job_lease is not None:
+        if db is None:
+            raise PrivacyRevokedMidRunError(
+                f"Missing database for lease-verified {operation} dispatch.",
+                post_id=post_id,
+                operation=operation,
+                reason="missing_database",
+            )
+        if not db.is_job_lease_valid(job_lease):
+            from app.db import StaleLeaseError
+
+            raise StaleLeaseError(
+                f"Stale or expired lease blocked outbound {operation} dispatch for post {post_id}."
+            )
+
     if db is None:
+        if require_strict and post_id:
+            raise PrivacyRevokedMidRunError(
+                f"Missing database for strict outbound {operation} dispatch.",
+                post_id=post_id,
+                operation=operation,
+                reason="missing_database",
+            )
         return None
 
     target_is_cloud = resolve_target_is_external_cloud(settings)
@@ -375,8 +526,17 @@ def ensure_outbound_privacy_allowed(
 
     if post_id:
         live_post = db.get_post(post_id)
-        if live_post is not None:
+        if live_post is None:
+            if require_strict:
+                raise StaleEvidenceMidRunError(
+                    f"Required post record {post_id} missing prior to outbound {operation} dispatch.",
+                    post_id=post_id,
+                    operation=operation,
+                    reason="post_missing",
+                )
+        else:
             current_priv_rev = int(live_post.get("privacy_revision") or 1)
+            current_ev_rev = int(live_post.get("evidence_revision") or 1)
             live_class = classify_post_privacy(live_post, settings=settings)
 
             if expected_privacy_revision is not None and current_priv_rev != expected_privacy_revision:
@@ -385,6 +545,14 @@ def ensure_outbound_privacy_allowed(
                     post_id=post_id,
                     operation=operation,
                     reason="privacy_revision_changed",
+                )
+
+            if expected_evidence_revision is not None and current_ev_rev != expected_evidence_revision:
+                raise StaleEvidenceMidRunError(
+                    f"Material evidence changed mid-run for post {post_id} ({expected_evidence_revision} -> {current_ev_rev}).",
+                    post_id=post_id,
+                    operation=operation,
+                    reason="evidence_revision_changed",
                 )
 
             op_low = (operation or "").strip().lower()
@@ -408,21 +576,62 @@ def ensure_outbound_privacy_allowed(
                     reason="derived_media_evidence_restricted",
                 )
 
+    if similar_post_dependencies:
+        deps_ok, bad_id, bad_reason = validate_similar_post_dependencies(db, settings, similar_post_dependencies)
+        if not deps_ok:
+            raise DependencyPrivacyRevokedError(
+                f"Related post dependency {bad_id} failed live authorization ({bad_reason}) prior to {operation}.",
+                post_id=post_id,
+                dependency_post_id=bad_id,
+                operation=operation,
+                reason=bad_reason or "similar_post_restricted",
+            )
+
     pol = resolve_outbound_privacy_policy(settings)
-    if similar_post_ids and target_is_cloud:
+    checked_ids = {str(d.get("post_id") or "").strip() for d in similar_post_dependencies if isinstance(d, dict)}
+    if similar_post_ids and (target_is_cloud or bool(similar_post_dependencies)):
         for sp_id in similar_post_ids:
-            if not sp_id:
+            if not sp_id or sp_id in checked_ids:
                 continue
             sp_row = db.get_post(sp_id)
             if sp_row is None or _is_similar_post_restricted_for_cloud(sp_row, policy=pol):
-                raise PrivacyRevokedMidRunError(
+                raise DependencyPrivacyRevokedError(
                     f"Similar post {sp_id} became privacy-restricted before outbound {operation} dispatch.",
                     post_id=post_id,
+                    dependency_post_id=sp_id,
                     operation=operation,
                     reason="similar_post_restricted",
                 )
 
     return live_class
+
+
+def ensure_outbound_privacy_allowed(
+    db: Any,
+    settings: Settings,
+    *,
+    post_id: str | None = None,
+    expected_privacy_revision: int | None = None,
+    expected_evidence_revision: int | None = None,
+    job_lease: Any = None,
+    operation: str = "outbound_dispatch",
+    similar_post_ids: Sequence[str] = (),
+    similar_post_dependencies: Sequence[dict[str, Any]] = (),
+    require_post_record: bool = False,
+) -> PostPrivacyClassification | None:
+    """Compatibility wrapper forwarding to centralized ensure_outbound_dispatch_authorized."""
+    return ensure_outbound_dispatch_authorized(
+        db,
+        settings,
+        post_id=post_id,
+        expected_privacy_revision=expected_privacy_revision,
+        expected_evidence_revision=expected_evidence_revision,
+        job_lease=job_lease,
+        operation=operation,
+        similar_post_ids=similar_post_ids,
+        similar_post_dependencies=similar_post_dependencies,
+        require_post_record=require_post_record,
+    )
 
 
 def collect_private_annotation_fragments(post: dict[str, Any] | None) -> tuple[str, ...]:

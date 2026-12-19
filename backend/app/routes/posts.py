@@ -179,16 +179,6 @@ def update_post(post_id: str, payload: PostUpdateRequest, request: Request) -> P
     if not existing:
         raise HTTPException(status_code=404, detail="Post not found")
 
-    previous_snapshot = {
-        "user_note": existing.get("user_note"),
-        "user_reason": existing.get("user_reason"),
-        "user_tags": existing.get("user_tags", []),
-        "final_collection": existing.get("final_collection"),
-        "suggested_collection": existing.get("suggested_collection"),
-        "why_saved": existing.get("why_saved"),
-        "tags": existing.get("tags", []),
-    }
-
     updates: dict[str, Any] = {}
     if payload.user_note is not None:
         updates["user_note"] = payload.user_note
@@ -199,44 +189,22 @@ def update_post(post_id: str, payload: PostUpdateRequest, request: Request) -> P
     if payload.final_collection is not None:
         clean_col = payload.final_collection.strip()
         updates["final_collection"] = clean_col or None
-        if clean_col:
-            db.ensure_collection(clean_col, is_existing_instagram=False)
 
-    updated_post = db.update_post_fields(post_id, updates, increment_edit_revision=bool(updates)) or existing
-
-    if payload.is_private is not None or payload.sensitive_media is not None:
-        try:
-            updated_post = (
-                db.update_post_privacy(
-                    post_id,
-                    is_private=payload.is_private,
-                    sensitive_media=payload.sensitive_media,
-                    confirmed_by_user=payload.confirm_privacy_relaxation,
-                )
-                or updated_post
+    try:
+        updated_post = (
+            db.apply_post_update_atomically(
+                post_id,
+                fields=updates,
+                is_private=payload.is_private,
+                sensitive_media=payload.sensitive_media,
+                confirmed_by_user=payload.confirm_privacy_relaxation,
+                increment_edit_revision=True,
+                record_history=True,
             )
-        except PermissionError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    if updates:
-        updated_snapshot = {
-            "user_note": updated_post.get("user_note"),
-            "user_reason": updated_post.get("user_reason"),
-            "user_tags": updated_post.get("user_tags", []),
-            "final_collection": updated_post.get("final_collection"),
-            "suggested_collection": updated_post.get("suggested_collection"),
-            "why_saved": updated_post.get("why_saved"),
-            "tags": updated_post.get("tags", []),
-        }
-        db.add_correction_history(
-            post_id=post_id,
-            previous=previous_snapshot,
-            updated=updated_snapshot,
-            user_note=updated_post.get("user_note"),
-            user_reason=updated_post.get("user_reason"),
-            user_tags=updated_post.get("user_tags", []),
-            final_collection=updated_post.get("final_collection"),
+            or existing
         )
+    except (PermissionError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if payload.reanalyze:
         try:
@@ -280,7 +248,7 @@ def update_post_privacy_endpoint(post_id: str, payload: PostPrivacyUpdateRequest
             sensitive_media=payload.sensitive_media,
             confirmed_by_user=payload.confirm_privacy_relaxation,
         )
-    except PermissionError as exc:
+    except (PermissionError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if payload.reanalyze:

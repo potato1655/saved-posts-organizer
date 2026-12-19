@@ -144,7 +144,7 @@ def test_default_ddgs_timeout_retry_and_unrelated_stage_reuse_via_pipeline(tmp_p
     fc_cp = db.get_stage_checkpoints(post["id"]).get("factcheck")
     assert fc_cp is not None
     assert fc_cp["status"] == "completed"
-    assert fc_cp["algorithm_version"] == STAGE_ALGORITHM_VERSIONS["factcheck"] == "4"
+    assert fc_cp["algorithm_version"] == STAGE_ALGORITHM_VERSIONS["factcheck"] == "5"
 
 
 def test_default_ddgs_failure_modes_mixed_and_local_only(tmp_path: Path, monkeypatch):

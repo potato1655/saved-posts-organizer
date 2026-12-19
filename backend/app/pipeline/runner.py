@@ -28,13 +28,17 @@ from app.pipeline.collections import choose_collection
 from app.pipeline.embeddings import find_similar_posts, update_post_embedding
 from app.pipeline.factcheck import evaluate_fact_check_pass, run_fact_check_pass
 from app.privacy import (
+    DependencyPrivacyRevokedError,
     PrivacyRevokedMidRunError,
+    StaleEvidenceMidRunError,
+    build_similar_post_dependencies,
     classify_post_privacy,
-    ensure_outbound_privacy_allowed,
+    ensure_outbound_dispatch_authorized,
     is_media_cloud_restricted,
     prepare_reconciliation_inputs,
     resolve_outbound_privacy_policy,
     resolve_target_is_external_cloud,
+    validate_similar_post_dependencies,
 )
 from app.pipeline.media import (
     MediaExtractionResult,
@@ -225,6 +229,31 @@ def run_post_analysis(
         except StaleLeaseError:
             log.warning("Stopping stale worker cooperatively after lease loss")
             raise
+        except StaleEvidenceMidRunError as exc:
+            log.warning(
+                "Aborted analysis run after mid-run material evidence change",
+                extra={"reason": exc.reason, "operation": exc.operation},
+            )
+            try:
+                tracker.fail_active_stage("Material evidence changed mid-run; aborted stale dispatch.")
+                final_prog = tracker.complete_pipeline("stale_refresh_needed")
+                aborted_post = db.record_stale_evidence_abort(
+                    post_id,
+                    expected_evidence_revision=expected_evidence_revision,
+                    progress=final_prog,
+                    job_lease=active_lease,
+                )
+            except StaleLeaseError:
+                raise
+            if owned_lease is not None:
+                committed = db.complete_job(
+                    owned_lease.job_id,
+                    claim_token=owned_lease.claim_token,
+                    claim_generation=owned_lease.claim_generation,
+                )
+                if not committed:
+                    raise StaleLeaseError(f"Lost lease ownership before stale-evidence abort completion for post {post_id}")
+            return aborted_post or db.get_post(post_id) or post
         except AnalysisDispatchBlockedError as exc:
             safe_err = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
             try:
@@ -880,6 +909,13 @@ def _run_pipeline_stages(
                 operation="vision",
                 reason="privacy_revision_changed",
             )
+        if int(live_post_before_vision.get("evidence_revision") or 1) != expected_evidence_revision:
+            raise StaleEvidenceMidRunError(
+                f"Evidence revision changed ({expected_evidence_revision} -> {int(live_post_before_vision.get('evidence_revision') or 1)}) before vision stage.",
+                post_id=post_id,
+                operation="vision",
+                reason="evidence_revision_changed",
+            )
         post = live_post_before_vision
     tracker.start_stage("vision", "Describing visual content...")
     privacy_policy = resolve_outbound_privacy_policy(settings)
@@ -956,6 +992,8 @@ def _run_pipeline_stages(
             post_id=post_id,
             media_type=post.get("media_type", "unknown"),
             expected_privacy_revision=expected_privacy_revision,
+            expected_evidence_revision=expected_evidence_revision,
+            job_lease=job_lease,
         )
         vis_status = (
             "unavailable"
@@ -988,468 +1026,562 @@ def _run_pipeline_stages(
     else:
         tracker.finish_stage("vision", "completed", f"Described {len(media_res.image_paths)} image/frame(s).{vis_reused_note}")
 
-    # 6. Similar past posts & user corrections
-    tracker.start_stage("similar_posts", "Retrieving similar past posts and corrections...")
-    similar_posts = (
-        similar_posts_fn(post)
-        if similar_posts_fn is not None
-        else find_similar_posts(db, settings, post, top_k=settings.max_similar_posts)
-    )
-    existing_collections = [c["name"] for c in db.list_collections()]
-    tracker.finish_stage(
-        "similar_posts",
-        "completed",
-        f"Retrieved {len(similar_posts)} similar past post(s)." if similar_posts else "No similar analyzed posts yet.",
-    )
+    for dep_attempt in range(2):
+        if dep_attempt > 0:
+            checkpoints = db.get_stage_checkpoints(post_id)
 
-    # 7. Reconciliation LLM call across all signals (checkpointed)
-    _assert_lease_if_bound(db, job_lease, post_id)
-    ensure_analysis_dispatch_allowed(db, settings, operation="reconciliation")
-    # Revalidate live persisted privacy state right after similar_posts retrieval (prevents TOCTOU race)
-    live_post_before_rec = db.get_post(post_id)
-    if live_post_before_rec is not None:
-        if int(live_post_before_rec.get("privacy_revision") or 1) != expected_privacy_revision:
-            raise PrivacyRevokedMidRunError(
-                f"Privacy revision changed ({expected_privacy_revision} -> {int(live_post_before_rec.get('privacy_revision') or 1)}) before reconciliation.",
-                post_id=post_id,
-                operation="reconciliation",
-                reason="privacy_revision_changed",
+        try:
+            # 6. Similar past posts & user corrections
+            tracker.start_stage("similar_posts", "Retrieving similar past posts and corrections...")
+            similar_posts = (
+                similar_posts_fn(post)
+                if similar_posts_fn is not None
+                else find_similar_posts(db, settings, post, top_k=settings.max_similar_posts)
             )
-        post = live_post_before_rec
-    # Reload fresh DB rows for retrieved similar_posts so concurrently marked private/sensitive posts are caught
-    refreshed_similar: list[dict[str, Any]] = []
-    for sp in similar_posts:
-        sp_id = str(sp.get("id") or "").strip()
-        fresh_sp = db.get_post(sp_id) if sp_id else None
-        refreshed_similar.append(fresh_sp if fresh_sp is not None else sp)
-    similar_posts = refreshed_similar
-    post_privacy = classify_post_privacy(post, settings=settings, policy=privacy_policy)
-    privacy_fp["post"] = post_privacy.fingerprint()
-    tracker.start_stage("reconcile", "Reconciling signals with AI model...")
-    rec_provider, rec_model = active_llm_descriptor(settings, modality="text")
-    rec_outbound_payload = prepare_reconciliation_inputs(
-        post,
-        ocr_text=ocr_res.combined_text,
-        transcript=audio_res.transcript,
-        audio_classification=audio_res.classification,
-        visual_descriptions=visual_descriptions,
-        existing_collections=existing_collections,
-        similar_posts=similar_posts,
-        policy=privacy_policy,
-        settings=settings,
-    )
-    rec_in_fp = fingerprint_data(rec_outbound_payload)
-    rec_cfg_fp = fingerprint_data(
-        {
-            "provider": rec_provider,
-            "model": rec_model,
-            "local_only_mode": settings.local_only_mode,
-            "privacy": privacy_fp,
-        }
-    )
-    rec_cp = select_reusable_checkpoint(
-        checkpoints,
-        "reconcile",
-        input_fp=rec_in_fp,
-        config_fp=rec_cfg_fp,
-        post_dir=post_dir,
-        force_reanalysis=force_full_reanalysis,
-    )
-    reconcile_withheld_private = bool(post_privacy.private_post_restricted and target_is_external_cloud)
-    if rec_cp is not None:
-        ro = rec_cp["output"]
-        reconciled = ReconciledAnalysis(
-            about=str(ro.get("about") or ""),
-            content_type=str(ro.get("content_type") or "other"),
-            summary=str(ro.get("summary") or ""),
-            tags=list(ro.get("tags") or []),
-            claims=list(ro.get("claims") or []),
-            why_saved=str(ro.get("why_saved") or ""),
-            suggested_collection=ro.get("suggested_collection"),
-            confidence=float(ro.get("confidence") or 0.0),
-            signals_mismatch=bool(ro.get("signals_mismatch")),
-            signals_mismatch_reason=ro.get("signals_mismatch_reason"),
-            raw_json=dict(ro.get("raw_json") or {}),
-        )
-        rec_reused_note = " (reused checkpoint)"
-    elif reconcile_withheld_private:
-        reconciled = ReconciledAnalysis(
-            about="Private post withheld from external cloud AI.",
-            content_type="general",
-            summary="Private post preserved locally; external cloud analysis was withheld by privacy policy.",
-            tags=[],
-            claims=[],
-            why_saved="Private post preserved locally.",
-            suggested_collection=None,
-            propose_new_collection=False,
-            confidence=0.0,
-            signals_mismatch=False,
-            signals_mismatch_reason=None,
-            raw_json={"privacy_restricted": True, "reason": "private_post_restricted"},
-        )
-        db.upsert_stage_checkpoint(
-            post_id=post_id,
-            stage_key="reconcile",
-            input_fingerprint=rec_in_fp,
-            config_fingerprint=rec_cfg_fp,
-            algorithm_version=STAGE_ALGORITHM_VERSIONS["reconcile"],
-            status="skipped",
-            output={
-                "about": reconciled.about,
-                "content_type": reconciled.content_type,
-                "summary": reconciled.summary,
-                "tags": reconciled.tags,
-                "claims": reconciled.claims,
-                "why_saved": reconciled.why_saved,
-                "suggested_collection": reconciled.suggested_collection,
-                "confidence": reconciled.confidence,
-                "signals_mismatch": reconciled.signals_mismatch,
-                "signals_mismatch_reason": reconciled.signals_mismatch_reason,
-                "raw_json": reconciled.raw_json,
-            },
-            provider="local_privacy_guard",
-            model="withheld",
-            job_lease=job_lease,
-            expected_privacy_revision=expected_privacy_revision,
-        )
-        rec_reused_note = ""
-    else:
-        reconciled = reconcile_post_signals(
-            router,
-            settings,
-            post,
-            ocr_text=ocr_res.combined_text,
-            transcript=audio_res.transcript,
-            audio_classification=audio_res.classification,
-            visual_descriptions=visual_descriptions,
-            existing_collections=existing_collections,
-            similar_posts=similar_posts,
-            privacy_policy=privacy_policy,
-            expected_privacy_revision=expected_privacy_revision,
-        )
-        db.upsert_stage_checkpoint(
-            post_id=post_id,
-            stage_key="reconcile",
-            input_fingerprint=rec_in_fp,
-            config_fingerprint=rec_cfg_fp,
-            algorithm_version=STAGE_ALGORITHM_VERSIONS["reconcile"],
-            status="completed",
-            output={
-                "about": reconciled.about,
-                "content_type": reconciled.content_type,
-                "summary": reconciled.summary,
-                "tags": reconciled.tags,
-                "claims": reconciled.claims,
-                "why_saved": reconciled.why_saved,
-                "suggested_collection": reconciled.suggested_collection,
-                "confidence": reconciled.confidence,
-                "signals_mismatch": reconciled.signals_mismatch,
-                "signals_mismatch_reason": reconciled.signals_mismatch_reason,
-                "raw_json": reconciled.raw_json,
-            },
-            provider=rec_provider,
-            model=rec_model,
-            job_lease=job_lease,
-            expected_privacy_revision=expected_privacy_revision,
-        )
-        rec_reused_note = ""
-
-    if reconcile_withheld_private:
-        tracker.finish_stage(
-            "reconcile",
-            "skipped",
-            f"Private post withheld from external cloud AI (kept locally; review needed).{rec_reused_note}",
-        )
-    else:
-        tracker.finish_stage(
-            "reconcile",
-            "completed",
-            f"Type '{reconciled.content_type}', confidence {reconciled.confidence:.2f}"
-            + (" (needs review)" if reconciled.confidence < settings.confidence_threshold else "")
-            + (" [signals mismatch]" if reconciled.signals_mismatch else "")
-            + rec_reused_note,
-        )
-
-    # 8. Collection suggestion refinement (checkpointed, local deterministic personalization)
-    tracker.start_stage("collection", "Evaluating collection recommendation...")
-    col_in_fp = fingerprint_data(
-        {
-            "about": reconciled.about,
-            "summary": reconciled.summary,
-            "tags": reconciled.tags,
-            "suggested_collection": reconciled.suggested_collection,
-            "existing_collections": existing_collections,
-            "final_collection": post.get("final_collection"),
-            "user_note": post.get("user_note"),
-            "user_reason": post.get("user_reason"),
-            "user_tags": post.get("user_tags") or [],
-            "similar_collections": [
-                (sp.get("id"), sp.get("final_collection") or sp.get("suggested_collection"))
-                for sp in similar_posts
-            ],
-        }
-    )
-    col_cfg_fp = fingerprint_data({"algo": "collection_pref_v2"})
-    col_cp = select_reusable_checkpoint(
-        checkpoints,
-        "collection",
-        input_fp=col_in_fp,
-        config_fp=col_cfg_fp,
-        post_dir=post_dir,
-        force_reanalysis=force_full_reanalysis,
-    )
-    if col_cp is not None:
-        suggested_collection = col_cp["output"].get("suggested_collection")
-        proposed_new = bool(col_cp["output"].get("proposed_new"))
-        col_reused_note = " (reused checkpoint)"
-    else:
-        if collection_suggester_fn is not None:
-            suggested_collection, proposed_new = collection_suggester_fn(
-                post=post,
-                reconciled=reconciled,
-                existing_collections=existing_collections,
-                similar_posts=similar_posts,
+            existing_collections = [c["name"] for c in db.list_collections()]
+            tracker.finish_stage(
+                "similar_posts",
+                "completed",
+                f"Retrieved {len(similar_posts)} similar past post(s)." if similar_posts else "No similar analyzed posts yet.",
             )
-        else:
-            suggested_collection, proposed_new = choose_collection(
-                post=post,
-                reconciled=reconciled,
-                existing_collections=existing_collections,
-                similar_posts=similar_posts,
-            )
-        db.upsert_stage_checkpoint(
-            post_id=post_id,
-            stage_key="collection",
-            input_fingerprint=col_in_fp,
-            config_fingerprint=col_cfg_fp,
-            algorithm_version=STAGE_ALGORITHM_VERSIONS["collection"],
-            status="completed",
-            output={"suggested_collection": suggested_collection, "proposed_new": proposed_new},
-            job_lease=job_lease,
-        )
-        col_reused_note = ""
 
-    tracker.finish_stage(
-        "collection",
-        "completed",
-        f"Suggested '{suggested_collection or 'None'}'"
-        + (" (new collection proposed)" if proposed_new else " (matched existing collection)")
-        + col_reused_note,
-    )
-
-    # Low confidence -> needs_review
-    final_status = "needs_review" if reconciled.confidence < settings.confidence_threshold else "analyzed"
-
-    extracted_combined = "\n\n".join(
-        part
-        for part in [
-            f"Caption: {post.get('caption') or ''}",
-            f"OCR: {ocr_res.combined_text}" if ocr_res.combined_text else "",
-            f"Transcript ({audio_res.classification}): {audio_res.transcript}" if audio_res.transcript else "",
-            (
-                f"Unavailable analysis layers (media missing/invalid): {', '.join(media_res.unavailable_layers)}"
-                if media_res.unavailable_layers
-                else ""
-            ),
-        ]
-        if part
-    )
-
-    summary_text = reconciled.summary
-    if media_res.unavailable_layers:
-        if "thumbnail_only" in media_res.unavailable_layers:
-            notice = f"[Thumbnail-only analysis — video unavailable; unavailable layers: {', '.join(media_res.unavailable_layers)}]"
-        else:
-            notice = f"[Incomplete analysis — unavailable layers: {', '.join(media_res.unavailable_layers)}]"
-        if not summary_text.startswith(notice):
-            summary_text = f"{notice} {summary_text}".strip()
-
-    # 9. Separate fact-check pass (checkpointed cleanly; incomplete evaluations never marked completed)
-    tracker.start_stage("factcheck", "Checking extracted factual claims...")
-    fc_provider, fc_model = active_llm_descriptor(settings, modality="text")
-    restricted_ev_texts: list[str] = []
-    if post_privacy.derived_media_evidence_restricted or media_cloud_restricted:
-        restricted_ev_texts = [
-            x
-            for x in [
-                ocr_res.combined_text,
-                audio_res.transcript,
-                *list(post.get("visual_descriptions") or []),
-                *prior_cached_visuals,
-            ]
-            if str(x or "").strip()
-        ]
-    fc_in_fp = fingerprint_data(
-        {
-            "claims": reconciled.claims,
-            "restricted_evidence_fp": fingerprint_data(restricted_ev_texts) if restricted_ev_texts else "",
-            "private_post_restricted": post_privacy.private_post_restricted,
-        }
-    )
-    fc_cfg_fp = fingerprint_data(
-        {
-            "local_only_mode": settings.local_only_mode,
-            "provider": fc_provider,
-            "model": fc_model,
-            "privacy": privacy_fp,
-        }
-    )
-    fc_cp = select_reusable_checkpoint(
-        checkpoints,
-        "factcheck",
-        input_fp=fc_in_fp,
-        config_fp=fc_cfg_fp,
-        post_dir=post_dir,
-        force_reanalysis=force_full_reanalysis,
-    )
-    fact_check_results: list[dict[str, Any]] = []
-    fact_check_status = "not_applicable"
-    fc_reused_note = ""
-    if fc_cp is not None:
-        fact_check_results = list(fc_cp["output"].get("results") or [])
-        fact_check_status = str(fc_cp["output"].get("status") or "not_applicable")
-        fc_reused_note = " (reused checkpoint)"
-    else:
-        fc_has_failures = False
-        if post_privacy.private_post_restricted:
-            fact_check_results, fact_check_status, fc_has_failures = [], "skipped_privacy_restricted", False
-        elif reconciled.claims:
+            # 7. Reconciliation LLM call across all signals (checkpointed)
             _assert_lease_if_bound(db, job_lease, post_id)
-            ensure_analysis_dispatch_allowed(db, settings, operation="factcheck")
-            ensure_outbound_privacy_allowed(
-                db,
-                settings,
-                post_id=post_id,
-                expected_privacy_revision=expected_privacy_revision,
-                operation="factcheck_pass",
+            ensure_analysis_dispatch_allowed(db, settings, operation="reconciliation")
+            live_post_before_rec = db.get_post(post_id)
+            if live_post_before_rec is None:
+                raise StaleEvidenceMidRunError(
+                    f"Post {post_id} missing before reconciliation.",
+                    post_id=post_id,
+                    operation="reconciliation",
+                    reason="post_missing",
+                )
+            if int(live_post_before_rec.get("privacy_revision") or 1) != expected_privacy_revision:
+                raise PrivacyRevokedMidRunError(
+                    f"Privacy revision changed ({expected_privacy_revision} -> {int(live_post_before_rec.get('privacy_revision') or 1)}) before reconciliation.",
+                    post_id=post_id,
+                    operation="reconciliation",
+                    reason="privacy_revision_changed",
+                )
+            if int(live_post_before_rec.get("evidence_revision") or 1) != expected_evidence_revision:
+                raise StaleEvidenceMidRunError(
+                    f"Evidence revision changed ({expected_evidence_revision} -> {int(live_post_before_rec.get('evidence_revision') or 1)}) before reconciliation.",
+                    post_id=post_id,
+                    operation="reconciliation",
+                    reason="evidence_revision_changed",
+                )
+            post = live_post_before_rec
+
+            # Reload fresh DB rows for retrieved similar_posts so concurrently restricted posts are caught
+            refreshed_similar: list[dict[str, Any]] = []
+            for sp in similar_posts:
+                sp_id = str(sp.get("id") or "").strip()
+                fresh_sp = db.get_post(sp_id) if sp_id else None
+                if sp_id and fresh_sp is None:
+                    continue
+                refreshed_similar.append(fresh_sp if fresh_sp is not None else sp)
+            similar_posts = refreshed_similar
+            included_similar_deps = build_similar_post_dependencies(similar_posts, policy=privacy_policy)
+
+            post_privacy = classify_post_privacy(post, settings=settings, policy=privacy_policy)
+            privacy_fp["post"] = post_privacy.fingerprint()
+            tracker.start_stage("reconcile", "Reconciling signals with AI model...")
+            rec_provider, rec_model = active_llm_descriptor(settings, modality="text")
+            rec_outbound_payload = prepare_reconciliation_inputs(
+                post,
+                ocr_text=ocr_res.combined_text,
+                transcript=audio_res.transcript,
+                audio_classification=audio_res.classification,
+                visual_descriptions=visual_descriptions,
+                existing_collections=existing_collections,
+                similar_posts=similar_posts,
+                policy=privacy_policy,
+                settings=settings,
             )
-            if fact_checker_fn is not None:
-                fact_check_results, fact_check_status = fact_checker_fn(post, reconciled.claims)
-                fc_has_failures = fact_check_status in ("failed", "error", "unavailable", "deferred", "partially_checked")
-            else:
-                fact_check_results, fact_check_status, fc_has_failures = evaluate_fact_check_pass(
-                    router,
-                    post,
-                    reconciled.claims,
-                    local_only_mode=settings.local_only_mode,
-                    settings=settings,
-                    restricted_evidence_texts=restricted_ev_texts,
+            rec_in_fp = fingerprint_data(
+                {
+                    "payload": rec_outbound_payload,
+                    "similar_post_dependencies": included_similar_deps,
+                }
+            )
+            rec_cfg_fp = fingerprint_data(
+                {
+                    "provider": rec_provider,
+                    "model": rec_model,
+                    "local_only_mode": settings.local_only_mode,
+                    "privacy": privacy_fp,
+                }
+            )
+            rec_cp = select_reusable_checkpoint(
+                checkpoints,
+                "reconcile",
+                input_fp=rec_in_fp,
+                config_fp=rec_cfg_fp,
+                post_dir=post_dir,
+                force_reanalysis=force_full_reanalysis,
+            )
+            if rec_cp is not None:
+                cp_deps = list((rec_cp.get("output") or {}).get("similar_post_dependencies") or [])
+                deps_ok, _bad_dep, _bad_reason = validate_similar_post_dependencies(db, settings, cp_deps)
+                if not deps_ok:
+                    db.delete_stage_checkpoints(post_id, ["reconcile", "collection", "factcheck"])
+                    checkpoints.pop("reconcile", None)
+                    checkpoints.pop("collection", None)
+                    checkpoints.pop("factcheck", None)
+                    rec_cp = None
+
+            reconcile_withheld_private = bool(post_privacy.private_post_restricted and target_is_external_cloud)
+            if rec_cp is not None:
+                ro = rec_cp["output"]
+                active_deps = list(ro.get("similar_post_dependencies") or [])
+                reconciled = ReconciledAnalysis(
+                    about=str(ro.get("about") or ""),
+                    content_type=str(ro.get("content_type") or "other"),
+                    summary=str(ro.get("summary") or ""),
+                    tags=list(ro.get("tags") or []),
+                    claims=list(ro.get("claims") or []),
+                    why_saved=str(ro.get("why_saved") or ""),
+                    suggested_collection=ro.get("suggested_collection"),
+                    confidence=float(ro.get("confidence") or 0.0),
+                    signals_mismatch=bool(ro.get("signals_mismatch")),
+                    signals_mismatch_reason=ro.get("signals_mismatch_reason"),
+                    raw_json=dict(ro.get("raw_json") or {}),
+                    similar_post_dependencies=active_deps,
+                )
+                rec_reused_note = " (reused checkpoint)"
+            elif reconcile_withheld_private:
+                active_deps = []
+                reconciled = ReconciledAnalysis(
+                    about="Private post withheld from external cloud AI.",
+                    content_type="general",
+                    summary="Private post preserved locally; external cloud analysis was withheld by privacy policy.",
+                    tags=[],
+                    claims=[],
+                    why_saved="Private post preserved locally.",
+                    suggested_collection=None,
+                    propose_new_collection=False,
+                    confidence=0.0,
+                    signals_mismatch=False,
+                    signals_mismatch_reason=None,
+                    raw_json={"privacy_restricted": True, "reason": "private_post_restricted"},
+                    similar_post_dependencies=[],
+                )
+                db.upsert_stage_checkpoint(
+                    post_id=post_id,
+                    stage_key="reconcile",
+                    input_fingerprint=rec_in_fp,
+                    config_fingerprint=rec_cfg_fp,
+                    algorithm_version=STAGE_ALGORITHM_VERSIONS["reconcile"],
+                    status="skipped",
+                    output={
+                        "about": reconciled.about,
+                        "content_type": reconciled.content_type,
+                        "summary": reconciled.summary,
+                        "tags": reconciled.tags,
+                        "claims": reconciled.claims,
+                        "why_saved": reconciled.why_saved,
+                        "suggested_collection": reconciled.suggested_collection,
+                        "confidence": reconciled.confidence,
+                        "signals_mismatch": reconciled.signals_mismatch,
+                        "signals_mismatch_reason": reconciled.signals_mismatch_reason,
+                        "raw_json": reconciled.raw_json,
+                        "similar_post_dependencies": [],
+                    },
+                    provider="local_privacy_guard",
+                    model="withheld",
+                    job_lease=job_lease,
                     expected_privacy_revision=expected_privacy_revision,
                 )
+                rec_reused_note = ""
+            else:
+                reconciled = reconcile_post_signals(
+                    router,
+                    settings,
+                    post,
+                    ocr_text=ocr_res.combined_text,
+                    transcript=audio_res.transcript,
+                    audio_classification=audio_res.classification,
+                    visual_descriptions=visual_descriptions,
+                    existing_collections=existing_collections,
+                    similar_posts=similar_posts,
+                    privacy_policy=privacy_policy,
+                    expected_privacy_revision=expected_privacy_revision,
+                    expected_evidence_revision=expected_evidence_revision,
+                    job_lease=job_lease,
+                )
+                active_deps = list(reconciled.similar_post_dependencies)
+                db.upsert_stage_checkpoint(
+                    post_id=post_id,
+                    stage_key="reconcile",
+                    input_fingerprint=rec_in_fp,
+                    config_fingerprint=rec_cfg_fp,
+                    algorithm_version=STAGE_ALGORITHM_VERSIONS["reconcile"],
+                    status="completed",
+                    output={
+                        "about": reconciled.about,
+                        "content_type": reconciled.content_type,
+                        "summary": reconciled.summary,
+                        "tags": reconciled.tags,
+                        "claims": reconciled.claims,
+                        "why_saved": reconciled.why_saved,
+                        "suggested_collection": reconciled.suggested_collection,
+                        "confidence": reconciled.confidence,
+                        "signals_mismatch": reconciled.signals_mismatch,
+                        "signals_mismatch_reason": reconciled.signals_mismatch_reason,
+                        "raw_json": reconciled.raw_json,
+                        "similar_post_dependencies": active_deps,
+                    },
+                    provider=rec_provider,
+                    model=rec_model,
+                    job_lease=job_lease,
+                    expected_privacy_revision=expected_privacy_revision,
+                )
+                rec_reused_note = ""
 
-        if fact_check_status == "checked":
-            db.upsert_stage_checkpoint(
-                post_id=post_id,
-                stage_key="factcheck",
-                input_fingerprint=fc_in_fp,
-                config_fingerprint=fc_cfg_fp,
-                algorithm_version=STAGE_ALGORITHM_VERSIONS["factcheck"],
-                status="completed",
-                output={"results": fact_check_results, "status": fact_check_status},
-                provider=fc_provider if reconciled.claims else None,
-                model=fc_model if reconciled.claims else None,
-                job_lease=job_lease,
-                expected_privacy_revision=expected_privacy_revision,
-            )
-        elif fact_check_status in ("not_applicable", "skipped_local_only", "skipped_privacy_restricted", "skipped_unusable_query"):
-            db.upsert_stage_checkpoint(
-                post_id=post_id,
-                stage_key="factcheck",
-                input_fingerprint=fc_in_fp,
-                config_fingerprint=fc_cfg_fp,
-                algorithm_version=STAGE_ALGORITHM_VERSIONS["factcheck"],
-                status="skipped",
-                output={"results": fact_check_results, "status": fact_check_status},
-                provider=None,
-                model=None,
-                job_lease=job_lease,
-                expected_privacy_revision=expected_privacy_revision,
-            )
-            if fact_check_status == "skipped_unusable_query" and not post_privacy.private_post_restricted:
-                prior_fc = (post.get("previous_analysis") or {})
-                prev_results = prior_fc.get("fact_check_results") or post.get("fact_check_results") or []
-                prev_status = prior_fc.get("fact_check_status") or post.get("fact_check_status")
-                if prev_status == "checked" and prev_results and not fact_check_results:
-                    fact_check_results = prev_results
-        elif fact_check_status == "partially_checked" and not fc_has_failures:
-            # Permanent partial evaluation (e.g. mixed valid claims + permanently excluded/unusable claims, 0 search/LLM failures)
-            db.upsert_stage_checkpoint(
-                post_id=post_id,
-                stage_key="factcheck",
-                input_fingerprint=fc_in_fp,
-                config_fingerprint=fc_cfg_fp,
-                algorithm_version=STAGE_ALGORITHM_VERSIONS["factcheck"],
-                status="partial",
-                output={"results": fact_check_results, "status": fact_check_status},
-                provider=fc_provider,
-                model=fc_model,
-                job_lease=job_lease,
-                expected_privacy_revision=expected_privacy_revision,
-            )
-        elif fact_check_status in ("failed", "error", "unavailable", "deferred", "partially_checked"):
-            # Remove stale/incompatible checkpoint so transient unsuccessful evaluations are retried,
-            # while preserving prior valid fact-check evidence on failed refresh.
-            db.delete_stage_checkpoints(post_id, ["factcheck"])
-            if fact_check_status in ("failed", "error", "unavailable", "deferred"):
-                prior_fc = (post.get("previous_analysis") or {})
-                prev_results = prior_fc.get("fact_check_results") or post.get("fact_check_results") or []
-                prev_status = prior_fc.get("fact_check_status") or post.get("fact_check_status")
-                if prev_status == "checked" and prev_results and not fact_check_results:
-                    fact_check_results = prev_results
+            if reconcile_withheld_private:
+                tracker.finish_stage(
+                    "reconcile",
+                    "skipped",
+                    f"Private post withheld from external cloud AI (kept locally; review needed).{rec_reused_note}",
+                )
+            else:
+                tracker.finish_stage(
+                    "reconcile",
+                    "completed",
+                    f"Type '{reconciled.content_type}', confidence {reconciled.confidence:.2f}"
+                    + (" (needs review)" if reconciled.confidence < settings.confidence_threshold else "")
+                    + (" [signals mismatch]" if reconciled.signals_mismatch else "")
+                    + rec_reused_note,
+                )
 
-    if post_privacy.private_post_restricted or fact_check_status == "skipped_privacy_restricted":
-        tracker.finish_stage("factcheck", "skipped", f"Fact-check withheld by privacy policy.{fc_reused_note}")
-    elif not reconciled.claims:
-        tracker.finish_stage("factcheck", "skipped", f"No factual claims were extracted.{fc_reused_note}")
-    elif fact_check_status == "skipped_local_only":
-        tracker.finish_stage("factcheck", "skipped", f"Fact-check skipped because LOCAL_ONLY_MODE is enabled.{fc_reused_note}")
-    elif fact_check_status == "skipped_unusable_query":
-        tracker.finish_stage("factcheck", "skipped", f"No evaluable search queries remained after sanitization.{fc_reused_note}")
-    elif fact_check_status == "not_applicable":
-        tracker.finish_stage("factcheck", "skipped", f"Extracted statements were opinions, not checkable claims.{fc_reused_note}")
-    elif fact_check_status == "partially_checked":
-        tracker.finish_stage("factcheck", "partial", f"Partially checked {len(fact_check_results)} claim(s); one or more excluded or failed.")
-    elif fact_check_status in ("unavailable", "deferred"):
-        tracker.finish_stage("factcheck", "unavailable", "Fact-check unavailable or deferred.")
-    elif fact_check_status in ("failed", "error"):
-        tracker.finish_stage("factcheck", "failed", "Fact-check evaluation failed.")
-    else:
-        tracker.finish_stage("factcheck", "completed", f"Checked {len(fact_check_results)} claim(s).{fc_reused_note}")
+            # 8. Collection suggestion refinement (checkpointed, local deterministic personalization)
+            tracker.start_stage("collection", "Evaluating collection recommendation...")
+            col_in_fp = fingerprint_data(
+                {
+                    "about": reconciled.about,
+                    "summary": reconciled.summary,
+                    "tags": reconciled.tags,
+                    "suggested_collection": reconciled.suggested_collection,
+                    "existing_collections": existing_collections,
+                    "final_collection": post.get("final_collection"),
+                    "user_note": post.get("user_note"),
+                    "user_reason": post.get("user_reason"),
+                    "user_tags": post.get("user_tags") or [],
+                    "similar_collections": [
+                        (sp.get("id"), sp.get("final_collection") or sp.get("suggested_collection"))
+                        for sp in similar_posts
+                    ],
+                    "similar_post_dependencies": active_deps,
+                }
+            )
+            col_cfg_fp = fingerprint_data({"algo": "collection_pref_v2"})
+            col_cp = select_reusable_checkpoint(
+                checkpoints,
+                "collection",
+                input_fp=col_in_fp,
+                config_fp=col_cfg_fp,
+                post_dir=post_dir,
+                force_reanalysis=force_full_reanalysis,
+            )
+            if col_cp is not None:
+                col_deps_ok, _b1, _r1 = validate_similar_post_dependencies(db, settings, active_deps)
+                if not col_deps_ok:
+                    col_cp = None
+            if col_cp is not None:
+                suggested_collection = col_cp["output"].get("suggested_collection")
+                proposed_new = bool(col_cp["output"].get("proposed_new"))
+                col_reused_note = " (reused checkpoint)"
+            else:
+                if collection_suggester_fn is not None:
+                    suggested_collection, proposed_new = collection_suggester_fn(
+                        post=post,
+                        reconciled=reconciled,
+                        existing_collections=existing_collections,
+                        similar_posts=similar_posts,
+                    )
+                else:
+                    suggested_collection, proposed_new = choose_collection(
+                        post=post,
+                        reconciled=reconciled,
+                        existing_collections=existing_collections,
+                        similar_posts=similar_posts,
+                    )
+                db.upsert_stage_checkpoint(
+                    post_id=post_id,
+                    stage_key="collection",
+                    input_fingerprint=col_in_fp,
+                    config_fingerprint=col_cfg_fp,
+                    algorithm_version=STAGE_ALGORITHM_VERSIONS["collection"],
+                    status="completed",
+                    output={
+                        "suggested_collection": suggested_collection,
+                        "proposed_new": proposed_new,
+                        "similar_post_dependencies": active_deps,
+                    },
+                    job_lease=job_lease,
+                    expected_privacy_revision=expected_privacy_revision,
+                )
+                col_reused_note = ""
 
-    # 10. Atomic publication (never clobbering concurrent user edits or stale leases) + checkpointed embedding
-    _assert_lease_if_bound(db, job_lease, post_id)
-    tracker.start_stage("finalize", "Saving final analysis and updating similarity index...")
-    now = utc_now_iso()
-    updated, concurrent_edit = db.publish_analysis_atomically(
-        post_id,
-        {
-            "media_paths": [str(p) for p in media_res.media_paths],
-            "extracted_text": extracted_combined,
-            "ocr_text": ocr_res.combined_text,
-            "transcript": audio_res.transcript,
-            "audio_classification": audio_res.classification,
-            "visual_descriptions": visual_descriptions,
-            "ai_summary": summary_text,
-            "about": reconciled.about,
-            "tags": reconciled.tags,
-            "content_type": reconciled.content_type,
-            "why_saved": reconciled.why_saved,
-            "claims": reconciled.claims,
-            "fact_check_results": fact_check_results,
-            "fact_check_status": fact_check_status,
-            "signals_mismatch": reconciled.signals_mismatch,
-            "signals_mismatch_reason": reconciled.signals_mismatch_reason,
-            "confidence": reconciled.confidence,
-            "suggested_collection": suggested_collection,
-            "status": final_status,
-            "unavailable_layers": media_res.unavailable_layers,
-            "analyzed_at": now,
-        },
-        expected_edit_revision=expected_edit_revision,
-        expected_evidence_revision=expected_evidence_revision,
-        expected_privacy_revision=expected_privacy_revision,
-        job_lease=job_lease,
-    )
+            tracker.finish_stage(
+                "collection",
+                "completed",
+                f"Suggested '{suggested_collection or 'None'}'"
+                + (" (new collection proposed)" if proposed_new else " (matched existing collection)")
+                + col_reused_note,
+            )
+
+            # Low confidence -> needs_review
+            final_status = "needs_review" if reconciled.confidence < settings.confidence_threshold else "analyzed"
+
+            extracted_combined = "\n\n".join(
+                part
+                for part in [
+                    f"Caption: {post.get('caption') or ''}",
+                    f"OCR: {ocr_res.combined_text}" if ocr_res.combined_text else "",
+                    f"Transcript ({audio_res.classification}): {audio_res.transcript}" if audio_res.transcript else "",
+                    (
+                        f"Unavailable analysis layers (media missing/invalid): {', '.join(media_res.unavailable_layers)}"
+                        if media_res.unavailable_layers
+                        else ""
+                    ),
+                ]
+                if part
+            )
+
+            summary_text = reconciled.summary
+            if media_res.unavailable_layers:
+                if "thumbnail_only" in media_res.unavailable_layers:
+                    notice = f"[Thumbnail-only analysis — video unavailable; unavailable layers: {', '.join(media_res.unavailable_layers)}]"
+                else:
+                    notice = f"[Incomplete analysis — unavailable layers: {', '.join(media_res.unavailable_layers)}]"
+                if not summary_text.startswith(notice):
+                    summary_text = f"{notice} {summary_text}".strip()
+
+            # 9. Separate fact-check pass (checkpointed cleanly; incomplete evaluations never marked completed)
+            tracker.start_stage("factcheck", "Checking extracted factual claims...")
+            fc_provider, fc_model = active_llm_descriptor(settings, modality="text")
+            restricted_ev_texts: list[str] = []
+            if post_privacy.derived_media_evidence_restricted or media_cloud_restricted:
+                restricted_ev_texts = [
+                    x
+                    for x in [
+                        ocr_res.combined_text,
+                        audio_res.transcript,
+                        *list(post.get("visual_descriptions") or []),
+                        *prior_cached_visuals,
+                    ]
+                    if str(x or "").strip()
+                ]
+            fc_in_fp = fingerprint_data(
+                {
+                    "claims": reconciled.claims,
+                    "restricted_evidence_fp": fingerprint_data(restricted_ev_texts) if restricted_ev_texts else "",
+                    "private_post_restricted": post_privacy.private_post_restricted,
+                    "similar_post_dependencies": active_deps,
+                }
+            )
+            fc_cfg_fp = fingerprint_data(
+                {
+                    "local_only_mode": settings.local_only_mode,
+                    "provider": fc_provider,
+                    "model": fc_model,
+                    "privacy": privacy_fp,
+                }
+            )
+            fc_cp = select_reusable_checkpoint(
+                checkpoints,
+                "factcheck",
+                input_fp=fc_in_fp,
+                config_fp=fc_cfg_fp,
+                post_dir=post_dir,
+                force_reanalysis=force_full_reanalysis,
+            )
+            if fc_cp is not None:
+                fc_deps_ok, _b2, _r2 = validate_similar_post_dependencies(
+                    db, settings, fc_cp["output"].get("similar_post_dependencies") or active_deps
+                )
+                if not fc_deps_ok:
+                    db.delete_stage_checkpoints(post_id, ["factcheck"])
+                    checkpoints.pop("factcheck", None)
+                    fc_cp = None
+
+            fact_check_results: list[dict[str, Any]] = []
+            fact_check_status = "not_applicable"
+            fc_reused_note = ""
+            if fc_cp is not None:
+                fact_check_results = list(fc_cp["output"].get("results") or [])
+                fact_check_status = str(fc_cp["output"].get("status") or "not_applicable")
+                fc_reused_note = " (reused checkpoint)"
+            else:
+                fc_has_failures = False
+                if post_privacy.private_post_restricted:
+                    fact_check_results, fact_check_status, fc_has_failures = [], "skipped_privacy_restricted", False
+                elif reconciled.claims:
+                    _assert_lease_if_bound(db, job_lease, post_id)
+                    ensure_analysis_dispatch_allowed(db, settings, operation="factcheck")
+                    ensure_outbound_dispatch_authorized(
+                        db,
+                        settings,
+                        post_id=post_id,
+                        expected_privacy_revision=expected_privacy_revision,
+                        expected_evidence_revision=expected_evidence_revision,
+                        job_lease=job_lease,
+                        operation="factcheck_pass",
+                        similar_post_dependencies=active_deps,
+                        require_post_record=True,
+                    )
+                    if fact_checker_fn is not None:
+                        fact_check_results, fact_check_status = fact_checker_fn(post, reconciled.claims)
+                        fc_has_failures = fact_check_status in ("failed", "error", "unavailable", "deferred", "partially_checked")
+                    else:
+                        fact_check_results, fact_check_status, fc_has_failures = evaluate_fact_check_pass(
+                            router,
+                            post,
+                            reconciled.claims,
+                            local_only_mode=settings.local_only_mode,
+                            settings=settings,
+                            restricted_evidence_texts=restricted_ev_texts,
+                            expected_privacy_revision=expected_privacy_revision,
+                            expected_evidence_revision=expected_evidence_revision,
+                            job_lease=job_lease,
+                            similar_post_dependencies=active_deps,
+                        )
+
+                if fact_check_status == "checked":
+                    db.upsert_stage_checkpoint(
+                        post_id=post_id,
+                        stage_key="factcheck",
+                        input_fingerprint=fc_in_fp,
+                        config_fingerprint=fc_cfg_fp,
+                        algorithm_version=STAGE_ALGORITHM_VERSIONS["factcheck"],
+                        status="completed",
+                        output={
+                            "results": fact_check_results,
+                            "status": fact_check_status,
+                            "similar_post_dependencies": active_deps,
+                        },
+                        provider=fc_provider if reconciled.claims else None,
+                        model=fc_model if reconciled.claims else None,
+                        job_lease=job_lease,
+                        expected_privacy_revision=expected_privacy_revision,
+                    )
+                elif fact_check_status in ("not_applicable", "skipped_local_only", "skipped_privacy_restricted", "skipped_unusable_query"):
+                    db.upsert_stage_checkpoint(
+                        post_id=post_id,
+                        stage_key="factcheck",
+                        input_fingerprint=fc_in_fp,
+                        config_fingerprint=fc_cfg_fp,
+                        algorithm_version=STAGE_ALGORITHM_VERSIONS["factcheck"],
+                        status="skipped",
+                        output={
+                            "results": fact_check_results,
+                            "status": fact_check_status,
+                            "similar_post_dependencies": active_deps,
+                        },
+                        provider=None,
+                        model=None,
+                        job_lease=job_lease,
+                        expected_privacy_revision=expected_privacy_revision,
+                    )
+                    if fact_check_status == "skipped_unusable_query" and not post_privacy.private_post_restricted:
+                        prior_fc = (post.get("previous_analysis") or {})
+                        prev_results = prior_fc.get("fact_check_results") or post.get("fact_check_results") or []
+                        prev_status = prior_fc.get("fact_check_status") or post.get("fact_check_status")
+                        if prev_status == "checked" and prev_results and not fact_check_results:
+                            fact_check_results = prev_results
+                elif fact_check_status == "partially_checked" and not fc_has_failures:
+                    db.upsert_stage_checkpoint(
+                        post_id=post_id,
+                        stage_key="factcheck",
+                        input_fingerprint=fc_in_fp,
+                        config_fingerprint=fc_cfg_fp,
+                        algorithm_version=STAGE_ALGORITHM_VERSIONS["factcheck"],
+                        status="partial",
+                        output={
+                            "results": fact_check_results,
+                            "status": fact_check_status,
+                            "similar_post_dependencies": active_deps,
+                        },
+                        provider=fc_provider,
+                        model=fc_model,
+                        job_lease=job_lease,
+                        expected_privacy_revision=expected_privacy_revision,
+                    )
+                elif fact_check_status in ("failed", "error", "unavailable", "deferred", "partially_checked"):
+                    db.delete_stage_checkpoints(post_id, ["factcheck"])
+                    if fact_check_status in ("failed", "error", "unavailable", "deferred"):
+                        prior_fc = (post.get("previous_analysis") or {})
+                        prev_results = prior_fc.get("fact_check_results") or post.get("fact_check_results") or []
+                        prev_status = prior_fc.get("fact_check_status") or post.get("fact_check_status")
+                        if prev_status == "checked" and prev_results and not fact_check_results:
+                            fact_check_results = prev_results
+
+            if post_privacy.private_post_restricted or fact_check_status == "skipped_privacy_restricted":
+                tracker.finish_stage("factcheck", "skipped", f"Fact-check withheld by privacy policy.{fc_reused_note}")
+            elif not reconciled.claims:
+                tracker.finish_stage("factcheck", "skipped", f"No factual claims were extracted.{fc_reused_note}")
+            elif fact_check_status == "skipped_local_only":
+                tracker.finish_stage("factcheck", "skipped", f"Fact-check skipped because LOCAL_ONLY_MODE is enabled.{fc_reused_note}")
+            elif fact_check_status == "skipped_unusable_query":
+                tracker.finish_stage("factcheck", "skipped", f"No evaluable search queries remained after sanitization.{fc_reused_note}")
+            elif fact_check_status == "not_applicable":
+                tracker.finish_stage("factcheck", "skipped", f"Extracted statements were opinions, not checkable claims.{fc_reused_note}")
+            elif fact_check_status == "partially_checked":
+                tracker.finish_stage("factcheck", "partial", f"Partially checked {len(fact_check_results)} claim(s); one or more excluded or failed.")
+            elif fact_check_status in ("unavailable", "deferred"):
+                tracker.finish_stage("factcheck", "unavailable", "Fact-check unavailable or deferred.")
+            elif fact_check_status in ("failed", "error"):
+                tracker.finish_stage("factcheck", "failed", "Fact-check evaluation failed.")
+            else:
+                tracker.finish_stage("factcheck", "completed", f"Checked {len(fact_check_results)} claim(s).{fc_reused_note}")
+
+            # 10. Atomic publication (never clobbering concurrent user edits, stale revisions, or revoked dependencies)
+            _assert_lease_if_bound(db, job_lease, post_id)
+            tracker.start_stage("finalize", "Saving final analysis and updating similarity index...")
+            now = utc_now_iso()
+            updated, concurrent_edit = db.publish_analysis_atomically(
+                post_id,
+                {
+                    "media_paths": [str(p) for p in media_res.media_paths],
+                    "extracted_text": extracted_combined,
+                    "ocr_text": ocr_res.combined_text,
+                    "transcript": audio_res.transcript,
+                    "audio_classification": audio_res.classification,
+                    "visual_descriptions": visual_descriptions,
+                    "ai_summary": summary_text,
+                    "about": reconciled.about,
+                    "tags": reconciled.tags,
+                    "content_type": reconciled.content_type,
+                    "why_saved": reconciled.why_saved,
+                    "claims": reconciled.claims,
+                    "fact_check_results": fact_check_results,
+                    "fact_check_status": fact_check_status,
+                    "signals_mismatch": reconciled.signals_mismatch,
+                    "signals_mismatch_reason": reconciled.signals_mismatch_reason,
+                    "confidence": reconciled.confidence,
+                    "suggested_collection": suggested_collection,
+                    "status": final_status,
+                    "unavailable_layers": media_res.unavailable_layers,
+                    "analyzed_at": now,
+                },
+                expected_edit_revision=expected_edit_revision,
+                expected_evidence_revision=expected_evidence_revision,
+                expected_privacy_revision=expected_privacy_revision,
+                expected_similar_dependencies=active_deps,
+                job_lease=job_lease,
+            )
+            break
+        except DependencyPrivacyRevokedError as dep_exc:
+            db.delete_stage_checkpoints(post_id, ["reconcile", "collection", "factcheck"])
+            if dep_attempt == 0:
+                if log is not None:
+                    log.warning(
+                        "Related post dependency restricted mid-run; purging tainted derived checkpoints and recomputing",
+                        extra={"dependency_post_id": dep_exc.dependency_post_id, "reason": dep_exc.reason},
+                    )
+                continue
+            raise
 
     if updated and updated.get("analysis_stale"):
         tracker.finish_stage(

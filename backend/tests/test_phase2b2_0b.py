@@ -344,7 +344,8 @@ def test_concurrent_privacy_revocation_before_vision_reconcile_search_and_simila
     assert len(gemini_calls) == 1
     assert res_ref["status"] == "analyzed"
 
-    # Scenario C2: Included similar_post becomes is_private=True right before Gemini HTTP send -> aborted with zero leaked calls
+    # Scenario C2: Included similar_post becomes is_private=True right before Gemini HTTP send
+    # -> attempt 0 aborts cleanly with zero leaked sentinel, purges tainted checkpoints, and recomputes cleanly without it
     gemini_calls.clear()
     sp_late, _ = db.upsert_captured_post(
         PostCaptureRequest(url="https://www.instagram.com/p/SIM_LATE_REV/", caption="Late similar source")
@@ -368,8 +369,10 @@ def test_concurrent_privacy_revocation_before_vision_reconcile_search_and_simila
         p_ref2["id"],
         similar_posts_fn=lambda _post: [sp_late_loaded],
     )
-    assert gemini_calls == []
-    assert res_ref2["status"] == "needs_review"
+    assert "LATE_SIMILAR_PRIVATE_SENTINEL" not in json.dumps(gemini_calls)
+    assert len(gemini_calls) == 1
+    assert res_ref2["status"] == "analyzed"
+    assert db.get_stage_checkpoints(p_ref2["id"])["reconcile"]["output"]["similar_post_dependencies"] == []
 
 
 def test_concurrent_privacy_revocation_between_factcheck_claims_and_during_inflight_http(tmp_path: Path, monkeypatch):

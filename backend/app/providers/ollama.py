@@ -120,9 +120,13 @@ class OllamaProvider(LLMProvider):
         image_paths: list[Path] | None = None,
         expect_json: bool = False,
         temperature: float = 0.2,
+        preflight_check: Callable[[], None] | None = None,
     ) -> LLMResponse:
         if self.local_only_mode:
             validate_local_ollama_url(self.base_url)
+
+        if preflight_check is not None:
+            preflight_check()
 
         valid_images = [p for p in (image_paths or []) if p.exists()]
         model = self.vision_model if valid_images else self.text_model

@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from app.config import Settings
 from app.logging_setup import get_stage_logger
 from app.privacy import (
     OutboundPrivacyPolicy,
-    _is_similar_post_restricted_for_cloud,
-    ensure_outbound_privacy_allowed,
+    build_similar_post_dependencies,
+    ensure_outbound_dispatch_authorized,
     prepare_reconciliation_inputs,
     resolve_outbound_privacy_policy,
 )
@@ -34,6 +34,7 @@ class ReconciledAnalysis:
     signals_mismatch: bool = False
     signals_mismatch_reason: str | None = None
     raw_json: dict[str, Any] = field(default_factory=dict)
+    similar_post_dependencies: list[dict[str, Any]] = field(default_factory=list)
 
 
 def describe_visuals(
@@ -43,6 +44,8 @@ def describe_visuals(
     post_id: str,
     media_type: str,
     expected_privacy_revision: int | None = None,
+    expected_evidence_revision: int | None = None,
+    job_lease: Any = None,
 ) -> list[str]:
     """Describes images, carousel slides, or sampled video frames with the vision model."""
     log = get_stage_logger("vision", post_id=post_id)
@@ -52,13 +55,19 @@ def describe_visuals(
     descriptions: list[str] = []
     # Batch up to 4 frames/slides per call to keep Gemini free-tier requests economical
     batch_size = 4
+    require_strict = bool(
+        expected_privacy_revision is not None or expected_evidence_revision is not None or job_lease is not None
+    )
     for i in range(0, len(image_paths), batch_size):
-        ensure_outbound_privacy_allowed(
+        ensure_outbound_dispatch_authorized(
             router.db,
             router.settings,
             post_id=post_id,
             expected_privacy_revision=expected_privacy_revision,
+            expected_evidence_revision=expected_evidence_revision,
+            job_lease=job_lease,
             operation="vision_description",
+            require_post_record=require_strict,
         )
         batch = image_paths[i : i + batch_size]
         label = "carousel slides" if media_type == "carousel" else "video frames" if media_type in ("video", "reel") else "image"
@@ -74,6 +83,9 @@ def describe_visuals(
             image_paths=batch,
             expect_json=False,
             expected_privacy_revision=expected_privacy_revision,
+            expected_evidence_revision=expected_evidence_revision,
+            job_lease=job_lease,
+            require_post_record=require_strict,
         )
         if resp.text.strip():
             descriptions.append(resp.text.strip())
@@ -201,15 +213,19 @@ def reconcile_post_signals(
     similar_posts: list[dict[str, Any]] | None = None,
     privacy_policy: OutboundPrivacyPolicy | None = None,
     expected_privacy_revision: int | None = None,
+    expected_evidence_revision: int | None = None,
+    job_lease: Any = None,
 ) -> ReconciledAnalysis:
     post_id = post["id"]
     log = get_stage_logger("reconcile", post_id=post_id)
     policy = privacy_policy or resolve_outbound_privacy_policy(settings)
+    require_strict = bool(
+        expected_privacy_revision is not None or expected_evidence_revision is not None or job_lease is not None
+    )
 
     # Revalidate live persisted privacy state for post & similar posts immediately before prompt build
     live_post = (router.db.get_post(post_id) if getattr(router, "db", None) is not None else None) or post
     live_similar: list[dict[str, Any]] = []
-    included_similar_ids: list[str] = []
     for sp in similar_posts or []:
         sp_id = str(sp.get("id") or "").strip()
         resolved_sp = sp
@@ -218,16 +234,21 @@ def reconcile_post_signals(
             if fresh_sp is not None:
                 resolved_sp = fresh_sp
         live_similar.append(resolved_sp)
-        if sp_id and not _is_similar_post_restricted_for_cloud(resolved_sp, policy=policy):
-            included_similar_ids.append(sp_id)
 
-    ensure_outbound_privacy_allowed(
+    included_similar_deps = build_similar_post_dependencies(live_similar, policy=policy)
+    included_similar_ids = [d["post_id"] for d in included_similar_deps]
+
+    ensure_outbound_dispatch_authorized(
         getattr(router, "db", None),
         settings,
         post_id=post_id,
         expected_privacy_revision=expected_privacy_revision,
+        expected_evidence_revision=expected_evidence_revision,
+        job_lease=job_lease,
         operation="reconciliation",
         similar_post_ids=included_similar_ids,
+        similar_post_dependencies=included_similar_deps,
+        require_post_record=require_strict,
     )
 
     prompt = build_reconciliation_prompt(
@@ -255,7 +276,11 @@ def reconcile_post_signals(
         expect_json=True,
         temperature=0.1,
         expected_privacy_revision=expected_privacy_revision,
+        expected_evidence_revision=expected_evidence_revision,
+        job_lease=job_lease,
         similar_post_ids=included_similar_ids,
+        similar_post_dependencies=included_similar_deps,
+        require_post_record=require_strict,
     )
 
     parsed = resp.parsed_json if isinstance(resp.parsed_json, dict) else extract_json_from_text(resp.text)
@@ -274,6 +299,7 @@ def reconcile_post_signals(
             signals_mismatch=False,
             signals_mismatch_reason=None,
             raw_json={"raw_text": resp.text},
+            similar_post_dependencies=included_similar_deps,
         )
 
     confidence = float(parsed.get("confidence") or 0.0)
@@ -294,4 +320,5 @@ def reconcile_post_signals(
         signals_mismatch=bool(parsed.get("signals_mismatch", False)),
         signals_mismatch_reason=parsed.get("signals_mismatch_reason"),
         raw_json=parsed,
+        similar_post_dependencies=included_similar_deps,
     )

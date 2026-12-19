@@ -19,9 +19,9 @@ STAGE_ALGORITHM_VERSIONS: dict[str, str] = {
     "audio_analysis": "1",
     "vision": "2",
     "similar_posts": "1",
-    "reconcile": "3",
-    "collection": "2",
-    "factcheck": "4",
+    "reconcile": "4",
+    "collection": "3",
+    "factcheck": "5",
     "embedding": "1",
 }
 

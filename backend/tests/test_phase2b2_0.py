@@ -398,7 +398,7 @@ def test_outbound_cloud_privacy_boundary_prompts_search_and_sensitive_media(tmp_
     assert analyzed["user_note"] == "MY_PERSONAL_SECRET_NOTE_SENTINEL"
     assert analyzed["user_reason"] == "MY_PRIVATE_SAVE_REASON_SENTINEL"
     assert analyzed["suggested_collection"] == "Studio Lighting"
-    assert db.get_stage_checkpoints(post["id"])["reconcile"]["algorithm_version"] == STAGE_ALGORITHM_VERSIONS["reconcile"] == "3"
+    assert db.get_stage_checkpoints(post["id"])["reconcile"]["algorithm_version"] == STAGE_ALGORITHM_VERSIONS["reconcile"] == "4"
 
     # Verify zero sensitive sentinels or identifying metadata in ANY outbound Gemini JSON payload
     all_outbound_json = json.dumps(sent_payloads)
@@ -837,7 +837,7 @@ def test_factcheck_sanitization_exclusions_checkpoints_and_policy_recovery(tmp_p
     assert out1["fact_check_status"] == "skipped_unusable_query"
     fc_cp = db.get_stage_checkpoints(p_e2e["id"])["factcheck"]
     assert fc_cp["status"] == "skipped"
-    assert fc_cp["algorithm_version"] == STAGE_ALGORITHM_VERSIONS["factcheck"] == "4"
+    assert fc_cp["algorithm_version"] == STAGE_ALGORITHM_VERSIONS["factcheck"] == "5"
 
     # Re-run with unchanged policy reuses skipped checkpoint without retrying
     llm_before_reuse = llm_calls

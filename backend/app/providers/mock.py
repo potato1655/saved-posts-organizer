@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+from typing import Callable
 
 from app.providers.base import LLMProvider, LLMResponse
 
@@ -20,7 +21,10 @@ class MockProvider(LLMProvider):
         image_paths: list[Path] | None = None,
         expect_json: bool = False,
         temperature: float = 0.2,
+        preflight_check: Callable[[], None] | None = None,
     ) -> LLMResponse:
+        if preflight_check is not None:
+            preflight_check()
         lower = prompt.lower()
 
         if image_paths and not expect_json:
