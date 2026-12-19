@@ -2447,19 +2447,68 @@ class Database:
                 (month_key, day_key, provider, model, requests_count, tokens_used, action_type, post_id, now_dt.isoformat()),
             )
 
-    def get_monthly_usage(self, month_key: str | None = None) -> dict[str, int]:
+    def get_monthly_usage(
+        self,
+        month_key: str | None = None,
+        *,
+        providers: Sequence[str] | None = None,
+    ) -> dict[str, int]:
         if month_key is None:
             month_key = datetime.now(timezone.utc).strftime("%Y-%m")
-        with self.connect() as conn:
-            row = conn.execute(
-                """
+        if providers is not None:
+            cleaned = [str(p).strip().lower() for p in providers if str(p).strip()]
+            if not cleaned:
+                return {"requests": 0, "tokens": 0}
+            placeholders = ",".join("?" for _ in cleaned)
+            sql = f"""
+                SELECT COALESCE(SUM(requests_count), 0) AS reqs, COALESCE(SUM(tokens_used), 0) AS toks
+                FROM usage_ledger
+                WHERE month_key = ? AND action_type = 'llm_call' AND LOWER(provider) IN ({placeholders})
+            """
+            params: list[Any] = [month_key, *cleaned]
+        else:
+            sql = """
                 SELECT COALESCE(SUM(requests_count), 0) AS reqs, COALESCE(SUM(tokens_used), 0) AS toks
                 FROM usage_ledger
                 WHERE month_key = ? AND action_type = 'llm_call'
+            """
+            params = [month_key]
+
+        with self.connect() as conn:
+            row = conn.execute(sql, params).fetchone()
+            return {"requests": int(row["reqs"]), "tokens": int(row["toks"])}
+
+    def get_monthly_usage_by_provider(self, month_key: str | None = None) -> dict[str, Any]:
+        if month_key is None:
+            month_key = datetime.now(timezone.utc).strftime("%Y-%m")
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    LOWER(provider) AS provider,
+                    COALESCE(SUM(requests_count), 0) AS reqs,
+                    COALESCE(SUM(tokens_used), 0) AS toks
+                FROM usage_ledger
+                WHERE month_key = ? AND action_type = 'llm_call'
+                GROUP BY LOWER(provider)
                 """,
                 (month_key,),
-            ).fetchone()
-            return {"requests": int(row["reqs"]), "tokens": int(row["toks"])}
+            ).fetchall()
+        by_provider: dict[str, dict[str, int]] = {}
+        total_reqs = 0
+        total_toks = 0
+        for row in rows:
+            pname = str(row["provider"] or "unknown")
+            reqs = int(row["reqs"] or 0)
+            toks = int(row["toks"] or 0)
+            by_provider[pname] = {"requests": reqs, "tokens": toks}
+            total_reqs += reqs
+            total_toks += toks
+        return {
+            "month_key": month_key,
+            "by_provider": by_provider,
+            "total": {"requests": total_reqs, "tokens": total_toks},
+        }
 
     def get_daily_moves_count(self, day_key: str | None = None) -> int:
         if day_key is None:

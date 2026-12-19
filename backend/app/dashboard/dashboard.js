@@ -422,8 +422,10 @@
       }
 
       renderKvGrid($("budget-meta-grid"), [
-        ["Requests Remaining", budget.monthly_requests_remaining ?? 0],
-        ["Tokens Remaining", budget.monthly_tokens_remaining ?? 0],
+        ["Cloud Requests Remaining", budget.monthly_requests_remaining ?? 0],
+        ["Cloud Tokens Remaining", budget.monthly_tokens_remaining ?? 0],
+        ["Local (Ollama) Month", `${budget.local_requests_used ?? 0} req / ${budget.local_tokens_used ?? 0} tok`],
+        ["Mock / Offline Month", `${budget.mock_requests_used ?? 0} req / ${budget.mock_tokens_used ?? 0} tok`],
         ["Daily Moves Today", `${budget.daily_moves_used ?? 0} / ${budget.daily_move_cap ?? 0}`],
       ]);
 

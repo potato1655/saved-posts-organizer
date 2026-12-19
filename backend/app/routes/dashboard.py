@@ -23,7 +23,7 @@ from app.auth import (
     require_dashboard_auth,
     require_dashboard_auth_mutating,
 )
-from app.budget import get_budget_status
+from app.budget import get_budget_status, serialize_budget_status
 from app.containment import evaluate_analysis_dispatch
 from app.db import AnalysisOwnershipConflictError
 from app.queue import get_effective_processing_state
@@ -373,23 +373,7 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
     cache_root = settings.resolve_path(settings.media_cache_dir)
     counts = db.get_dashboard_counts()
     budget = get_budget_status(db, settings)
-
-    req_pct = (
-        round((budget.monthly_requests_used / budget.monthly_request_budget) * 100, 1)
-        if budget.monthly_request_budget > 0
-        else 100.0
-    )
-    tok_pct = (
-        round((budget.monthly_tokens_used / budget.monthly_token_budget) * 100, 1)
-        if budget.monthly_token_budget > 0
-        else 100.0
-    )
-    if not budget.llm_budget_remaining:
-        budget_warning = "exceeded"
-    elif req_pct >= 80.0 or tok_pct >= 80.0:
-        budget_warning = "approaching_limit"
-    else:
-        budget_warning = None
+    budget_payload = serialize_budget_status(budget)
 
     recent_posts, _ = db.list_post_summaries(limit=5, offset=0)
     recent_llm = db.summarize_post_llm_usage([p["id"] for p in recent_posts])
@@ -411,20 +395,7 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
         "platform_counts": counts.get("platforms", {}),
         "job_counts": counts["jobs"],
         "processing": processing,
-        "budget": {
-            "monthly_requests_used": budget.monthly_requests_used,
-            "monthly_request_budget": budget.monthly_request_budget,
-            "monthly_requests_remaining": max(0, budget.monthly_request_budget - budget.monthly_requests_used),
-            "monthly_tokens_used": budget.monthly_tokens_used,
-            "monthly_token_budget": budget.monthly_token_budget,
-            "monthly_tokens_remaining": max(0, budget.monthly_token_budget - budget.monthly_tokens_used),
-            "llm_budget_remaining": budget.llm_budget_remaining,
-            "request_pct": req_pct,
-            "token_pct": tok_pct,
-            "budget_warning": budget_warning,
-            "daily_moves_used": budget.daily_moves_used,
-            "daily_move_cap": budget.daily_move_cap,
-        },
+        "budget": budget_payload,
         "system": {
             "health": "ok" if db.ping() else "degraded",
             "db_ok": db.ping(),

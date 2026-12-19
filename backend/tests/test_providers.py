@@ -169,15 +169,35 @@ def test_default_provider_is_gemini_and_never_calls_ollama(tmp_path: Path):
 def test_monthly_budget_enforcement(tmp_path: Path):
     db = Database(tmp_path / "test.db")
     db.init_schema()
+
+    def gemini_ok(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+                "usageMetadata": {"totalTokenCount": 50},
+            },
+        )
+
+    gemini_client = httpx.Client(transport=httpx.MockTransport(gemini_ok))
+    gemini = GeminiProvider(api_key="test-key", model="gemini-3.8-flash", client=gemini_client)
     settings = Settings(
         db_path=str(tmp_path / "test.db"),
-        llm_provider="mock",
+        llm_provider="gemini",
+        gemini_api_key="test-key",
         monthly_request_budget=2,
         monthly_token_budget=1000,
     )
-    router = ProviderRouter(settings=settings, db=db)
+    router = ProviderRouter(settings=settings, db=db, gemini=gemini)
 
     router.generate("First")
     router.generate("Second")
     with pytest.raises(BudgetExceededError):
-        router.generate("Third should exceed request cap")
+        router.generate("Third should exceed cloud request cap")
+
+    # Mock and local Ollama remain unblocked by cloud budget exhaustion
+    mock_router = ProviderRouter(
+        settings=settings.model_copy(update={"llm_provider": "mock"}),
+        db=db,
+    )
+    assert mock_router.generate("Fourth offline mock").provider == "mock"

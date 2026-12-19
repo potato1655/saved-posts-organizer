@@ -123,6 +123,9 @@ def test_stats_and_debug_endpoints_and_fixtures(tmp_path):
         stats = client.get("/stats")
         assert stats.status_code == 200
         st = stats.json()
-        assert st["monthly_requests_used"] >= 1
-        assert st["monthly_tokens_used"] >= 1
+        assert st["budget_scope"] == "cloud_gemini"
+        assert st["monthly_requests_used"] == 0
+        assert st["mock_requests_used"] >= 1
+        assert st["mock_tokens_used"] >= 1
+        assert st["total_llm_requests_used"] >= 1
         assert st["llm_budget_remaining"] is True

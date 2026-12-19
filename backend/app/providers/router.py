@@ -166,6 +166,29 @@ class ProviderRouter:
                 )
             raise
 
+    def _ensure_cloud_budget(
+        self,
+        *,
+        post_id: str | None,
+        operation: str,
+        estimated_tokens: int,
+    ) -> None:
+        try:
+            ensure_llm_budget(self.db, self.settings, target_provider="gemini")
+        except BudgetExceededError as exc:
+            self.db.record_provider_event(
+                post_id=post_id,
+                operation=operation,
+                provider="gemini",
+                model_id=self.settings.gemini_model,
+                outcome="deferred",
+                estimated_input_tokens=estimated_tokens,
+                error_category="budget_exceeded",
+                retry_after_seconds=300.0,
+                sanitized_error=self._safe_error(exc),
+            )
+            raise
+
     def generate(
         self,
         prompt: str,
@@ -187,22 +210,6 @@ class ProviderRouter:
             operation=operation,
             target_provider=mode if mode in ("gemini", "ollama", "mock") else None,
         )
-
-        try:
-            ensure_llm_budget(self.db, self.settings)
-        except BudgetExceededError as exc:
-            self.db.record_provider_event(
-                post_id=post_id,
-                operation=operation,
-                provider=mode if mode in ("gemini", "ollama", "mock") else "gemini",
-                model_id=self.settings.gemini_model if mode in ("auto", "gemini") else self.settings.ollama_model,
-                outcome="deferred",
-                estimated_input_tokens=estimated_tokens,
-                error_category="budget_exceeded",
-                retry_after_seconds=300.0,
-                sanitized_error=self._safe_error(exc),
-            )
-            raise
 
         if self.settings.local_only_mode and mode == "gemini":
             msg = "Cloud LLM provider 'gemini' is disabled when LOCAL_ONLY_MODE=true."
@@ -249,6 +256,14 @@ class ProviderRouter:
             )
 
         if mode == "gemini":
+            ensure_analysis_dispatch_allowed(
+                self.db,
+                self.settings,
+                operation=operation,
+                target_provider="gemini",
+                target_model=self.settings.gemini_model,
+            )
+            self._ensure_cloud_budget(post_id=post_id, operation=operation, estimated_tokens=estimated_tokens)
             return self._call_and_record(
                 self.gemini,
                 prompt,
@@ -289,6 +304,7 @@ class ProviderRouter:
                     target_provider="gemini",
                     target_model=self.settings.gemini_model,
                 )
+                self._ensure_cloud_budget(post_id=post_id, operation=operation, estimated_tokens=estimated_tokens)
                 return self._call_and_record(
                     self.gemini,
                     prompt,
