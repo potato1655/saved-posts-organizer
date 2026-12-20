@@ -15,8 +15,13 @@ from app.containment import AnalysisDispatchBlockedError, evaluate_analysis_disp
 from app.db import Database, JobLeaseContext, StaleLeaseError
 from app.privacy import (
     DependencyPrivacyRevokedError,
+    PrivacyRevokedMidRunError,
     StaleEvidenceMidRunError,
+    _is_similar_post_restricted_for_cloud,
+    classify_post_privacy,
     ensure_outbound_dispatch_authorized,
+    resolve_outbound_privacy_policy,
+    resolve_target_is_external_cloud,
     validate_similar_post_dependencies,
 )
 from app.providers.base import (
@@ -1613,14 +1618,23 @@ class TransactionalQuotaLedger:
             )
             raise
 
-        # Re-load catalog, validate provider/pool identity, capabilities, limits, cooldowns, and capacity atomically inside BEGIN IMMEDIATE
+        # Re-load catalog and atomically revalidate ALL dispatch authorization invariants
+        # (fresh post-lock clock/expiry, manual pause, provider/pool/capabilities, job lease,
+        # primary post + effective privacy, all bound related-post dependencies, cooldowns,
+        # suspensions, and capacity) inside ONE BEGIN IMMEDIATE transaction using `conn`.
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            self._expire_stale_reservations_conn(conn, now_iso=now_iso)
+            tx_now_dt = self.now_utc(now_utc)
+            tx_now_iso = tx_now_dt.isoformat()
+            tx_new_expires_iso = (tx_now_dt + timedelta(seconds=timeout_s)).isoformat()
+
+            self._expire_stale_reservations_conn(conn, now_iso=tx_now_iso)
             row = conn.execute("SELECT * FROM quota_reservations WHERE reservation_id = ?", (reservation_id,)).fetchone()
             if row is None:
+                conn.commit()
                 raise ValueError(f"Unknown quota reservation '{reservation_id}'")
             if row["state"] != RESERVATION_STATE_RESERVED:
+                conn.commit()
                 raise QuotaRejectedError(
                     f"Cannot dispatch reservation '{reservation_id}' from state '{row['state']}'.",
                     reason=f"invalid_state_{row['state']}",
@@ -1641,13 +1655,35 @@ class TransactionalQuotaLedger:
                     (
                         RESERVATION_STATE_CANCELLED,
                         str(cancel_reason)[:120],
-                        now_iso,
-                        now_iso,
+                        tx_now_iso,
+                        tx_now_iso,
                         reservation_id,
                         RESERVATION_STATE_RESERVED,
                     ),
                 )
                 conn.commit()
+
+            # Revalidate persisted manual pause state inside the write transaction
+            ctrl_row = conn.execute(
+                "SELECT analysis_paused, pause_reason, paused_at FROM worker_control_state WHERE id = 1"
+            ).fetchone()
+            if ctrl_row is not None and bool(ctrl_row["analysis_paused"]):
+                _cancel_and_commit_tx("manually_paused")
+                pause_reason = ctrl_row["pause_reason"] or "Paused by user"
+                raise AnalysisDispatchBlockedError(
+                    f"Analysis dispatch blocked (Analysis Paused): {pause_reason}",
+                    state="manually_paused",
+                    processing={
+                        "state": "manually_paused",
+                        "label": "Analysis Paused",
+                        "dispatch_allowed": False,
+                        "hard_override": False,
+                        "reason": pause_reason,
+                        "manual_paused": True,
+                        "pause_reason": ctrl_row["pause_reason"],
+                        "paused_at": ctrl_row["paused_at"],
+                    },
+                )
 
             cat_rows = [
                 self.db._row_to_model_catalog_dict(cr)
@@ -1714,10 +1750,28 @@ class TransactionalQuotaLedger:
                     quota_pool_id=entry.quota_pool_id,
                 )
 
-            # Single-transaction post revision recheck against microsecond concurrent recapture
+            # Revalidate bound job lease ownership (status, token, generation, lease expiry) on `conn`
+            if row["bound_job_id"] is not None:
+                locked_lease = {
+                    "job_id": row["bound_job_id"],
+                    "claim_token": row["bound_claim_token"],
+                    "claim_generation": row["bound_claim_generation"],
+                }
+                if not self.db._verify_job_lease_conn(conn, locked_lease, now_iso=tx_now_iso):
+                    _cancel_and_commit_tx("stale_lease")
+                    raise StaleLeaseError(
+                        f"Stale or expired lease blocked dispatch for reservation '{reservation_id}'."
+                    )
+
+            target_is_cloud = resolve_target_is_external_cloud(self.settings)
+            op_low = str(row["bound_operation"] or "").strip().lower()
+            is_search_op = op_low in ("web_search", "factcheck", "factcheck_pass", "factcheck_evaluation")
+            pol = resolve_outbound_privacy_policy(self.settings)
+
+            # Single-transaction primary post revision + effective privacy restriction recheck
             if row["bound_post_id"] is not None:
                 p_row = conn.execute(
-                    "SELECT privacy_revision, evidence_revision FROM posts WHERE id = ?",
+                    "SELECT * FROM posts WHERE id = ?",
                     (row["bound_post_id"],),
                 ).fetchone()
                 if p_row is None:
@@ -1728,23 +1782,118 @@ class TransactionalQuotaLedger:
                         operation=row["bound_operation"],
                         reason="post_missing",
                     )
-                if int(p_row["privacy_revision"] or 1) != int(row["bound_expected_privacy_revision"]):
+                live_post = self.db.row_to_post_dict(p_row, include_history=False)
+                if int(live_post.get("privacy_revision") or 1) != int(row["bound_expected_privacy_revision"]):
                     _cancel_and_commit_tx("privacy_revision_changed")
-                    from app.privacy import PrivacyRevokedMidRunError
-
                     raise PrivacyRevokedMidRunError(
                         f"Privacy revision changed for post {row['bound_post_id']} before dispatch.",
                         post_id=row["bound_post_id"],
                         operation=row["bound_operation"],
                         reason="privacy_revision_changed",
                     )
-                if int(p_row["evidence_revision"] or 1) != int(row["bound_expected_evidence_revision"]):
+                if int(live_post.get("evidence_revision") or 1) != int(row["bound_expected_evidence_revision"]):
                     _cancel_and_commit_tx("evidence_revision_changed")
                     raise StaleEvidenceMidRunError(
                         f"Evidence revision changed for post {row['bound_post_id']} before dispatch.",
                         post_id=row["bound_post_id"],
                         operation=row["bound_operation"],
                         reason="evidence_revision_changed",
+                    )
+                live_class = classify_post_privacy(live_post, settings=self.settings)
+                if live_class.private_post_restricted and (target_is_cloud or is_search_op):
+                    _cancel_and_commit_tx("private_post_restricted")
+                    raise PrivacyRevokedMidRunError(
+                        f"Private post restriction active for post {row['bound_post_id']}; dispatch blocked.",
+                        post_id=row["bound_post_id"],
+                        operation=row["bound_operation"],
+                        reason="private_post_restricted",
+                    )
+                if op_low in ("vision", "vision_description") and live_class.derived_media_evidence_restricted and (
+                    target_is_cloud or live_class.sensitive_media_restricted or live_class.private_post_restricted
+                ):
+                    _cancel_and_commit_tx("derived_media_evidence_restricted")
+                    raise PrivacyRevokedMidRunError(
+                        f"Media privacy restriction active for post {row['bound_post_id']}; vision dispatch blocked.",
+                        post_id=row["bound_post_id"],
+                        operation=row["bound_operation"],
+                        reason="derived_media_evidence_restricted",
+                    )
+
+            # Single-transaction related-post dependency existence, privacy, and revision revalidation
+            locked_sim_deps = _json_loads_list(row["bound_similar_dependencies_json"])
+            locked_sim_ids = _json_loads_list(row["bound_similar_post_ids_json"])
+            checked_dep_ids: set[str] = set()
+            for dep in locked_sim_deps:
+                if not isinstance(dep, dict):
+                    continue
+                dep_id = str(dep.get("post_id") or "").strip()
+                if not dep_id:
+                    continue
+                checked_dep_ids.add(dep_id)
+                sp_row = conn.execute("SELECT * FROM posts WHERE id = ?", (dep_id,)).fetchone()
+                if sp_row is None:
+                    _cancel_and_commit_tx("similar_post_missing")
+                    raise DependencyPrivacyRevokedError(
+                        f"Related post dependency {dep_id} missing prior to dispatch.",
+                        post_id=row["bound_post_id"],
+                        dependency_post_id=dep_id,
+                        operation=row["bound_operation"],
+                        reason="similar_post_missing",
+                    )
+                sp_dict = self.db.row_to_post_dict(sp_row, include_history=False)
+                if _is_similar_post_restricted_for_cloud(sp_dict, policy=pol):
+                    _cancel_and_commit_tx("similar_post_restricted")
+                    raise DependencyPrivacyRevokedError(
+                        f"Related post dependency {dep_id} became privacy-restricted before dispatch.",
+                        post_id=row["bound_post_id"],
+                        dependency_post_id=dep_id,
+                        operation=row["bound_operation"],
+                        reason="similar_post_restricted",
+                    )
+                cur_sp_priv = int(sp_dict.get("privacy_revision") or 1)
+                cur_sp_ev = int(sp_dict.get("evidence_revision") or 1)
+                if dep.get("privacy_revision") is not None and cur_sp_priv != int(dep["privacy_revision"]):
+                    _cancel_and_commit_tx("similar_post_privacy_changed")
+                    raise DependencyPrivacyRevokedError(
+                        f"Related post dependency {dep_id} privacy revision changed before dispatch.",
+                        post_id=row["bound_post_id"],
+                        dependency_post_id=dep_id,
+                        operation=row["bound_operation"],
+                        reason="similar_post_privacy_changed",
+                    )
+                if dep.get("evidence_revision") is not None and cur_sp_ev != int(dep["evidence_revision"]):
+                    _cancel_and_commit_tx("similar_post_evidence_changed")
+                    raise DependencyPrivacyRevokedError(
+                        f"Related post dependency {dep_id} evidence revision changed before dispatch.",
+                        post_id=row["bound_post_id"],
+                        dependency_post_id=dep_id,
+                        operation=row["bound_operation"],
+                        reason="similar_post_evidence_changed",
+                    )
+
+            for raw_sp_id in locked_sim_ids:
+                sp_id = str(raw_sp_id or "").strip()
+                if not sp_id or sp_id in checked_dep_ids:
+                    continue
+                sp_row = conn.execute("SELECT * FROM posts WHERE id = ?", (sp_id,)).fetchone()
+                if sp_row is None:
+                    _cancel_and_commit_tx("similar_post_missing")
+                    raise DependencyPrivacyRevokedError(
+                        f"Related post dependency {sp_id} missing prior to dispatch.",
+                        post_id=row["bound_post_id"],
+                        dependency_post_id=sp_id,
+                        operation=row["bound_operation"],
+                        reason="similar_post_missing",
+                    )
+                sp_dict = self.db.row_to_post_dict(sp_row, include_history=False)
+                if _is_similar_post_restricted_for_cloud(sp_dict, policy=pol):
+                    _cancel_and_commit_tx("similar_post_restricted")
+                    raise DependencyPrivacyRevokedError(
+                        f"Related post dependency {sp_id} became privacy-restricted before dispatch.",
+                        post_id=row["bound_post_id"],
+                        dependency_post_id=sp_id,
+                        operation=row["bound_operation"],
+                        reason="similar_post_restricted",
                     )
 
             try:
@@ -1755,8 +1904,8 @@ class TransactionalQuotaLedger:
                     est_input_tokens=int(row["estimated_input_tokens"]),
                     est_output_allowance=int(row["reserved_output_token_allowance"]),
                     allow_unknown_limits=eff_allow_unknown,
-                    now_dt=now_dt,
-                    now_iso=now_iso,
+                    now_dt=tx_now_dt,
+                    now_iso=tx_now_iso,
                     exclude_reservation_id=reservation_id,
                 )
             except (QuotaRejectedError, BudgetExceededError) as exc:
@@ -1778,16 +1927,17 @@ class TransactionalQuotaLedger:
                 """,
                 (
                     RESERVATION_STATE_DISPATCHED,
-                    now_iso,
+                    tx_now_iso,
                     dispatch_day_key,
                     dispatch_month_key,
-                    new_expires_iso,
-                    now_iso,
+                    tx_new_expires_iso,
+                    tx_now_iso,
                     reservation_id,
                     RESERVATION_STATE_RESERVED,
                 ),
             )
             if cur.rowcount == 0:
+                conn.commit()
                 raise QuotaRejectedError(
                     f"Concurrent state change blocked dispatch of reservation '{reservation_id}'.",
                     reason="concurrent_dispatch_conflict",
