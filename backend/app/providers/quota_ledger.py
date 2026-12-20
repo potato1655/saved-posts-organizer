@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone, tzinfo
+import hashlib
 import json
 import sqlite3
 from typing import Any, Callable, Sequence
@@ -12,7 +13,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from app.config import Settings
 from app.containment import AnalysisDispatchBlockedError, evaluate_analysis_dispatch
 from app.db import Database, JobLeaseContext, StaleLeaseError
-from app.privacy import ensure_outbound_dispatch_authorized
+from app.privacy import (
+    DependencyPrivacyRevokedError,
+    StaleEvidenceMidRunError,
+    ensure_outbound_dispatch_authorized,
+    validate_similar_post_dependencies,
+)
 from app.providers.base import (
     BudgetExceededError,
     ProviderUnavailableError,
@@ -215,6 +221,112 @@ def _extract_lease_tuple(job_lease: Any) -> tuple[int | None, str | None, int | 
     )
 
 
+def _normalize_dep_inputs(
+    similar_post_ids: Sequence[str] | None,
+    similar_post_dependencies: Sequence[dict[str, Any]] | None,
+    *,
+    operation: str = "llm_call",
+    post_id: str | None = None,
+) -> tuple[list[str], dict[str, list[dict[str, Any]]]]:
+    id_set: set[str] = {str(x).strip() for x in (similar_post_ids or ()) if str(x or "").strip()}
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for dep in similar_post_dependencies or ():
+        if not isinstance(dep, dict):
+            raise DependencyPrivacyRevokedError(
+                "Related-post dependency descriptor must be a mapping.",
+                post_id=post_id,
+                operation=operation,
+                reason="invalid_dependency_descriptor",
+            )
+        dep_id = str(dep.get("post_id") or "").strip()
+        if not dep_id:
+            raise DependencyPrivacyRevokedError(
+                "Related-post dependency descriptor missing post_id.",
+                post_id=post_id,
+                operation=operation,
+                reason="invalid_dependency_descriptor",
+            )
+        id_set.add(dep_id)
+        norm_dep: dict[str, Any] = {"post_id": dep_id}
+        if dep.get("privacy_revision") is not None:
+            norm_dep["privacy_revision"] = int(dep["privacy_revision"])
+        if dep.get("evidence_revision") is not None:
+            norm_dep["evidence_revision"] = int(dep["evidence_revision"])
+        grouped.setdefault(dep_id, []).append(norm_dep)
+    return sorted(id_set), grouped
+
+
+def build_canonical_reservation_context(
+    *,
+    provider: str,
+    model_id: str,
+    requested_model_id: str | None,
+    candidate_model_ids: Sequence[str] | None,
+    quota_pool_id: str,
+    project_scope: str,
+    operation: str,
+    requires_vision: bool,
+    requires_json: bool,
+    post_id: str | None,
+    expected_privacy_revision: int | None,
+    expected_evidence_revision: int | None,
+    similar_post_ids: Sequence[str],
+    similar_post_dependencies: Sequence[dict[str, Any]],
+    require_post_record: bool,
+    job_id: int | None,
+    claim_token: str | None,
+    claim_generation: int | None,
+    estimated_input_tokens: int,
+    reserved_output_token_allowance: int,
+    allow_unknown_limits: bool,
+) -> tuple[dict[str, Any], str]:
+    """
+    Constructs a canonical immutable authorization & accounting context dictionary
+    and deterministic SHA-256 digest without storing private post text.
+    """
+    canon_cands = (
+        sorted({str(m).strip() for m in candidate_model_ids if str(m or "").strip()})
+        if candidate_model_ids is not None
+        else None
+    )
+    canon_deps = sorted(
+        (
+            {
+                "post_id": str(d["post_id"]),
+                "privacy_revision": int(d["privacy_revision"]),
+                "evidence_revision": int(d["evidence_revision"]),
+            }
+            for d in similar_post_dependencies
+        ),
+        key=lambda d: (d["post_id"], d["privacy_revision"], d["evidence_revision"]),
+    )
+    ctx: dict[str, Any] = {
+        "provider": str(provider),
+        "model_id": str(model_id),
+        "requested_model_id": (requested_model_id.strip() if requested_model_id is not None else None),
+        "candidate_model_ids": canon_cands,
+        "quota_pool_id": str(quota_pool_id),
+        "project_scope": str(project_scope),
+        "operation": str(operation),
+        "requires_vision": bool(requires_vision),
+        "requires_json": bool(requires_json),
+        "post_id": (str(post_id) if post_id is not None else None),
+        "expected_privacy_revision": (int(expected_privacy_revision) if expected_privacy_revision is not None else None),
+        "expected_evidence_revision": (int(expected_evidence_revision) if expected_evidence_revision is not None else None),
+        "similar_post_ids": sorted({str(x).strip() for x in similar_post_ids if str(x or "").strip()}),
+        "similar_post_dependencies": canon_deps,
+        "require_post_record": bool(require_post_record),
+        "job_id": (int(job_id) if job_id is not None else None),
+        "claim_token": (str(claim_token) if claim_token is not None else None),
+        "claim_generation": (int(claim_generation) if claim_generation is not None else None),
+        "estimated_input_tokens": int(estimated_input_tokens),
+        "reserved_output_token_allowance": int(reserved_output_token_allowance),
+        "allow_unknown_limits": bool(allow_unknown_limits),
+    }
+    encoded = json.dumps(ctx, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return ctx, hashlib.sha256(encoded).hexdigest()
+
+
 class TransactionalQuotaLedger:
     """
     SQLite-backed atomic reservation & settlement ledger enforcing:
@@ -269,8 +381,15 @@ class TransactionalQuotaLedger:
             "usage_ledger_recorded": bool(row["usage_ledger_recorded"]),
             "provider_event_recorded": bool(row["provider_event_recorded"]),
             "bound_post_id": row["bound_post_id"] if "bound_post_id" in keys else row["post_id"],
+            "bound_provider": row["bound_provider"] if "bound_provider" in keys else row["provider"],
+            "bound_quota_pool_id": row["bound_quota_pool_id"] if "bound_quota_pool_id" in keys else row["quota_pool_id"],
             "bound_operation": row["bound_operation"] if "bound_operation" in keys else row["operation"],
             "bound_model_id": row["bound_model_id"] if "bound_model_id" in keys else row["model_id"],
+            "bound_requires_vision": bool(row["bound_requires_vision"]) if "bound_requires_vision" in keys else False,
+            "bound_requires_json": bool(row["bound_requires_json"]) if "bound_requires_json" in keys else False,
+            "bound_allow_unknown_limits": bool(row["bound_allow_unknown_limits"])
+            if "bound_allow_unknown_limits" in keys
+            else False,
             "bound_expected_privacy_revision": row["bound_expected_privacy_revision"]
             if "bound_expected_privacy_revision" in keys
             else None,
@@ -291,6 +410,7 @@ class TransactionalQuotaLedger:
             "bound_claim_generation": row["bound_claim_generation"]
             if "bound_claim_generation" in keys
             else row["claim_generation"],
+            "bound_context_hash": row["bound_context_hash"] if "bound_context_hash" in keys else "",
             "error_category": row["error_category"],
             "http_status": row["http_status"],
             "retry_after_seconds": row["retry_after_seconds"],
@@ -959,7 +1079,7 @@ class TransactionalQuotaLedger:
         # 1. Load offline catalog and rank eligible candidates BEFORE opening transaction
         catalog = load_configured_model_catalog(
             self.settings,
-            db_entries=self.db.list_model_catalog_entries(provider="gemini"),
+            db_entries=self.db.list_model_catalog_entries(),
         )
         # Account for SQLite pool ceilings when determining if candidate has a known ceiling
         pool_limits = {p["quota_pool_id"]: p for p in self.db.list_quota_pools()}
@@ -1029,24 +1149,113 @@ class TransactionalQuotaLedger:
 
         eff_require_post = bool(require_post_record or (post_id is not None))
 
-        # 2. Enforce existing containment, local-only, lease, privacy, dependency & evidence guards
+        # 2. Automatic revision snapshotting & fail-closed post/dependency validation
+        if post_id is None:
+            if eff_require_post or expected_privacy_revision is not None or expected_evidence_revision is not None:
+                raise StaleEvidenceMidRunError(
+                    f"Post-bound reservation metadata supplied without primary post_id for {operation}.",
+                    post_id=None,
+                    operation=operation,
+                    reason="post_missing",
+                )
+            if job_lease is not None:
+                lease_post = getattr(job_lease, "post_id", None) if not isinstance(job_lease, dict) else job_lease.get("post_id")
+                if lease_post:
+                    raise StaleLeaseError(
+                        f"Job lease belongs to post '{lease_post}', cannot create job-bound reservation without post_id."
+                    )
+            snap_priv_rev: int | None = None
+            snap_ev_rev: int | None = None
+        else:
+            live_post = self.db.get_post(post_id)
+            if live_post is None:
+                raise StaleEvidenceMidRunError(
+                    f"Required post record {post_id} missing prior to {operation} reservation.",
+                    post_id=post_id,
+                    operation=operation,
+                    reason="post_missing",
+                )
+            live_priv_rev = int(live_post.get("privacy_revision") or 1)
+            live_ev_rev = int(live_post.get("evidence_revision") or 1)
+            snap_priv_rev = int(expected_privacy_revision) if expected_privacy_revision is not None else live_priv_rev
+            snap_ev_rev = int(expected_evidence_revision) if expected_evidence_revision is not None else live_ev_rev
+
+        all_dep_ids, dep_inputs_by_id = _normalize_dep_inputs(
+            similar_post_ids,
+            similar_post_dependencies,
+            operation=operation,
+            post_id=post_id,
+        )
+        canon_sim_deps: list[dict[str, Any]] = []
+        for dep_id in all_dep_ids:
+            supplied_list = dep_inputs_by_id.get(dep_id) or [{"post_id": dep_id}]
+            deps_ok, bad_id, bad_reason = validate_similar_post_dependencies(self.db, self.settings, supplied_list)
+            if not deps_ok:
+                raise DependencyPrivacyRevokedError(
+                    f"Related post dependency {bad_id} failed live authorization ({bad_reason}) prior to {operation}.",
+                    post_id=post_id,
+                    dependency_post_id=bad_id,
+                    operation=operation,
+                    reason=bad_reason or "similar_post_restricted",
+                )
+            sp_row = self.db.get_post(dep_id)
+            if sp_row is None:
+                raise DependencyPrivacyRevokedError(
+                    f"Related post dependency {dep_id} missing prior to {operation}.",
+                    post_id=post_id,
+                    dependency_post_id=dep_id,
+                    operation=operation,
+                    reason="similar_post_missing",
+                )
+            canon_sim_deps.append(
+                {
+                    "post_id": dep_id,
+                    "privacy_revision": int(sp_row.get("privacy_revision") or 1),
+                    "evidence_revision": int(sp_row.get("evidence_revision") or 1),
+                }
+            )
+
+        # Enforce existing containment, local-only, lease, privacy, dependency & evidence guards
         self._enforce_guards(
             operation=operation,
             model_id=selected.model_id,
             post_id=post_id,
-            expected_privacy_revision=expected_privacy_revision,
-            expected_evidence_revision=expected_evidence_revision,
+            expected_privacy_revision=snap_priv_rev,
+            expected_evidence_revision=snap_ev_rev,
             job_lease=job_lease,
-            similar_post_ids=similar_post_ids,
-            similar_post_dependencies=similar_post_dependencies,
+            similar_post_ids=all_dep_ids,
+            similar_post_dependencies=canon_sim_deps,
             require_post_record=eff_require_post,
             now_iso=now_iso,
         )
 
         expires_iso = (now_dt + timedelta(seconds=eff_ttl)).isoformat()
         job_id, claim_token, claim_gen = _extract_lease_tuple(job_lease)
-        bound_sim_ids_json = json.dumps([str(x) for x in similar_post_ids if str(x)], ensure_ascii=True)
-        bound_sim_deps_json = json.dumps(list(similar_post_dependencies or ()), sort_keys=True, ensure_ascii=True)
+        bound_sim_ids_json = json.dumps(all_dep_ids, ensure_ascii=True)
+        bound_sim_deps_json = json.dumps(canon_sim_deps, sort_keys=True, ensure_ascii=True)
+        _, bound_ctx_hash = build_canonical_reservation_context(
+            provider=selected.provider,
+            model_id=selected.model_id,
+            requested_model_id=model_id,
+            candidate_model_ids=candidate_model_ids,
+            quota_pool_id=selected.quota_pool_id,
+            project_scope=eff_proj,
+            operation=operation,
+            requires_vision=bool(requires_vision),
+            requires_json=bool(requires_json),
+            post_id=post_id,
+            expected_privacy_revision=snap_priv_rev,
+            expected_evidence_revision=snap_ev_rev,
+            similar_post_ids=all_dep_ids,
+            similar_post_dependencies=canon_sim_deps,
+            require_post_record=eff_require_post,
+            job_id=job_id,
+            claim_token=claim_token,
+            claim_generation=claim_gen,
+            estimated_input_tokens=est_tokens,
+            reserved_output_token_allowance=eff_out_allowance,
+            allow_unknown_limits=eff_allow_unknown,
+        )
 
         # 3. Validate and reserve ONLY selected candidate inside one short BEGIN IMMEDIATE transaction
         with self.db.connect() as conn:
@@ -1061,18 +1270,31 @@ class TransactionalQuotaLedger:
                 if existing is not None:
                     ex = self._row_to_reservation(existing)
                     context_mismatch = (
-                        (model_id is not None and ex["bound_model_id"] != model_id.strip())
+                        not ex["bound_context_hash"]
+                        or ex["bound_context_hash"] != bound_ctx_hash
+                        or ex["bound_provider"] != selected.provider
+                        or ex["bound_model_id"] != selected.model_id
+                        or ex["bound_quota_pool_id"] != selected.quota_pool_id
                         or ex["bound_operation"] != operation
+                        or ex["bound_requires_vision"] != bool(requires_vision)
+                        or ex["bound_requires_json"] != bool(requires_json)
+                        or ex["bound_allow_unknown_limits"] != bool(eff_allow_unknown)
                         or ex["bound_post_id"] != post_id
                         or ex["project_scope"] != eff_proj
                         or ex["estimated_input_tokens"] != est_tokens
-                        or ex["bound_expected_privacy_revision"] != expected_privacy_revision
-                        or ex["bound_expected_evidence_revision"] != expected_evidence_revision
+                        or ex["reserved_output_token_allowance"] != eff_out_allowance
+                        or ex["bound_expected_privacy_revision"] != snap_priv_rev
+                        or ex["bound_expected_evidence_revision"] != snap_ev_rev
+                        or ex["bound_require_post_record"] != eff_require_post
                         or ex["bound_job_id"] != job_id
+                        or ex["bound_claim_token"] != claim_token
+                        or ex["bound_claim_generation"] != claim_gen
+                        or ex["bound_similar_post_ids"] != all_dep_ids
+                        or ex["bound_similar_dependencies"] != canon_sim_deps
                     )
                     if context_mismatch:
                         raise QuotaRejectedError(
-                            f"Idempotency key '{idempotency_key}' cannot be reused across an incompatible operation context.",
+                            f"Idempotency key '{idempotency_key}' cannot be reused across an incompatible authorization or accounting context.",
                             reason="idempotency_key_context_mismatch",
                             error_category="reservation_invalid_state",
                         )
@@ -1104,12 +1326,13 @@ class TransactionalQuotaLedger:
                     state, requests_reserved, estimated_input_tokens, reserved_output_token_allowance,
                     quota_day_key, month_key, counted_against_quota,
                     usage_ledger_recorded, provider_event_recorded,
-                    bound_post_id, bound_operation, bound_model_id,
+                    bound_post_id, bound_provider, bound_quota_pool_id, bound_operation, bound_model_id,
+                    bound_requires_vision, bound_requires_json, bound_allow_unknown_limits,
                     bound_expected_privacy_revision, bound_expected_evidence_revision,
                     bound_similar_post_ids_json, bound_similar_dependencies_json,
                     bound_require_post_record, bound_job_id, bound_claim_token, bound_claim_generation,
-                    reserved_at, expires_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 1, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    bound_context_hash, reserved_at, expires_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 1, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     res_id,
@@ -1129,16 +1352,22 @@ class TransactionalQuotaLedger:
                     quota_day_key,
                     month_key,
                     post_id,
+                    selected.provider,
+                    selected.quota_pool_id,
                     operation,
                     selected.model_id,
-                    expected_privacy_revision,
-                    expected_evidence_revision,
+                    1 if requires_vision else 0,
+                    1 if requires_json else 0,
+                    1 if eff_allow_unknown else 0,
+                    snap_priv_rev,
+                    snap_ev_rev,
                     bound_sim_ids_json,
                     bound_sim_deps_json,
                     1 if eff_require_post else 0,
                     job_id,
                     claim_token,
                     claim_gen,
+                    bound_ctx_hash,
                     now_iso,
                     expires_iso,
                     now_iso,
@@ -1183,6 +1412,8 @@ class TransactionalQuotaLedger:
         post_id: str | None = None,
         operation: str | None = None,
         model_id: str | None = None,
+        requires_vision: bool | None = None,
+        requires_json: bool | None = None,
         expected_privacy_revision: int | None = None,
         expected_evidence_revision: int | None = None,
         job_lease: Any = None,
@@ -1196,8 +1427,10 @@ class TransactionalQuotaLedger:
         """
         Atomically transitions `reserved -> dispatched` immediately before outbound network I/O.
         - Rejects duplicate dispatch authorization cleanly.
+        - Fails closed if a legacy or malformed reservation lacks complete bound authorization metadata.
         - Enforces immutable bound authorization context (omitted args cannot weaken original guards;
-          mismatched post IDs, jobs, lease generations, revisions, or dependencies are rejected).
+          mismatched post IDs, jobs, lease generations, capabilities, revisions, or dependencies are rejected).
+        - Cancels stale reservations if provider, quota pool, capabilities, or verification changed before dispatch.
         - Revalidates active cooldowns, model eligibility, and dispatch-time quota windows (excluding
           the current reservation from duplicate capacity checks) without holding DB locks across HTTP.
         """
@@ -1212,11 +1445,6 @@ class TransactionalQuotaLedger:
             ),
         )
         new_expires_iso = (now_dt + timedelta(seconds=timeout_s)).isoformat()
-        eff_allow_unknown = (
-            bool(allow_unknown_limits)
-            if allow_unknown_limits is not None
-            else bool(self.settings.gemini_allow_unknown_quota_dispatch)
-        )
 
         # Expire stale reservations first so expired undispatched tokens cannot be dispatched
         self.recover_orphaned_reservations(now_utc=now_dt)
@@ -1231,6 +1459,33 @@ class TransactionalQuotaLedger:
                 error_category="reservation_invalid_state",
             )
 
+        # Reject and safely cancel legacy or incomplete undispatched reservations lacking bound metadata
+        missing_bound_post_revs = (
+            (res["bound_post_id"] is not None or res["bound_require_post_record"])
+            and (
+                res["bound_expected_privacy_revision"] is None
+                or res["bound_expected_evidence_revision"] is None
+            )
+        )
+        if (
+            not res["bound_context_hash"]
+            or not res["bound_provider"]
+            or not res["bound_quota_pool_id"]
+            or not res["bound_model_id"]
+            or not res["bound_operation"]
+            or missing_bound_post_revs
+        ):
+            self._cancel_undispatched_internal(
+                reservation_id,
+                reason="incomplete_bound_authorization_context",
+                now_iso=now_iso,
+            )
+            raise QuotaRejectedError(
+                f"Reservation '{reservation_id}' lacks complete bound authorization metadata and cannot be dispatched.",
+                reason="incomplete_bound_authorization_context",
+                error_category="reservation_invalid_state",
+            )
+
         # Validate caller args do NOT conflict with bound context
         caller_jid, caller_tok, caller_gen = _extract_lease_tuple(job_lease)
         mismatch_reasons: list[str] = []
@@ -1240,6 +1495,12 @@ class TransactionalQuotaLedger:
             mismatch_reasons.append("operation")
         if model_id is not None and model_id != res["bound_model_id"]:
             mismatch_reasons.append("model_id")
+        if requires_vision is not None and bool(requires_vision) != res["bound_requires_vision"]:
+            mismatch_reasons.append("requires_vision")
+        if requires_json is not None and bool(requires_json) != res["bound_requires_json"]:
+            mismatch_reasons.append("requires_json")
+        if require_post_record is not None and bool(require_post_record) != res["bound_require_post_record"]:
+            mismatch_reasons.append("require_post_record")
         if expected_privacy_revision is not None and (
             res["bound_expected_privacy_revision"] is None
             or int(expected_privacy_revision) != int(res["bound_expected_privacy_revision"])
@@ -1260,6 +1521,43 @@ class TransactionalQuotaLedger:
             ):
                 mismatch_reasons.append("job_lease")
 
+        if similar_post_ids is not None:
+            caller_sim_ids = sorted({str(x).strip() for x in similar_post_ids if str(x or "").strip()})
+            if caller_sim_ids != sorted(res["bound_similar_post_ids"]):
+                mismatch_reasons.append("similar_post_ids")
+
+        if similar_post_dependencies is not None:
+            try:
+                _caller_dep_ids, caller_dep_map = _normalize_dep_inputs(
+                    None,
+                    similar_post_dependencies,
+                    operation=res["bound_operation"],
+                    post_id=res["bound_post_id"],
+                )
+            except DependencyPrivacyRevokedError:
+                mismatch_reasons.append("similar_post_dependencies")
+            else:
+                bound_by_id = {
+                    str(d.get("post_id") or ""): d
+                    for d in res["bound_similar_dependencies"]
+                    if isinstance(d, dict) and str(d.get("post_id") or "")
+                }
+                if set(caller_dep_map.keys()) != set(bound_by_id.keys()):
+                    mismatch_reasons.append("similar_post_dependencies")
+                else:
+                    for did, supplied_list in caller_dep_map.items():
+                        bdep = bound_by_id[did]
+                        for sdep in supplied_list:
+                            if (
+                                sdep.get("privacy_revision") is not None
+                                and int(sdep["privacy_revision"]) != int(bdep["privacy_revision"])
+                            ) or (
+                                sdep.get("evidence_revision") is not None
+                                and int(sdep["evidence_revision"]) != int(bdep["evidence_revision"])
+                            ):
+                                mismatch_reasons.append("similar_post_dependencies")
+                                break
+
         if mismatch_reasons:
             self._cancel_undispatched_internal(
                 reservation_id,
@@ -1267,27 +1565,23 @@ class TransactionalQuotaLedger:
                 now_iso=now_iso,
             )
             raise QuotaRejectedError(
-                f"Dispatch authorization context mismatch on reservation '{reservation_id}': {', '.join(mismatch_reasons)}.",
+                f"Dispatch authorization context mismatch on reservation '{reservation_id}': {', '.join(dict.fromkeys(mismatch_reasons))}.",
                 reason="authorization_context_mismatch",
                 error_category="reservation_invalid_state",
             )
 
-        # Always enforce the original immutable bound context (merged safely with any non-conflicting extras)
+        # Always enforce ONLY the immutable bound context
         eff_post_id = res["bound_post_id"]
         eff_priv_rev = res["bound_expected_privacy_revision"]
         eff_ev_rev = res["bound_expected_evidence_revision"]
         eff_sim_ids = list(res["bound_similar_post_ids"])
-        if similar_post_ids:
-            for sid in similar_post_ids:
-                if sid and sid not in eff_sim_ids:
-                    eff_sim_ids.append(sid)
         eff_sim_deps = list(res["bound_similar_dependencies"])
-        if similar_post_dependencies:
-            seen_dep_ids = {str(d.get("post_id") or "") for d in eff_sim_deps if isinstance(d, dict)}
-            for dep in similar_post_dependencies:
-                if isinstance(dep, dict) and str(dep.get("post_id") or "") not in seen_dep_ids:
-                    eff_sim_deps.append(dep)
-        eff_require_post = bool(res["bound_require_post_record"] or require_post_record or (eff_post_id is not None))
+        eff_require_post = bool(res["bound_require_post_record"] or (eff_post_id is not None))
+        eff_allow_unknown = (
+            bool(allow_unknown_limits)
+            if allow_unknown_limits is not None
+            else bool(res["bound_allow_unknown_limits"] or self.settings.gemini_allow_unknown_quota_dispatch)
+        )
         eff_lease = (
             {
                 "job_id": res["bound_job_id"],
@@ -1319,34 +1613,7 @@ class TransactionalQuotaLedger:
             )
             raise
 
-        # Re-load catalog & validate capacity/cooldowns at dispatch time inside BEGIN IMMEDIATE
-        catalog = load_configured_model_catalog(
-            self.settings,
-            db_entries=self.db.list_model_catalog_entries(provider=res["provider"]),
-        )
-        entry = catalog.get(res["bound_model_id"])
-        ok, rej_reason = is_model_eligible(
-            entry,
-            operation=res["bound_operation"],
-            estimated_input_tokens=int(res["estimated_input_tokens"]),
-            allow_paid_models=self.settings.gemini_allow_paid_models,
-            require_known_limits=False,
-            allow_unknown_limits=True,
-        )
-        if not ok or entry is None:
-            self._cancel_undispatched_internal(
-                reservation_id,
-                reason=rej_reason or "model_ineligible_at_dispatch",
-                now_iso=now_iso,
-            )
-            raise QuotaRejectedError(
-                f"Model '{res['bound_model_id']}' is no longer eligible at dispatch ({rej_reason}).",
-                reason=rej_reason or "ineligible_model",
-                error_category="model_invalid",
-                requires_manual_action=True,
-                model_id=res["bound_model_id"],
-            )
-
+        # Re-load catalog, validate provider/pool identity, capabilities, limits, cooldowns, and capacity atomically inside BEGIN IMMEDIATE
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._expire_stale_reservations_conn(conn, now_iso=now_iso)
@@ -1360,19 +1627,7 @@ class TransactionalQuotaLedger:
                     error_category="reservation_invalid_state",
                 )
 
-            try:
-                dispatch_day_key, dispatch_month_key = self._validate_capacity_and_cooldowns_conn(
-                    conn,
-                    entry,
-                    project_scope=res["project_scope"],
-                    est_input_tokens=int(res["estimated_input_tokens"]),
-                    est_output_allowance=int(res["reserved_output_token_allowance"]),
-                    allow_unknown_limits=eff_allow_unknown,
-                    now_dt=now_dt,
-                    now_iso=now_iso,
-                    exclude_reservation_id=reservation_id,
-                )
-            except (QuotaRejectedError, BudgetExceededError) as exc:
+            def _cancel_and_commit_tx(cancel_reason: str) -> None:
                 conn.execute(
                     """
                     UPDATE quota_reservations
@@ -1385,7 +1640,7 @@ class TransactionalQuotaLedger:
                     """,
                     (
                         RESERVATION_STATE_CANCELLED,
-                        str(getattr(exc, "reason", None) or getattr(exc, "error_category", None) or "blocked_at_dispatch")[:120],
+                        str(cancel_reason)[:120],
                         now_iso,
                         now_iso,
                         reservation_id,
@@ -1393,6 +1648,121 @@ class TransactionalQuotaLedger:
                     ),
                 )
                 conn.commit()
+
+            cat_rows = [
+                self.db._row_to_model_catalog_dict(cr)
+                for cr in conn.execute("SELECT * FROM model_catalog ORDER BY priority_tier ASC, model_id ASC").fetchall()
+            ]
+            catalog = load_configured_model_catalog(self.settings, db_entries=cat_rows)
+            entry = catalog.get(row["bound_model_id"])
+
+            if entry is None:
+                _cancel_and_commit_tx("unknown_model")
+                raise QuotaRejectedError(
+                    f"Model '{row['bound_model_id']}' is no longer present in catalog at dispatch.",
+                    reason="unknown_model",
+                    error_category="model_invalid",
+                    requires_manual_action=True,
+                    model_id=row["bound_model_id"],
+                )
+
+            if entry.provider != row["bound_provider"] or entry.provider != row["provider"]:
+                _cancel_and_commit_tx("provider_reassigned")
+                raise QuotaRejectedError(
+                    f"Provider for model '{row['bound_model_id']}' changed from '{row['bound_provider']}' to '{entry.provider}' before dispatch; reserve again.",
+                    reason="provider_reassigned",
+                    error_category="reservation_invalid_state",
+                    model_id=row["bound_model_id"],
+                    quota_pool_id=entry.quota_pool_id,
+                )
+
+            if entry.quota_pool_id != row["bound_quota_pool_id"] or entry.quota_pool_id != row["quota_pool_id"]:
+                _cancel_and_commit_tx("quota_pool_reassigned")
+                raise QuotaRejectedError(
+                    f"Quota pool for model '{row['bound_model_id']}' changed from '{row['bound_quota_pool_id']}' to '{entry.quota_pool_id}' before dispatch; reserve again.",
+                    reason="quota_pool_reassigned",
+                    error_category="reservation_invalid_state",
+                    model_id=row["bound_model_id"],
+                    quota_pool_id=entry.quota_pool_id,
+                )
+
+            pool_row = conn.execute(
+                "SELECT rpm_limit, tpm_limit, rpd_limit FROM quota_pools WHERE quota_pool_id = ?",
+                (entry.quota_pool_id,),
+            ).fetchone()
+            has_pool_limit = pool_row is not None and any(
+                pool_row[k] is not None for k in ("rpm_limit", "tpm_limit", "rpd_limit")
+            )
+            ok, rej_reason = is_model_eligible(
+                entry,
+                operation=row["bound_operation"],
+                requires_vision=bool(row["bound_requires_vision"]),
+                requires_json=bool(row["bound_requires_json"]),
+                estimated_input_tokens=int(row["estimated_input_tokens"]),
+                allow_paid_models=self.settings.gemini_allow_paid_models,
+                require_known_limits=(not has_pool_limit),
+                allow_unknown_limits=eff_allow_unknown,
+            )
+            if not ok:
+                _cancel_and_commit_tx(rej_reason or "model_ineligible_at_dispatch")
+                raise QuotaRejectedError(
+                    f"Model '{row['bound_model_id']}' is no longer eligible at dispatch ({rej_reason}).",
+                    reason=rej_reason or "ineligible_model",
+                    error_category="model_invalid",
+                    requires_manual_action=True,
+                    model_id=row["bound_model_id"],
+                    quota_pool_id=entry.quota_pool_id,
+                )
+
+            # Single-transaction post revision recheck against microsecond concurrent recapture
+            if row["bound_post_id"] is not None:
+                p_row = conn.execute(
+                    "SELECT privacy_revision, evidence_revision FROM posts WHERE id = ?",
+                    (row["bound_post_id"],),
+                ).fetchone()
+                if p_row is None:
+                    _cancel_and_commit_tx("post_missing")
+                    raise StaleEvidenceMidRunError(
+                        f"Required post record {row['bound_post_id']} missing prior to dispatch.",
+                        post_id=row["bound_post_id"],
+                        operation=row["bound_operation"],
+                        reason="post_missing",
+                    )
+                if int(p_row["privacy_revision"] or 1) != int(row["bound_expected_privacy_revision"]):
+                    _cancel_and_commit_tx("privacy_revision_changed")
+                    from app.privacy import PrivacyRevokedMidRunError
+
+                    raise PrivacyRevokedMidRunError(
+                        f"Privacy revision changed for post {row['bound_post_id']} before dispatch.",
+                        post_id=row["bound_post_id"],
+                        operation=row["bound_operation"],
+                        reason="privacy_revision_changed",
+                    )
+                if int(p_row["evidence_revision"] or 1) != int(row["bound_expected_evidence_revision"]):
+                    _cancel_and_commit_tx("evidence_revision_changed")
+                    raise StaleEvidenceMidRunError(
+                        f"Evidence revision changed for post {row['bound_post_id']} before dispatch.",
+                        post_id=row["bound_post_id"],
+                        operation=row["bound_operation"],
+                        reason="evidence_revision_changed",
+                    )
+
+            try:
+                dispatch_day_key, dispatch_month_key = self._validate_capacity_and_cooldowns_conn(
+                    conn,
+                    entry,
+                    project_scope=row["project_scope"],
+                    est_input_tokens=int(row["estimated_input_tokens"]),
+                    est_output_allowance=int(row["reserved_output_token_allowance"]),
+                    allow_unknown_limits=eff_allow_unknown,
+                    now_dt=now_dt,
+                    now_iso=now_iso,
+                    exclude_reservation_id=reservation_id,
+                )
+            except (QuotaRejectedError, BudgetExceededError) as exc:
+                _cancel_and_commit_tx(
+                    str(getattr(exc, "reason", None) or getattr(exc, "error_category", None) or "blocked_at_dispatch")
+                )
                 raise
 
             cur = conn.execute(

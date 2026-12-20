@@ -412,8 +412,13 @@ class Database:
                     usage_ledger_recorded INTEGER NOT NULL DEFAULT 0,
                     provider_event_recorded INTEGER NOT NULL DEFAULT 0,
                     bound_post_id TEXT,
+                    bound_provider TEXT NOT NULL DEFAULT '',
+                    bound_quota_pool_id TEXT NOT NULL DEFAULT '',
                     bound_operation TEXT NOT NULL DEFAULT 'llm_call',
                     bound_model_id TEXT NOT NULL DEFAULT '',
+                    bound_requires_vision INTEGER NOT NULL DEFAULT 0,
+                    bound_requires_json INTEGER NOT NULL DEFAULT 0,
+                    bound_allow_unknown_limits INTEGER NOT NULL DEFAULT 0,
                     bound_expected_privacy_revision INTEGER,
                     bound_expected_evidence_revision INTEGER,
                     bound_similar_post_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -422,6 +427,7 @@ class Database:
                     bound_job_id INTEGER,
                     bound_claim_token TEXT,
                     bound_claim_generation INTEGER,
+                    bound_context_hash TEXT NOT NULL DEFAULT '',
                     error_category TEXT,
                     http_status INTEGER,
                     retry_after_seconds REAL,
@@ -773,15 +779,18 @@ class Database:
                 """
                 UPDATE quota_reservations
                 SET bound_post_id = COALESCE(bound_post_id, post_id),
-                    bound_operation = CASE WHEN TRIM(COALESCE(bound_operation, '')) = '' THEN operation ELSE bound_operation END,
+                    bound_operation = CASE
+                        WHEN TRIM(COALESCE(bound_operation, '')) = '' OR bound_operation = 'llm_call' THEN operation
+                        ELSE bound_operation
+                    END,
                     bound_model_id = CASE WHEN TRIM(COALESCE(bound_model_id, '')) = '' THEN model_id ELSE bound_model_id END,
                     bound_job_id = COALESCE(bound_job_id, job_id),
                     bound_claim_token = COALESCE(bound_claim_token, claim_token),
                     bound_claim_generation = COALESCE(bound_claim_generation, claim_generation)
                 """
             )
-            # Clear uncustomized Phase 2B.2.1 fabricated builtin verification defaults while
-            # strictly preserving any user-configured limits or explicitly verified overrides.
+            # Clear Phase 2B.2.1 fabricated builtin verification defaults regardless of custom limits,
+            # while strictly preserving customized quota limits and explicit user verification.
             conn.execute(
                 """
                 UPDATE model_catalog
@@ -791,15 +800,94 @@ class Database:
                     config_source = 'builtin_metadata',
                     notes = 'Known model metadata only; requires explicit project verification and quota limits before automatic selection.'
                 WHERE config_source = 'builtin_catalog'
-                  AND verified_at = '2026-12-19T00:00:00+00:00'
-                  AND rpm_limit IS NULL
-                  AND tpm_limit IS NULL
-                  AND rpd_limit IS NULL
+                  AND (verified_at = '2026-12-19T00:00:00+00:00' OR verified_at IS NULL)
                 """
             )
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (7, ?, ?)",
             ("phase2b2_quota_hardening_v2", now),
+        )
+
+        # Migration 8: Phase 2B.2.1B canonical immutable reservation context,
+        # legacy Migration 6/7 backfill fixes, safe cancellation of incomplete legacy
+        # undispatched reservations, and complete removal of fabricated builtin verification.
+        mig8_done = conn.execute("SELECT 1 FROM schema_migrations WHERE version = 8").fetchone() is not None
+        self._ensure_table_columns(
+            conn,
+            "quota_reservations",
+            [
+                ("bound_provider", "TEXT NOT NULL DEFAULT ''"),
+                ("bound_quota_pool_id", "TEXT NOT NULL DEFAULT ''"),
+                ("bound_requires_vision", "INTEGER NOT NULL DEFAULT 0"),
+                ("bound_requires_json", "INTEGER NOT NULL DEFAULT 0"),
+                ("bound_allow_unknown_limits", "INTEGER NOT NULL DEFAULT 0"),
+                ("bound_context_hash", "TEXT NOT NULL DEFAULT ''"),
+            ],
+        )
+        if not mig8_done:
+            conn.execute(
+                """
+                UPDATE quota_reservations
+                SET bound_provider = CASE WHEN TRIM(COALESCE(bound_provider, '')) = '' THEN provider ELSE bound_provider END,
+                    bound_quota_pool_id = CASE WHEN TRIM(COALESCE(bound_quota_pool_id, '')) = '' THEN quota_pool_id ELSE bound_quota_pool_id END,
+                    bound_model_id = CASE WHEN TRIM(COALESCE(bound_model_id, '')) = '' THEN model_id ELSE bound_model_id END,
+                    bound_operation = CASE
+                        WHEN TRIM(COALESCE(bound_operation, '')) = '' OR bound_operation = 'llm_call' THEN operation
+                        ELSE bound_operation
+                    END,
+                    bound_post_id = COALESCE(bound_post_id, post_id),
+                    bound_job_id = COALESCE(bound_job_id, job_id),
+                    bound_claim_token = COALESCE(bound_claim_token, claim_token),
+                    bound_claim_generation = COALESCE(bound_claim_generation, claim_generation),
+                    bound_require_post_record = CASE
+                        WHEN post_id IS NOT NULL THEN 1
+                        ELSE COALESCE(bound_require_post_record, 0)
+                    END
+                WHERE TRIM(COALESCE(bound_context_hash, '')) = ''
+                """
+            )
+            # Safely cancel legacy undispatched reservations lacking complete bound authorization context
+            # while leaving dispatched, unknown_outcome, settled, failed, and cancelled rows untouched.
+            conn.execute(
+                """
+                UPDATE quota_reservations
+                SET state = 'cancelled',
+                    counted_against_quota = 0,
+                    error_category = 'legacy_reservation_cancelled_missing_context',
+                    settled_at = COALESCE(settled_at, ?),
+                    updated_at = ?
+                WHERE state = 'reserved'
+                  AND (
+                      TRIM(COALESCE(bound_context_hash, '')) = ''
+                      OR TRIM(COALESCE(bound_provider, '')) = ''
+                      OR TRIM(COALESCE(bound_quota_pool_id, '')) = ''
+                      OR TRIM(COALESCE(bound_model_id, '')) = ''
+                      OR TRIM(COALESCE(bound_operation, '')) = ''
+                      OR (
+                          (bound_post_id IS NOT NULL OR COALESCE(bound_require_post_record, 0) = 1)
+                          AND (bound_expected_privacy_revision IS NULL OR bound_expected_evidence_revision IS NULL)
+                      )
+                  )
+                """,
+                (now, now),
+            )
+            # Ensure fabricated builtin_catalog verification is removed even when rpm/tpm/rpd were customized,
+            # while preserving all user-configured quota limits and explicit user verifications.
+            conn.execute(
+                """
+                UPDATE model_catalog
+                SET verified = 0,
+                    free_tier_eligible = 0,
+                    verified_at = NULL,
+                    config_source = 'builtin_metadata',
+                    notes = 'Known model metadata only; requires explicit project verification and quota limits before automatic selection.'
+                WHERE config_source = 'builtin_catalog'
+                  AND (verified_at = '2026-12-19T00:00:00+00:00' OR verified_at IS NULL)
+                """
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (8, ?, ?)",
+            ("phase2b2_reservation_context_and_legacy_fixes", now),
         )
 
     def ping(self) -> bool:
