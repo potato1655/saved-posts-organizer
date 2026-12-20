@@ -181,6 +181,19 @@
 
           <section class="card">
             <div class="card-header">
+              <h2>Adaptive Gemini Model Routing &amp; Quota Catalog</h2>
+              <span id="adaptive-routing-pill" class="status-pill status-neutral">Disabled (default)</span>
+            </div>
+            <p class="muted-meta section-note" id="adaptive-routing-disclaimer">
+              Read-only local catalog state. Usage and available-capacity figures are locally calculated estimates from user-configured ceilings; actual provider-reported remaining quota is not available offline.
+            </p>
+            <div class="kv-grid compact" id="adaptive-routing-summary-grid"></div>
+            <div class="divider"></div>
+            <div id="adaptive-catalog-table" class="table-wrap"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
               <h2>Recent AI Provider &amp; Model Call Events</h2>
               <span class="muted-meta">Sanitized operational telemetry (no prompts, private content, or secrets stored)</span>
             </div>

@@ -216,6 +216,8 @@ class LLMResponse:
     provider: str
     model: str
     tokens_used: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
     parsed_json: dict[str, Any] | list[Any] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 

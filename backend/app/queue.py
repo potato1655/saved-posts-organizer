@@ -140,6 +140,14 @@ def process_one_job(
         category = str(failure["category"])
         retry_after = failure["retry_after_seconds"]
         is_quota_deferral = bool(failure["is_quota_deferral"])
+        if settings.gemini_adaptive_routing_enabled and category in (
+            "rate_limit",
+            "daily_quota_exhausted",
+            "quota_exhausted",
+            "budget_exceeded",
+            "no_eligible_model",
+        ):
+            is_quota_deferral = True
 
         if category in ("daily_quota_exhausted", "quota_exhausted") and retry_after is not None:
             delay = float(retry_after)
@@ -160,6 +168,8 @@ def process_one_job(
         ):
             suspends = False
         if settings.llm_provider == "auto" and settings.ollama_fallback_enabled and settings.ollama_enabled:
+            suspends = False
+        if settings.gemini_adaptive_routing_enabled and failure["scope"] == "model":
             suspends = False
 
         safe_error = sanitize_error_message(

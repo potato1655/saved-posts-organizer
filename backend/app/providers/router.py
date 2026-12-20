@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import inspect
 import time
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 from app.budget import ensure_llm_budget
 from app.config import Settings
@@ -13,6 +14,7 @@ from app.containment import AnalysisDispatchBlockedError, ensure_analysis_dispat
 from app.db import Database, StaleLeaseError
 from app.logging_setup import get_stage_logger
 from app.privacy import (
+    DependencyPrivacyRevokedError,
     PrivacyRevokedMidRunError,
     StaleEvidenceMidRunError,
     ensure_outbound_dispatch_authorized,
@@ -31,7 +33,9 @@ from app.providers.base import (
 )
 from app.providers.gemini import GeminiProvider
 from app.providers.mock import MockProvider
+from app.providers.model_selector import ModelSelector
 from app.providers.ollama import OllamaProvider, validate_local_ollama_url
+from app.providers.quota_ledger import QuotaRejectedError, TransactionalQuotaLedger
 
 
 class ProviderRouter:
@@ -43,6 +47,9 @@ class ProviderRouter:
         gemini: LLMProvider | None = None,
         ollama: LLMProvider | None = None,
         mock: LLMProvider | None = None,
+        quota_ledger: TransactionalQuotaLedger | None = None,
+        model_selector: ModelSelector | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -57,6 +64,9 @@ class ProviderRouter:
             local_only_mode=settings.local_only_mode,
         )
         self.mock = mock or MockProvider()
+        self.quota_ledger = quota_ledger or TransactionalQuotaLedger(db, settings, clock=clock)
+        self.model_selector = model_selector or ModelSelector(db, settings, self.quota_ledger)
+        self.last_selection: dict[str, Any] | None = None
 
     def _default_model_id(self, provider_obj: LLMProvider, image_paths: list[Path] | None) -> str:
         if provider_obj is self.ollama:
@@ -233,6 +243,237 @@ class ProviderRouter:
                 )
             raise
 
+    @staticmethod
+    def _classify_adaptive_quota_scope(exc: Exception, category: str) -> str:
+        """
+        Determines whether a provider failure affects only a single model, a pool, the whole
+        provider, or is unknown (unknown fails closed to provider-wide cooldown to prevent
+        blindly cycling through models).
+        """
+        if category in ("auth_error", "billing_or_permission", "service_overload", "timeout_or_network"):
+            return "provider"
+        if category == "model_invalid":
+            return "model"
+        metric = str(getattr(exc, "quota_metric", "") or "")
+        metric_low = metric.lower()
+        if "perproject" in metric_low or "per_project" in metric_low:
+            return "provider"
+        if "permodel" in metric_low or "per_model" in metric_low:
+            return "model"
+        if category in ("daily_quota_exhausted", "rate_limit", "quota_exhausted"):
+            return "unknown"
+        return "provider"
+
+    def _generate_gemini_adaptive(
+        self,
+        prompt: str,
+        *,
+        post_id: str | None,
+        operation: str,
+        system_prompt: str | None,
+        image_paths: list[Path] | None,
+        expect_json: bool,
+        temperature: float,
+        estimated_tokens: int,
+        expected_privacy_revision: int | None,
+        expected_evidence_revision: int | None,
+        job_lease: Any,
+        similar_post_ids: Sequence[str],
+        similar_post_dependencies: Sequence[dict[str, Any]],
+        require_post_record: bool,
+        preflight_check: Callable[[], None] | None,
+    ) -> LLMResponse:
+        max_attempts = max(1, int(self.settings.gemini_adaptive_max_model_attempts))
+        attempted_models: list[str] = []
+        exhausted_pools: set[str] = set()
+        last_exc: Exception | None = None
+        requires_vision = bool(image_paths)
+
+        for attempt_idx in range(max_attempts):
+            sel = self.model_selector.select_candidates(
+                operation=operation,
+                requires_vision=requires_vision,
+                requires_json=expect_json,
+                estimated_input_tokens=estimated_tokens,
+                exclude_model_ids=attempted_models,
+                exclude_pool_ids=sorted(exhausted_pools),
+            )
+            self.last_selection = sel.to_summary_dict()
+
+            if sel.selected is None:
+                if last_exc is not None:
+                    raise last_exc
+                err_cat = sel.error_category or "no_eligible_model"
+                msg = f"No eligible Gemini model available for '{operation}' ({sel.summary_reason})."
+                outcome = (
+                    "deferred"
+                    if err_cat in ("budget_exceeded", "daily_quota_exhausted", "quota_exhausted", "rate_limit")
+                    else "unavailable"
+                )
+                self.db.record_provider_event(
+                    post_id=post_id,
+                    operation=operation,
+                    provider="gemini",
+                    model_id=self.settings.gemini_model,
+                    outcome=outcome,
+                    estimated_input_tokens=estimated_tokens,
+                    error_category=err_cat,
+                    retry_after_seconds=sel.earliest_retry_after,
+                    sanitized_error=msg,
+                )
+                if err_cat == "budget_exceeded":
+                    raise BudgetExceededError(msg, error_category="budget_exceeded")
+                if err_cat in ("daily_quota_exhausted", "quota_exhausted", "rate_limit"):
+                    raise RateLimitError(
+                        msg,
+                        retry_after=float(sel.earliest_retry_after or 60.0),
+                        error_category=err_cat,
+                        requires_manual_action=bool(sel.requires_manual_action),
+                        quota_metric=sel.summary_reason,
+                    )
+                raise ProviderUnavailableError(
+                    msg,
+                    error_category=err_cat,
+                    retry_after=sel.earliest_retry_after,
+                    requires_manual_action=bool(sel.requires_manual_action),
+                )
+
+            entry = sel.selected.entry
+            model_id = entry.model_id
+            pool_id = entry.quota_pool_id
+
+            try:
+                res = self.quota_ledger.reserve_for_model(
+                    model_id=model_id,
+                    operation=operation,
+                    requires_vision=requires_vision,
+                    requires_json=expect_json,
+                    estimated_input_tokens=estimated_tokens,
+                    post_id=post_id,
+                    job_lease=job_lease,
+                    expected_privacy_revision=expected_privacy_revision,
+                    expected_evidence_revision=expected_evidence_revision,
+                    similar_post_ids=similar_post_ids,
+                    similar_post_dependencies=similar_post_dependencies,
+                    require_post_record=require_post_record,
+                )
+            except (
+                PrivacyRevokedMidRunError,
+                StaleEvidenceMidRunError,
+                DependencyPrivacyRevokedError,
+                StaleLeaseError,
+                AnalysisDispatchBlockedError,
+                BudgetExceededError,
+            ):
+                raise
+            except QuotaRejectedError as qerr:
+                last_exc = qerr
+                if qerr.reason in ("cooldown_provider", "cooldown_project", "unknown_quota_limits") or qerr.requires_manual_action:
+                    raise
+                if qerr.reason == "cooldown_pool" or ("pool" in str(qerr).lower() and "limit reached" in str(qerr).lower()):
+                    exhausted_pools.add(pool_id)
+                    attempted_models.append(model_id)
+                    continue
+                if "project" in str(qerr).lower() and "limit reached" in str(qerr).lower():
+                    raise
+                attempted_models.append(model_id)
+                continue
+
+            try:
+                res = self.quota_ledger.mark_dispatched(res["reservation_id"])
+            except (
+                PrivacyRevokedMidRunError,
+                StaleEvidenceMidRunError,
+                DependencyPrivacyRevokedError,
+                StaleLeaseError,
+                AnalysisDispatchBlockedError,
+                BudgetExceededError,
+            ):
+                raise
+            except QuotaRejectedError as qerr:
+                last_exc = qerr
+                if qerr.reason in ("cooldown_provider", "cooldown_project") or qerr.requires_manual_action:
+                    raise
+                if qerr.reason == "cooldown_pool":
+                    exhausted_pools.add(pool_id)
+                attempted_models.append(model_id)
+                continue
+
+            started = time.monotonic()
+            try:
+                gen_kwargs: dict[str, Any] = {
+                    "system_prompt": system_prompt,
+                    "image_paths": image_paths,
+                    "expect_json": expect_json,
+                    "temperature": temperature,
+                }
+                try:
+                    sig = inspect.signature(self.gemini.generate)
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                    if "model_override" in sig.parameters or has_var_kw:
+                        gen_kwargs["model_override"] = model_id
+                    if preflight_check is not None and ("preflight_check" in sig.parameters or has_var_kw):
+                        gen_kwargs["preflight_check"] = preflight_check
+                except (TypeError, ValueError):
+                    pass
+
+                resp = self.gemini.generate(prompt, **gen_kwargs)
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                self.quota_ledger.settle_reservation(
+                    res["reservation_id"],
+                    actual_input_tokens=resp.input_tokens,
+                    actual_output_tokens=resp.output_tokens,
+                    actual_total_tokens=resp.tokens_used,
+                    duration_ms=elapsed_ms,
+                    record_usage_ledger=True,
+                    record_provider_event=True,
+                )
+                if (
+                    post_id
+                    or similar_post_ids
+                    or similar_post_dependencies
+                    or job_lease is not None
+                    or expected_evidence_revision is not None
+                ):
+                    ensure_outbound_dispatch_authorized(
+                        self.db,
+                        self.settings,
+                        post_id=post_id,
+                        expected_privacy_revision=expected_privacy_revision,
+                        expected_evidence_revision=expected_evidence_revision,
+                        job_lease=job_lease,
+                        operation=operation,
+                        similar_post_ids=similar_post_ids,
+                        similar_post_dependencies=similar_post_dependencies,
+                        require_post_record=require_post_record,
+                    )
+                return resp
+            except Exception as exc:
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                category, http_status, retry_after = classify_provider_exception(exc)
+                q_scope = self._classify_adaptive_quota_scope(exc, category)
+                safe_err = self._safe_error(exc)
+                self.quota_ledger.fail_reservation(
+                    res["reservation_id"],
+                    error_category=category,
+                    http_status=http_status,
+                    retry_after_seconds=retry_after,
+                    error_message=safe_err,
+                    duration_ms=elapsed_ms,
+                    record_provider_event=True,
+                    quota_scope=q_scope,
+                    quota_metric=getattr(exc, "quota_metric", None),
+                    secrets_to_redact=[self.settings.gemini_api_key, self.settings.api_token],
+                )
+                last_exc = exc
+                if q_scope == "model":
+                    attempted_models.append(model_id)
+                    continue
+                raise
+
+        assert last_exc is not None
+        raise last_exc
+
     def _ensure_cloud_budget(
         self,
         *,
@@ -356,6 +597,24 @@ class ProviderRouter:
             )
 
         if mode == "gemini":
+            if self.settings.gemini_adaptive_routing_enabled:
+                return self._generate_gemini_adaptive(
+                    prompt,
+                    post_id=post_id,
+                    operation=operation,
+                    system_prompt=system_prompt,
+                    image_paths=image_paths,
+                    expect_json=expect_json,
+                    temperature=temperature,
+                    estimated_tokens=estimated_tokens,
+                    expected_privacy_revision=expected_privacy_revision,
+                    expected_evidence_revision=expected_evidence_revision,
+                    job_lease=job_lease,
+                    similar_post_ids=similar_post_ids,
+                    similar_post_dependencies=similar_post_dependencies,
+                    require_post_record=require_post_record,
+                    preflight_check=preflight,
+                )
             ensure_analysis_dispatch_allowed(
                 self.db,
                 self.settings,
@@ -404,6 +663,24 @@ class ProviderRouter:
             log.info("LOCAL_ONLY_MODE enabled; skipping cloud Gemini and using explicitly enabled Ollama")
         elif self.settings.gemini_api_key.strip():
             try:
+                if self.settings.gemini_adaptive_routing_enabled:
+                    return self._generate_gemini_adaptive(
+                        prompt,
+                        post_id=post_id,
+                        operation=operation,
+                        system_prompt=system_prompt,
+                        image_paths=image_paths,
+                        expect_json=expect_json,
+                        temperature=temperature,
+                        estimated_tokens=estimated_tokens,
+                        expected_privacy_revision=expected_privacy_revision,
+                        expected_evidence_revision=expected_evidence_revision,
+                        job_lease=job_lease,
+                        similar_post_ids=similar_post_ids,
+                        similar_post_dependencies=similar_post_dependencies,
+                        require_post_record=require_post_record,
+                        preflight_check=preflight,
+                    )
                 ensure_analysis_dispatch_allowed(
                     self.db,
                     self.settings,
@@ -431,7 +708,12 @@ class ProviderRouter:
                     require_post_record=require_post_record,
                     preflight_check=preflight,
                 )
-            except (PrivacyRevokedMidRunError, StaleEvidenceMidRunError, StaleLeaseError):
+            except (
+                PrivacyRevokedMidRunError,
+                StaleEvidenceMidRunError,
+                DependencyPrivacyRevokedError,
+                StaleLeaseError,
+            ):
                 raise
             except AnalysisDispatchBlockedError as exc:
                 if exc.state != "provider_suspended" or not self.settings.ollama_fallback_enabled:

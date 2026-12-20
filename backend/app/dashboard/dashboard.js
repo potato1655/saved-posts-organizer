@@ -430,6 +430,7 @@
       ]);
 
       renderProviderObservability(summary.providers || {});
+      renderAdaptiveRouting(summary.adaptive_routing || null, summary.budget || {});
       renderActivityPosts($("recent-posts-list"), summary.recent_captured_posts || []);
       renderActivityJobs($("recent-jobs-list"), summary.recent_completed_jobs || []);
       renderActivityFailures($("recent-failures-list"), summary.recent_failures || []);
@@ -665,6 +666,116 @@
       }
 
       renderProviderEventsTable($("provider-events-table"), providers.recent_events || [], true);
+    }
+
+    function renderAdaptiveRouting(adaptive, budget) {
+      const pill = $("adaptive-routing-pill");
+      const grid = $("adaptive-routing-summary-grid");
+      const root = $("adaptive-catalog-table");
+      if (!pill || !grid || !root) return;
+      if (!adaptive) {
+        pill.className = "status-pill status-neutral";
+        pill.textContent = "Disabled (default)";
+        renderKvGrid(grid, []);
+        root.textContent = "";
+        return;
+      }
+
+      const enabled = Boolean(adaptive.enabled);
+      pill.className = enabled ? "status-pill status-ok" : "status-pill status-neutral";
+      pill.textContent = adaptive.mode_label || (enabled ? "Enabled" : "Disabled (default)");
+
+      const disclaimer = $("adaptive-routing-disclaimer");
+      if (disclaimer && adaptive.estimate_disclaimer) {
+        disclaimer.textContent = adaptive.estimate_disclaimer;
+      }
+
+      const curSel = adaptive.current_selection || {};
+      renderKvGrid(grid, [
+        ["Routing State", adaptive.mode_label || (enabled ? "Enabled" : "Disabled (default)")],
+        ["Selected Model", curSel.selected_model || "None eligible"],
+        ["Selection Reason", curSel.selection_reason || curSel.summary_reason || "—"],
+        ["Verified / Unverified", `${adaptive.verified_models_count ?? 0} / ${adaptive.unverified_models_count ?? 0}`],
+        ["Eligible Models", adaptive.eligible_models_count ?? 0],
+        ["Active Cooldowns", (adaptive.active_cooldowns || []).length],
+        ["Next Eligible Time", adaptive.next_eligible_at || "Now / unknown"],
+        ["Deferred Jobs", adaptive.deferred_jobs_count ?? 0],
+        ["Monthly Budget", `${budget.monthly_requests_used ?? 0} / ${budget.monthly_request_budget ?? 0} req`],
+      ]);
+
+      root.textContent = "";
+      const models = adaptive.models || [];
+      if (!models.length) {
+        root.appendChild(
+          Utils.createEl(doc, "div", { className: "empty-state-inline", text: "No Gemini models configured." })
+        );
+        return;
+      }
+      const table = Utils.createEl(doc, "table", { className: "data-table" });
+      table.appendChild(
+        Utils.createEl(doc, "thead", {
+          children: [
+            Utils.createEl(doc, "tr", {
+              children: [
+                Utils.createEl(doc, "th", { text: "Model / Pool" }),
+                Utils.createEl(doc, "th", { text: "Status" }),
+                Utils.createEl(doc, "th", { text: "Capabilities" }),
+                Utils.createEl(doc, "th", { text: "Configured Ceilings (RPM/TPM/RPD)" }),
+                Utils.createEl(doc, "th", { text: "Local Est. Usage" }),
+                Utils.createEl(doc, "th", { text: "Est. Available" }),
+                Utils.createEl(doc, "th", { text: "Eligibility / Cooldown" }),
+              ],
+            }),
+          ],
+        })
+      );
+      const tbody = Utils.createEl(doc, "tbody");
+      const fmtLim = (v) => (v === null || v === undefined ? "Unset" : String(v));
+      const fmtAvail = (v) => (v === null || v === undefined ? "—" : String(v));
+      models.forEach((m) => {
+        const caps = m.capabilities || {};
+        const capList = [];
+        if (caps.text) capList.push("Text");
+        if (caps.vision) capList.push("Vision");
+        if (caps.structured_json) capList.push("JSON");
+        const ceil = m.configured_ceilings || {};
+        const use = m.local_estimated_usage || {};
+        const av = m.estimated_available_capacity || {};
+        const statusParts = [];
+        statusParts.push(m.verified ? "Verified" : "Unverified");
+        if (m.is_paid_only) statusParts.push("Paid-only");
+        else if (m.free_tier_eligible) statusParts.push("Free-tier");
+        if (!m.enabled) statusParts.push("Disabled");
+        const reasonText = m.eligible
+          ? `Eligible (${m.selection_reason || "ready"})`
+          : m.rejection_reason || "Ineligible";
+        tbody.appendChild(
+          Utils.createEl(doc, "tr", {
+            children: [
+              Utils.createEl(doc, "td", {
+                children: [
+                  Utils.createEl(doc, "strong", { text: String(m.model_id || "") }),
+                  Utils.createEl(doc, "div", { className: "muted-meta", text: String(m.quota_pool_id || "") }),
+                ],
+              }),
+              Utils.createEl(doc, "td", { text: statusParts.join(" · ") }),
+              Utils.createEl(doc, "td", { text: capList.join(", ") || "—" }),
+              Utils.createEl(doc, "td", {
+                text: `${fmtLim(ceil.rpm_limit)} / ${fmtLim(ceil.tpm_limit)} / ${fmtLim(ceil.rpd_limit)}`,
+              }),
+              Utils.createEl(doc, "td", {
+                text: `${use.model_rpm ?? 0} / ${use.model_input_tpm ?? 0} / ${use.model_rpd ?? 0}`,
+              }),
+              Utils.createEl(doc, "td", {
+                text: `${fmtAvail(av.rpm)} / ${fmtAvail(av.input_tpm)} / ${fmtAvail(av.rpd)}`,
+              }),
+              Utils.createEl(doc, "td", { text: reasonText }),
+            ],
+          })
+        );
+      });
+      table.appendChild(tbody);
+      root.appendChild(table);
     }
 
     function renderActivityPosts(container, posts) {

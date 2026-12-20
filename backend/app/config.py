@@ -67,6 +67,9 @@ class Settings(BaseSettings):
     gemini_allow_unknown_quota_dispatch: bool = False
     gemini_unknown_quota_max_inflight: int = 1
     gemini_default_output_token_allowance: int = 256
+    gemini_adaptive_routing_enabled: bool = False
+    gemini_adaptive_max_model_attempts: int = 3
+    gemini_preferred_models: str = ""
     quota_reservation_ttl_seconds: float = 120.0
 
     @field_validator(
@@ -94,7 +97,12 @@ class Settings(BaseSettings):
             raise ValueError(f"Quota ceiling must be > 0, got {parsed}.")
         return parsed
 
-    @field_validator("gemini_allow_paid_models", "gemini_allow_unknown_quota_dispatch", mode="before")
+    @field_validator(
+        "gemini_allow_paid_models",
+        "gemini_allow_unknown_quota_dispatch",
+        "gemini_adaptive_routing_enabled",
+        mode="before",
+    )
     @classmethod
     def _strict_bool_flags(cls, value: object) -> bool:
         if isinstance(value, bool):
@@ -117,7 +125,7 @@ class Settings(BaseSettings):
             raise ValueError("gemini_project_scope cannot be empty.")
         return clean
 
-    @field_validator("gemini_unknown_quota_max_inflight", mode="before")
+    @field_validator("gemini_unknown_quota_max_inflight", "gemini_adaptive_max_model_attempts", mode="before")
     @classmethod
     def _validate_unknown_inflight(cls, value: object) -> int:
         if isinstance(value, bool) or isinstance(value, float):

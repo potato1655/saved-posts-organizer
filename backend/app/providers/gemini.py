@@ -56,13 +56,15 @@ class GeminiProvider(LLMProvider):
         expect_json: bool = False,
         temperature: float = 0.2,
         preflight_check: Callable[[], None] | None = None,
+        model_override: str | None = None,
     ) -> LLMResponse:
         if not self.api_key:
             raise ProviderUnavailableError("GEMINI_API_KEY is not configured")
 
+        target_model = (model_override or self.model or "").strip() or self.model
         endpoint = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent"
+            f"{target_model}:generateContent"
         )
         headers = {"x-goog-api-key": self.api_key}
         body: dict[str, Any] = {
@@ -100,14 +102,19 @@ class GeminiProvider(LLMProvider):
             text = "".join(p.get("text", "") for p in parts)
 
         usage = data.get("usageMetadata") or {}
-        tokens = int(usage.get("totalTokenCount") or 0)
+        prompt_tokens = int(usage["promptTokenCount"]) if usage.get("promptTokenCount") is not None else None
+        cand_tokens = int(usage["candidatesTokenCount"]) if usage.get("candidatesTokenCount") is not None else None
+        total_raw = usage.get("totalTokenCount")
+        tokens = int(total_raw) if total_raw is not None else ((prompt_tokens or 0) + (cand_tokens or 0))
         parsed = extract_json_from_text(text) if expect_json else None
 
         return LLMResponse(
             text=text,
             provider=self.name,
-            model=self.model,
+            model=target_model,
             tokens_used=tokens,
+            input_tokens=prompt_tokens,
+            output_tokens=cand_tokens,
             parsed_json=parsed,
             raw=data,
         )

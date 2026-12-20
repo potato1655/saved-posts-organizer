@@ -26,6 +26,8 @@ from app.auth import (
 from app.budget import get_budget_status, serialize_budget_status
 from app.containment import evaluate_analysis_dispatch
 from app.db import AnalysisOwnershipConflictError
+from app.providers.model_selector import ModelSelector
+from app.providers.quota_ledger import TransactionalQuotaLedger
 from app.queue import get_effective_processing_state
 from app.pipeline.media import (
     IMAGE_EXTENSIONS,
@@ -389,6 +391,18 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
         val is not None
         for val in (settings.gemini_rpm_limit, settings.gemini_tpm_limit, settings.gemini_rpd_limit)
     )
+    ledger = TransactionalQuotaLedger(db, settings)
+    selector = ModelSelector(db, settings, ledger)
+    adaptive_snapshot = selector.build_catalog_status_snapshot()
+    adaptive_snapshot["deferred_jobs_count"] = int(counts["jobs"].get("deferred", 0))
+    adaptive_snapshot["retry_wait_jobs_count"] = int(counts["jobs"].get("retry_wait", 0))
+    with db.connect() as conn:
+        next_job_row = conn.execute(
+            "SELECT MIN(next_run_at) AS next_at FROM analysis_jobs WHERE status IN ('queued', 'retry_wait')"
+        ).fetchone()
+    adaptive_snapshot["next_eligible_job_at"] = (
+        str(next_job_row["next_at"]) if next_job_row is not None and next_job_row["next_at"] else None
+    )
 
     return {
         "post_counts": counts["posts"],
@@ -396,6 +410,7 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
         "job_counts": counts["jobs"],
         "processing": processing,
         "budget": budget_payload,
+        "adaptive_routing": adaptive_snapshot,
         "system": {
             "health": "ok" if db.ping() else "degraded",
             "db_ok": db.ping(),
@@ -659,6 +674,19 @@ def dashboard_clear_provider_suspension(provider: str, request: Request) -> dict
         "cleared": cleared,
         "processing": get_effective_processing_state(db, settings),
     }
+
+
+@api_router.get("/catalog")
+def dashboard_model_catalog(request: Request) -> dict[str, Any]:
+    db = request.app.state.db
+    settings = request.app.state.settings
+    counts = db.get_dashboard_counts()["jobs"]
+    ledger = TransactionalQuotaLedger(db, settings)
+    selector = ModelSelector(db, settings, ledger)
+    snap = selector.build_catalog_status_snapshot()
+    snap["deferred_jobs_count"] = int(counts.get("deferred", 0))
+    snap["retry_wait_jobs_count"] = int(counts.get("retry_wait", 0))
+    return snap
 
 
 @api_router.get("/recovery/dry-run")
