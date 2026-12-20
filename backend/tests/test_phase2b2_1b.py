@@ -527,7 +527,7 @@ def test_legacy_migration6_and_migration7_upgrades_and_incomplete_reservation_bl
         assert conn.execute("PRAGMA quick_check").fetchall()[0][0] == "ok"
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         migs = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert migs == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert migs == [1, 2, 3, 4, 5, 6, 7, 8, 9]
         # Existing usage_ledger row preserved
         assert conn.execute("SELECT COUNT(*), COALESCE(SUM(tokens_used), 0) FROM usage_ledger").fetchone()[:] == (1, 321)
 

@@ -644,7 +644,7 @@ def test_migration_v6_idempotency_and_existing_data_preservation(tmp_path: Path)
         assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         migs = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert migs == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert migs == [1, 2, 3, 4, 5, 6, 7, 8, 9]
         assert db.get_post(p["id"])["caption"] == "Preserve me"
         assert db.get_monthly_usage(providers=("gemini",)) == {"requests": 1, "tokens": 321}
         assert len(db.list_model_catalog_entries("gemini")) >= 3

@@ -28,6 +28,7 @@ from app.providers.base import (
     BudgetExceededError,
     ProviderUnavailableError,
     RateLimitError,
+    normalize_usage_provenance,
     sanitize_error_message,
 )
 from app.providers.model_catalog import (
@@ -380,6 +381,7 @@ class TransactionalQuotaLedger:
             "actual_input_tokens": row["actual_input_tokens"],
             "actual_output_tokens": row["actual_output_tokens"],
             "actual_total_tokens": row["actual_total_tokens"],
+            "usage_provenance": row["usage_provenance"] if "usage_provenance" in keys else "unknown",
             "quota_day_key": row["quota_day_key"],
             "month_key": row["month_key"],
             "counted_against_quota": bool(row["counted_against_quota"]),
@@ -599,10 +601,13 @@ class TransactionalQuotaLedger:
         window_60s_start_iso: str,
         quota_day_key: str,
         month_key: str,
+        now_iso: str | None = None,
         exclude_reservation_id: str | None = None,
     ) -> dict[str, int]:
         excl_sql = " AND reservation_id != ? " if exclude_reservation_id else ""
         excl_arg: tuple[Any, ...] = (exclude_reservation_id,) if exclude_reservation_id else ()
+        live_undisp_sql = " AND NOT (state = 'reserved' AND expires_at <= ?) " if now_iso else ""
+        live_undisp_arg: tuple[Any, ...] = (now_iso,) if now_iso else ()
 
         # Rolling 60-second windows measure from actual dispatch time when dispatched,
         # else from reservation creation time while pending.
@@ -616,9 +621,10 @@ class TransactionalQuotaLedger:
               AND project_scope = ?
               AND counted_against_quota = 1
               AND COALESCE(dispatched_at, reserved_at) > ?
+              {live_undisp_sql}
               {excl_sql}
             """,
-            (provider, project_scope, window_60s_start_iso, *excl_arg),
+            (provider, project_scope, window_60s_start_iso, *live_undisp_arg, *excl_arg),
         ).fetchone()
         pool_min = conn.execute(
             f"""
@@ -629,9 +635,10 @@ class TransactionalQuotaLedger:
             WHERE quota_pool_id = ?
               AND counted_against_quota = 1
               AND COALESCE(dispatched_at, reserved_at) > ?
+              {live_undisp_sql}
               {excl_sql}
             """,
-            (quota_pool_id, window_60s_start_iso, *excl_arg),
+            (quota_pool_id, window_60s_start_iso, *live_undisp_arg, *excl_arg),
         ).fetchone()
         model_min = conn.execute(
             f"""
@@ -642,9 +649,10 @@ class TransactionalQuotaLedger:
             WHERE model_id = ?
               AND counted_against_quota = 1
               AND COALESCE(dispatched_at, reserved_at) > ?
+              {live_undisp_sql}
               {excl_sql}
             """,
-            (model_id, window_60s_start_iso, *excl_arg),
+            (model_id, window_60s_start_iso, *live_undisp_arg, *excl_arg),
         ).fetchone()
 
         proj_day = conn.execute(
@@ -655,9 +663,10 @@ class TransactionalQuotaLedger:
               AND project_scope = ?
               AND quota_day_key = ?
               AND counted_against_quota = 1
+              {live_undisp_sql}
               {excl_sql}
             """,
-            (provider, project_scope, quota_day_key, *excl_arg),
+            (provider, project_scope, quota_day_key, *live_undisp_arg, *excl_arg),
         ).fetchone()
         pool_day = conn.execute(
             f"""
@@ -666,9 +675,10 @@ class TransactionalQuotaLedger:
             WHERE quota_pool_id = ?
               AND quota_day_key = ?
               AND counted_against_quota = 1
+              {live_undisp_sql}
               {excl_sql}
             """,
-            (quota_pool_id, quota_day_key, *excl_arg),
+            (quota_pool_id, quota_day_key, *live_undisp_arg, *excl_arg),
         ).fetchone()
         model_day = conn.execute(
             f"""
@@ -677,9 +687,10 @@ class TransactionalQuotaLedger:
             WHERE model_id = ?
               AND quota_day_key = ?
               AND counted_against_quota = 1
+              {live_undisp_sql}
               {excl_sql}
             """,
-            (model_id, quota_day_key, *excl_arg),
+            (model_id, quota_day_key, *live_undisp_arg, *excl_arg),
         ).fetchone()
 
         inflight_row = conn.execute(
@@ -690,9 +701,10 @@ class TransactionalQuotaLedger:
               AND project_scope = ?
               AND counted_against_quota = 1
               AND state IN ('reserved', 'dispatched', 'unknown_outcome')
+              {live_undisp_sql}
               {excl_sql}
             """,
-            (provider, project_scope, *excl_arg),
+            (provider, project_scope, *live_undisp_arg, *excl_arg),
         ).fetchone()
 
         # Monthly cloud budget = settled usage_ledger (cloud) + uncommitted active/unknown/failed reservations
@@ -725,9 +737,10 @@ class TransactionalQuotaLedger:
               AND counted_against_quota = 1
               AND usage_ledger_recorded = 0
               AND state IN ('reserved', 'dispatched', 'unknown_outcome', 'failed')
+              {live_undisp_sql}
               {excl_sql}
             """,
-            (month_key, *excl_arg),
+            (month_key, *live_undisp_arg, *excl_arg),
         ).fetchone()
 
         return {
@@ -776,6 +789,7 @@ class TransactionalQuotaLedger:
                 window_60s_start_iso=window_60s_start_iso,
                 quota_day_key=quota_day_key,
                 month_key=month_key,
+                now_iso=now_iso,
             )
         return {
             **usage,
@@ -963,6 +977,7 @@ class TransactionalQuotaLedger:
             window_60s_start_iso=window_60s_start_iso,
             quota_day_key=quota_day_key,
             month_key=month_key,
+            now_iso=now_iso,
             exclude_reservation_id=exclude_reservation_id,
         )
 
@@ -2018,6 +2033,7 @@ class TransactionalQuotaLedger:
         duration_ms: int = 0,
         record_usage_ledger: bool = True,
         record_provider_event: bool = False,
+        usage_provenance: str | None = None,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """
@@ -2058,6 +2074,15 @@ class TransactionalQuotaLedger:
             else:
                 tot_tok = est_in
 
+            if usage_provenance is not None:
+                prov = normalize_usage_provenance(usage_provenance)
+            elif actual_total_tokens is not None and actual_input_tokens is not None and actual_output_tokens is not None:
+                prov = "provider_reported"
+            elif actual_total_tokens is not None or actual_input_tokens is not None or actual_output_tokens is not None:
+                prov = "partially_estimated"
+            else:
+                prov = "estimated"
+
             already_ledger = int(row["usage_ledger_recorded"] or 0) == 1
             should_write_ledger = bool(record_usage_ledger and not already_ledger)
             already_event = int(row["provider_event_recorded"] or 0) == 1
@@ -2070,6 +2095,7 @@ class TransactionalQuotaLedger:
                     actual_input_tokens = ?,
                     actual_output_tokens = ?,
                     actual_total_tokens = ?,
+                    usage_provenance = ?,
                     counted_against_quota = 1,
                     usage_ledger_recorded = CASE WHEN ? = 1 THEN 1 ELSE usage_ledger_recorded END,
                     provider_event_recorded = CASE WHEN ? = 1 THEN 1 ELSE provider_event_recorded END,
@@ -2082,6 +2108,7 @@ class TransactionalQuotaLedger:
                     in_tok,
                     out_tok,
                     tot_tok,
+                    prov,
                     1 if should_write_ledger else 0,
                     1 if should_write_event else 0,
                     now_iso,
@@ -2096,8 +2123,8 @@ class TransactionalQuotaLedger:
                 conn.execute(
                     """
                     INSERT INTO usage_ledger (
-                        month_key, day_key, provider, model, requests_count, tokens_used, action_type, post_id, created_at
-                    ) VALUES (?, ?, ?, ?, 1, ?, 'llm_call', ?, ?)
+                        month_key, day_key, provider, model, requests_count, tokens_used, action_type, post_id, usage_provenance, created_at
+                    ) VALUES (?, ?, ?, ?, 1, ?, 'llm_call', ?, ?, ?)
                     """,
                     (
                         ledger_month,
@@ -2106,6 +2133,7 @@ class TransactionalQuotaLedger:
                         row["model_id"],
                         tot_tok,
                         row["post_id"],
+                        prov,
                         now_iso,
                     ),
                 )
@@ -2117,8 +2145,8 @@ class TransactionalQuotaLedger:
                         post_id, operation, provider, model_id, outcome,
                         duration_ms, actual_tokens, estimated_input_tokens,
                         error_category, http_status, retry_after_seconds,
-                        used_fallback, sanitized_error, created_at
-                    ) VALUES (?, ?, ?, ?, 'success', ?, ?, ?, NULL, 200, NULL, 0, NULL, ?)
+                        used_fallback, sanitized_error, usage_provenance, created_at
+                    ) VALUES (?, ?, ?, ?, 'success', ?, ?, ?, NULL, 200, NULL, 0, NULL, ?, ?)
                     """,
                     (
                         row["post_id"],
@@ -2128,6 +2156,7 @@ class TransactionalQuotaLedger:
                         max(0, int(duration_ms)),
                         tot_tok,
                         est_in,
+                        prov,
                         now_iso,
                     ),
                 )

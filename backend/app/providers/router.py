@@ -129,7 +129,13 @@ class ProviderRouter:
 
             resp = provider_obj.generate(prompt, **gen_kwargs)
             elapsed_ms = int((time.monotonic() - started) * 1000)
-            self.db.record_usage(resp.provider, resp.model, tokens_used=resp.tokens_used, post_id=post_id)
+            self.db.record_usage(
+                resp.provider,
+                resp.model,
+                tokens_used=resp.tokens_used,
+                post_id=post_id,
+                usage_provenance=getattr(resp, "usage_provenance", "unknown"),
+            )
             self.db.record_provider_event(
                 post_id=post_id,
                 operation=operation,
@@ -140,6 +146,7 @@ class ProviderRouter:
                 actual_tokens=resp.tokens_used,
                 estimated_input_tokens=estimated_tokens,
                 used_fallback=used_fallback,
+                usage_provenance=getattr(resp, "usage_provenance", "unknown"),
             )
             if provider_name == "gemini" and (
                 post_id
@@ -244,31 +251,60 @@ class ProviderRouter:
             raise
 
     @staticmethod
-    def _classify_adaptive_quota_scope(exc: Exception, category: str) -> str:
+    def _classify_adaptive_quota_scope(
+        exc: Exception,
+        category: str,
+        *,
+        pool_model_count: int = 1,
+    ) -> str:
         """
-        Determines whether a provider failure affects only an isolated model, the whole
-        provider, or is unknown. Must emit `'model_isolated'` (matching `quota_ledger.py`)
-        ONLY when independent per-model isolation is explicitly established; unknown, mixed,
-        shared, or project-wide failures fail closed to provider-wide cooldown.
+        Order-independent quota violation aggregator.
+        Returns `'model_isolated'` ONLY when every structured violation explicitly indicates
+        isolated per-model scope AND the failing model does not share its configured quota pool.
+        Mixed, project-wide, shared, unknown, or ambiguous violations fail closed to `'provider'` / `'unknown'` / `'pool'`.
         """
         if category in ("auth_error", "billing_or_permission", "service_overload", "timeout_or_network"):
             return "provider"
         if category == "model_invalid":
             return "model_isolated"
-        metric = str(getattr(exc, "quota_metric", "") or "")
-        metric_low = metric.lower()
-        if (
-            "perproject" in metric_low
-            or "per_project" in metric_low
-            or "perpool" in metric_low
-            or "per_pool" in metric_low
-            or "shared" in metric_low
-        ):
-            return "provider"
-        if "permodel" in metric_low or "per_model" in metric_low:
-            return "model_isolated"
         if category in ("daily_quota_exhausted", "rate_limit", "quota_exhausted"):
-            return "unknown"
+            raw_metrics = getattr(exc, "quota_metrics", None)
+            metrics: list[str] = []
+            if raw_metrics:
+                metrics = [str(m).strip() for m in raw_metrics if str(m or "").strip()]
+            elif getattr(exc, "quota_metric", None):
+                m_single = str(getattr(exc, "quota_metric")).strip()
+                if m_single:
+                    metrics = [m_single]
+
+            if not metrics:
+                return "unknown"
+
+            has_provider_scope = False
+            has_unknown_metric = False
+            for m in metrics:
+                ml = m.lower()
+                if (
+                    "perproject" in ml
+                    or "per_project" in ml
+                    or "perpool" in ml
+                    or "per_pool" in ml
+                    or "shared" in ml
+                ):
+                    has_provider_scope = True
+                elif "permodel" in ml or "per_model" in ml:
+                    continue
+                else:
+                    has_unknown_metric = True
+
+            if has_provider_scope:
+                return "provider"
+            if has_unknown_metric:
+                return "unknown"
+            # All violations explicitly indicated PerModel; only isolated if pool is not shared
+            if int(pool_model_count) > 1:
+                return "pool"
+            return "model_isolated"
         return "provider"
 
     def _generate_gemini_adaptive(
@@ -452,7 +488,16 @@ class ProviderRouter:
                     raise
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 category, http_status, retry_after = classify_provider_exception(exc)
-                q_scope = self._classify_adaptive_quota_scope(exc, category)
+                pool_model_count = sum(
+                    1
+                    for cand in sel.all_candidates
+                    if cand.entry.quota_pool_id == pool_id and cand.entry.enabled and cand.entry.verified
+                )
+                q_scope = self._classify_adaptive_quota_scope(
+                    exc,
+                    category,
+                    pool_model_count=max(1, pool_model_count),
+                )
                 safe_err = self._safe_error(exc)
                 self.quota_ledger.fail_reservation(
                     res["reservation_id"],
@@ -463,13 +508,28 @@ class ProviderRouter:
                     duration_ms=elapsed_ms,
                     record_provider_event=True,
                     quota_scope=q_scope,
-                    quota_metric=getattr(exc, "quota_metric", None),
+                    quota_metric=(
+                        ",".join(getattr(exc, "quota_metrics", ()) or ())
+                        or getattr(exc, "quota_metric", None)
+                    ),
                     secrets_to_redact=[self.settings.gemini_api_key, self.settings.api_token],
                 )
                 last_exc = exc
                 if q_scope == "model_isolated":
                     attempted_models.append(model_id)
                     continue
+                if q_scope == "pool":
+                    exhausted_pools.add(pool_id)
+                    attempted_models.append(model_id)
+                    # Only try another candidate if an independent pool exists; otherwise stop immediately
+                    has_independent = any(
+                        c.eligible
+                        and c.entry.model_id not in attempted_models
+                        and c.entry.quota_pool_id not in exhausted_pools
+                        for c in sel.ranked_candidates
+                    )
+                    if has_independent:
+                        continue
                 raise
 
             # Phase B: Settlement (runs OUTSIDE execution try/except so post-response errors never call fail_reservation)
@@ -489,6 +549,7 @@ class ProviderRouter:
                 duration_ms=elapsed_ms,
                 record_usage_ledger=True,
                 record_provider_event=True,
+                usage_provenance=getattr(resp, "usage_provenance", None),
             )
 
             # Phase C: Post-response validation (actual usage stays settled once; typed exception propagates cleanly)

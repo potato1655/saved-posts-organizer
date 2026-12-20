@@ -890,6 +890,28 @@ class Database:
             ("phase2b2_reservation_context_and_legacy_fixes", now),
         )
 
+        # Migration 9: Phase 2B.2.2B usage provenance persistence across reservations,
+        # usage_ledger, and provider_call_events. Historical records default honestly to 'unknown'.
+        self._ensure_table_columns(
+            conn,
+            "quota_reservations",
+            [("usage_provenance", "TEXT NOT NULL DEFAULT 'unknown'")],
+        )
+        self._ensure_table_columns(
+            conn,
+            "usage_ledger",
+            [("usage_provenance", "TEXT NOT NULL DEFAULT 'unknown'")],
+        )
+        self._ensure_table_columns(
+            conn,
+            "provider_call_events",
+            [("usage_provenance", "TEXT NOT NULL DEFAULT 'unknown'")],
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (9, ?, ?)",
+            ("phase2b2_usage_provenance", now),
+        )
+
     def ping(self) -> bool:
         try:
             with self.connect() as conn:
@@ -3204,18 +3226,22 @@ class Database:
         requests_count: int = 1,
         action_type: str = "llm_call",
         post_id: str | None = None,
+        usage_provenance: str = "unknown",
     ) -> None:
+        from app.providers.base import normalize_usage_provenance
+
         now_dt = datetime.now(timezone.utc)
         month_key = now_dt.strftime("%Y-%m")
         day_key = now_dt.strftime("%Y-%m-%d")
+        prov = normalize_usage_provenance(usage_provenance)
         with self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO usage_ledger (
-                    month_key, day_key, provider, model, requests_count, tokens_used, action_type, post_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    month_key, day_key, provider, model, requests_count, tokens_used, action_type, post_id, usage_provenance, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (month_key, day_key, provider, model, requests_count, tokens_used, action_type, post_id, now_dt.isoformat()),
+                (month_key, day_key, provider, model, requests_count, tokens_used, action_type, post_id, prov, now_dt.isoformat()),
             )
 
     def get_monthly_usage(
@@ -3281,9 +3307,15 @@ class Database:
             "total": {"requests": total_reqs, "tokens": total_toks},
         }
 
-    def get_unrecorded_cloud_reservation_usage(self, month_key: str | None = None) -> dict[str, int]:
+    def get_unrecorded_cloud_reservation_usage(
+        self,
+        month_key: str | None = None,
+        *,
+        now_iso: str | None = None,
+    ) -> dict[str, int]:
         if month_key is None:
             month_key = datetime.now(timezone.utc).strftime("%Y-%m")
+        eff_now = now_iso or utc_now_iso()
         with self.connect() as conn:
             row = conn.execute(
                 """
@@ -3304,8 +3336,9 @@ class Database:
                   AND counted_against_quota = 1
                   AND usage_ledger_recorded = 0
                   AND state IN ('reserved', 'dispatched', 'unknown_outcome', 'failed')
+                  AND NOT (state = 'reserved' AND expires_at <= ?)
                 """,
-                (month_key,),
+                (month_key, eff_now),
             ).fetchone()
             return {"requests": int(row["reqs"] or 0), "tokens": int(row["toks"] or 0)}
 
@@ -3340,9 +3373,13 @@ class Database:
         retry_after_seconds: float | None = None,
         used_fallback: bool = False,
         sanitized_error: str | None = None,
+        usage_provenance: str = "unknown",
     ) -> int:
+        from app.providers.base import normalize_usage_provenance
+
         now = utc_now_iso()
         clean_err = (sanitized_error or "")[:300] or None
+        prov = normalize_usage_provenance(usage_provenance)
         with self.connect() as conn:
             cur = conn.execute(
                 """
@@ -3350,8 +3387,8 @@ class Database:
                     post_id, operation, provider, model_id, outcome,
                     duration_ms, actual_tokens, estimated_input_tokens,
                     error_category, http_status, retry_after_seconds,
-                    used_fallback, sanitized_error, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    used_fallback, sanitized_error, usage_provenance, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     post_id,
@@ -3367,6 +3404,7 @@ class Database:
                     retry_after_seconds,
                     1 if used_fallback else 0,
                     clean_err,
+                    prov,
                     now,
                 ),
             )
@@ -3465,7 +3503,11 @@ class Database:
                     SUM(CASE WHEN outcome = 'deferred' THEN 1 ELSE 0 END) AS deferred_calls,
                     SUM(CASE WHEN used_fallback = 1 THEN 1 ELSE 0 END) AS fallback_calls,
                     COALESCE(SUM(actual_tokens), 0) AS actual_tokens,
-                    COALESCE(SUM(estimated_input_tokens), 0) AS estimated_input_tokens
+                    COALESCE(SUM(estimated_input_tokens), 0) AS estimated_input_tokens,
+                    SUM(CASE WHEN COALESCE(usage_provenance, 'unknown') = 'provider_reported' THEN 1 ELSE 0 END) AS provider_reported_calls,
+                    SUM(CASE WHEN COALESCE(usage_provenance, 'unknown') = 'partially_estimated' THEN 1 ELSE 0 END) AS partially_estimated_calls,
+                    SUM(CASE WHEN COALESCE(usage_provenance, 'unknown') = 'estimated' THEN 1 ELSE 0 END) AS estimated_calls,
+                    SUM(CASE WHEN COALESCE(usage_provenance, 'unknown') = 'unknown' THEN 1 ELSE 0 END) AS unknown_provenance_calls
                 FROM provider_call_events
                 GROUP BY provider, model_id
                 ORDER BY total_calls DESC, provider ASC, model_id ASC
@@ -3497,7 +3539,8 @@ class Database:
                 """
                 SELECT id, post_id, operation, provider, model_id, outcome, duration_ms,
                        actual_tokens, estimated_input_tokens, error_category, http_status,
-                       retry_after_seconds, used_fallback, sanitized_error, created_at
+                       retry_after_seconds, used_fallback, sanitized_error,
+                       COALESCE(usage_provenance, 'unknown') AS usage_provenance, created_at
                 FROM provider_call_events
                 ORDER BY id DESC
                 LIMIT ?
@@ -3576,6 +3619,10 @@ class Database:
                 "fallback_calls": int(r["fallback_calls"] or 0),
                 "actual_tokens": int(r["actual_tokens"] or 0),
                 "estimated_input_tokens": int(r["estimated_input_tokens"] or 0),
+                "provider_reported_calls": int(r["provider_reported_calls"] or 0),
+                "partially_estimated_calls": int(r["partially_estimated_calls"] or 0),
+                "estimated_calls": int(r["estimated_calls"] or 0),
+                "unknown_provenance_calls": int(r["unknown_provenance_calls"] or 0),
             }
             for r in per_model_rows
         ]

@@ -111,20 +111,28 @@ class GeminiProvider(LLMProvider):
         est_out = estimate_input_tokens(text) if text else 0
         if total_raw is not None and int(total_raw) > 0:
             tokens = int(total_raw)
-            usage_estimated = (prompt_tokens is None or cand_tokens is None)
+            has_both = prompt_tokens is not None and cand_tokens is not None
+            usage_estimated = not has_both
+            usage_provenance = "provider_reported" if has_both else "partially_estimated"
             if prompt_tokens is None and cand_tokens is not None:
                 prompt_tokens = max(0, tokens - cand_tokens)
             elif cand_tokens is None and prompt_tokens is not None:
                 cand_tokens = max(0, tokens - prompt_tokens)
+            elif prompt_tokens is None and cand_tokens is None:
+                prompt_tokens = est_in
+                cand_tokens = max(0, tokens - est_in)
         elif prompt_tokens is not None and cand_tokens is not None and (prompt_tokens + cand_tokens) > 0:
             tokens = prompt_tokens + cand_tokens
             usage_estimated = False
+            usage_provenance = "provider_reported"
         else:
             # Missing/incomplete usageMetadata must NEVER silently become 0 tokens.
+            has_any_field = prompt_tokens is not None or cand_tokens is not None
             prompt_tokens = prompt_tokens if prompt_tokens is not None else est_in
             cand_tokens = cand_tokens if cand_tokens is not None else est_out
             tokens = max(1, prompt_tokens + cand_tokens)
             usage_estimated = True
+            usage_provenance = "partially_estimated" if has_any_field else "estimated"
 
         parsed = extract_json_from_text(text) if expect_json else None
 
@@ -136,6 +144,7 @@ class GeminiProvider(LLMProvider):
             input_tokens=prompt_tokens,
             output_tokens=cand_tokens,
             usage_is_estimated=usage_estimated,
+            usage_provenance=usage_provenance,
             parsed_json=parsed,
             raw=data,
         )
@@ -241,12 +250,14 @@ class GeminiProvider(LLMProvider):
             else:
                 cat = "rate_limit"
                 eff_retry = retry_after if retry_after is not None else 30.0
+            all_metrics = tuple(dict.fromkeys([*quota_ids, *quota_metrics]))
             raise RateLimitError(
                 f"Gemini quota/rate limit ({resp.status_code}, {cat}): {summary_msg[:260]}",
                 retry_after=eff_retry,
                 status_code=resp.status_code,
                 error_category=cat,
-                quota_metric=(quota_ids[0] if quota_ids else (quota_metrics[0] if quota_metrics else None)),
+                quota_metric=(all_metrics[0] if all_metrics else None),
+                quota_metrics=all_metrics or None,
             )
 
         if resp.status_code == 403 or rpc_status == "PERMISSION_DENIED":

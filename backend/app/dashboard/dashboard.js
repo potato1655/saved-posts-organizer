@@ -655,6 +655,14 @@
                   }),
                   Utils.createEl(doc, "td", {
                     text: `${m.actual_tokens ?? 0} / ${m.estimated_input_tokens ?? 0}`,
+                    children: [
+                      (m.estimated_calls || m.partially_estimated_calls || m.unknown_provenance_calls)
+                        ? Utils.createEl(doc, "div", {
+                            className: "muted-meta",
+                            text: `rep:${m.provider_reported_calls ?? 0} part:${m.partially_estimated_calls ?? 0} est:${m.estimated_calls ?? 0} unk:${m.unknown_provenance_calls ?? 0}`,
+                          })
+                        : null,
+                    ],
                   }),
                 ],
               })

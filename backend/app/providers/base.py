@@ -24,6 +24,14 @@ def sanitize_error_message(message: str, secrets: Iterable[str] = ()) -> str:
     return cleaned
 
 
+VALID_USAGE_PROVENANCE = frozenset({"provider_reported", "partially_estimated", "estimated", "unknown"})
+
+
+def normalize_usage_provenance(value: str | None) -> str:
+    clean = str(value or "").strip().lower()
+    return clean if clean in VALID_USAGE_PROVENANCE else "unknown"
+
+
 class ProviderError(Exception):
     """Base error for LLM/vision providers."""
 
@@ -36,6 +44,7 @@ class ProviderError(Exception):
         retry_after: float | None = None,
         requires_manual_action: bool = False,
         quota_metric: str | None = None,
+        quota_metrics: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -43,6 +52,7 @@ class ProviderError(Exception):
         self.retry_after = retry_after
         self.requires_manual_action = requires_manual_action
         self.quota_metric = quota_metric
+        self.quota_metrics = tuple(quota_metrics) if quota_metrics else ((quota_metric,) if quota_metric else ())
 
 
 class RateLimitError(ProviderError):
@@ -57,6 +67,7 @@ class RateLimitError(ProviderError):
         error_category: str | None = "rate_limit",
         requires_manual_action: bool = False,
         quota_metric: str | None = None,
+        quota_metrics: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__(
             message,
@@ -65,6 +76,7 @@ class RateLimitError(ProviderError):
             retry_after=retry_after,
             requires_manual_action=requires_manual_action,
             quota_metric=quota_metric,
+            quota_metrics=quota_metrics,
         )
 
 
@@ -219,6 +231,7 @@ class LLMResponse:
     input_tokens: int | None = None
     output_tokens: int | None = None
     usage_is_estimated: bool = False
+    usage_provenance: str = "unknown"
     parsed_json: dict[str, Any] | list[Any] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
