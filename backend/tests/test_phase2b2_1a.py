@@ -422,7 +422,7 @@ def test_failed_request_accounting_output_allowance_and_strict_state_machine(tmp
     db.init_schema()
     _seed_verified_model(db, "gemini-2.5-flash")
 
-    clock_state = {"now": datetime(2026, 12, 20, 16, 0, 0, tzinfo=timezone.utc)}
+    clock_state = {"now": datetime.now(timezone.utc)}
     settings = Settings(
         db_path=str(db_file),
         gemini_rpd_limit=10,
