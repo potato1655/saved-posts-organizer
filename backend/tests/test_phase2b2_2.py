@@ -243,7 +243,7 @@ def test_failure_classification_model_fallback_vs_provider_stop_and_queue_deferr
     _seed_model(db, "gemini-2.5-flash-lite", quota_pool_id="gemini:pool_1", priority_tier=10)
     _seed_model(db, "gemini-2.5-flash", quota_pool_id="gemini:pool_2", priority_tier=20)
 
-    clock_state = {"now": datetime(2026, 12, 20, 16, 0, 0, tzinfo=timezone.utc)}
+    clock_state = {"now": datetime.now(timezone.utc)}
     settings = Settings(
         db_path=str(db_file),
         gemini_api_key="test-key",

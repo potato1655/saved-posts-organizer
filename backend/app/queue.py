@@ -19,6 +19,11 @@ from app.containment import (
 )
 from app.db import Database, JobLeaseContext, StaleLeaseError
 from app.logging_setup import get_stage_logger
+from app.privacy import (
+    DependencyPrivacyRevokedError,
+    PrivacyRevokedMidRunError,
+    StaleEvidenceMidRunError,
+)
 from app.pipeline.runner import run_post_analysis, start_lease_heartbeat
 from app.providers.base import (
     BudgetExceededError,
@@ -68,6 +73,12 @@ def process_one_job(
         return False
 
     primary_provider, primary_model = effective_primary_provider(settings)
+    # Prevent repeated 5-second claims when adaptive routing is enabled and zero verified eligible models exist
+    if settings.gemini_adaptive_routing_enabled and primary_provider == "gemini":
+        sel_check = router.model_selector.select_candidates(operation="llm_call", read_only=True)
+        if sel_check.selected is None and sel_check.error_category == "no_eligible_model" and sel_check.requires_manual_action:
+            return False
+
     owner = worker_id or f"worker-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     job = db.fetch_due_job(worker_id=owner, lease_seconds=lease_seconds)
     if not job:
@@ -117,6 +128,26 @@ def process_one_job(
             extra={"job_id": job_id, "worker_id": owner, "error": str(exc)},
         )
         return False
+    except (PrivacyRevokedMidRunError, StaleEvidenceMidRunError, DependencyPrivacyRevokedError) as exc:
+        safe_error = sanitize_error_message(
+            f"{type(exc).__name__}: {exc}",
+            [settings.gemini_api_key, settings.api_token],
+        )
+        _handle_failure(
+            db,
+            settings,
+            post_id,
+            job_id,
+            attempts,
+            max_attempts,
+            60.0,
+            safe_error,
+            log,
+            is_quota_deferral=True,
+            error_category=getattr(exc, "error_category", None) or "privacy_revoked",
+            lease=lease,
+        )
+        return True
     except AnalysisDispatchBlockedError as exc:
         retry_after = exc.retry_after if exc.retry_after is not None else 60.0
         safe_error = sanitize_error_message(f"{type(exc).__name__}: {exc}", [settings.gemini_api_key, settings.api_token])
@@ -153,12 +184,14 @@ def process_one_job(
             delay = float(retry_after)
         elif category == "budget_exceeded":
             delay = max(300.0, compute_backoff_seconds(attempts, settings.queue_base_backoff_seconds))
-        elif category in ("auth_error", "billing_or_permission", "model_invalid"):
+        elif category in ("auth_error", "billing_or_permission", "model_invalid", "no_eligible_model"):
             delay = 3600.0
         else:
             delay = compute_backoff_seconds(attempts, settings.queue_base_backoff_seconds, retry_after=retry_after)
 
         suspends = bool(failure["suspends_provider"])
+        if category == "no_eligible_model":
+            suspends = True
         if primary_provider == "mock" and category not in (
             "daily_quota_exhausted",
             "quota_exhausted",

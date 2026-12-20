@@ -254,6 +254,7 @@ class ModelSelector:
         exclude_pool_ids: Sequence[str] = (),
         project_scope: str | None = None,
         now_utc: datetime | None = None,
+        read_only: bool = False,
     ) -> ModelSelectionResult:
         now_dt = self.ledger.now_utc(now_utc)
         now_iso = now_dt.isoformat()
@@ -278,8 +279,8 @@ class ModelSelector:
             db_entries=self.db.list_model_catalog_entries(),
         )
         pool_map = {p["quota_pool_id"]: p for p in self.db.list_quota_pools()}
-        cooldowns = self.ledger.list_active_cooldowns(now_utc=now_dt)
-        suspensions = self.db.list_active_provider_suspensions(now_iso=now_iso)
+        cooldowns = self.ledger.list_active_cooldowns(now_utc=now_dt, read_only=read_only)
+        suspensions = self.db.list_active_provider_suspensions(now_iso=now_iso, read_only=read_only)
         _day_key, _day_start, next_reset_utc = compute_quota_day_window(
             now_dt, self.settings.gemini_quota_reset_timezone
         )
@@ -297,6 +298,7 @@ class ModelSelector:
                 quota_pool_id=entry.quota_pool_id,
                 project_scope=eff_proj,
                 now_utc=now_dt,
+                read_only=read_only,
             )
             eff_out_lim = min(eff_out, int(entry.output_token_limit)) if entry.output_token_limit is not None else eff_out
             avail_rpm = _remaining_or_none(ceilings["model_rpm"], usage["model_rpm"])
@@ -528,8 +530,8 @@ class ModelSelector:
     ) -> dict[str, Any]:
         """Read-only dashboard snapshot distinguishing configured limits, local estimates, and cooldowns."""
         now_dt = self.ledger.now_utc(now_utc)
-        res = self.select_candidates(operation="llm_call", now_utc=now_dt)
-        cooldowns = self.ledger.list_active_cooldowns(now_utc=now_dt)
+        res = self.select_candidates(operation="llm_call", now_utc=now_dt, read_only=True)
+        cooldowns = self.ledger.list_active_cooldowns(now_utc=now_dt, read_only=True)
         next_eligible = res.next_eligible_at
         if next_eligible is None and cooldowns:
             timed = [c for c in cooldowns if c.get("cooldown_until") and not c.get("requires_manual_action")]

@@ -14,6 +14,7 @@ from app.providers.base import (
     ProviderError,
     ProviderUnavailableError,
     RateLimitError,
+    estimate_input_tokens,
     extract_json_from_text,
     sanitize_error_message,
 )
@@ -101,11 +102,30 @@ class GeminiProvider(LLMProvider):
             parts = candidates[0].get("content", {}).get("parts", [])
             text = "".join(p.get("text", "") for p in parts)
 
-        usage = data.get("usageMetadata") or {}
+        usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
         prompt_tokens = int(usage["promptTokenCount"]) if usage.get("promptTokenCount") is not None else None
         cand_tokens = int(usage["candidatesTokenCount"]) if usage.get("candidatesTokenCount") is not None else None
         total_raw = usage.get("totalTokenCount")
-        tokens = int(total_raw) if total_raw is not None else ((prompt_tokens or 0) + (cand_tokens or 0))
+
+        est_in = estimate_input_tokens(prompt, system_prompt, image_paths)
+        est_out = estimate_input_tokens(text) if text else 0
+        if total_raw is not None and int(total_raw) > 0:
+            tokens = int(total_raw)
+            usage_estimated = (prompt_tokens is None or cand_tokens is None)
+            if prompt_tokens is None and cand_tokens is not None:
+                prompt_tokens = max(0, tokens - cand_tokens)
+            elif cand_tokens is None and prompt_tokens is not None:
+                cand_tokens = max(0, tokens - prompt_tokens)
+        elif prompt_tokens is not None and cand_tokens is not None and (prompt_tokens + cand_tokens) > 0:
+            tokens = prompt_tokens + cand_tokens
+            usage_estimated = False
+        else:
+            # Missing/incomplete usageMetadata must NEVER silently become 0 tokens.
+            prompt_tokens = prompt_tokens if prompt_tokens is not None else est_in
+            cand_tokens = cand_tokens if cand_tokens is not None else est_out
+            tokens = max(1, prompt_tokens + cand_tokens)
+            usage_estimated = True
+
         parsed = extract_json_from_text(text) if expect_json else None
 
         return LLMResponse(
@@ -115,6 +135,7 @@ class GeminiProvider(LLMProvider):
             tokens_used=tokens,
             input_tokens=prompt_tokens,
             output_tokens=cand_tokens,
+            usage_is_estimated=usage_estimated,
             parsed_json=parsed,
             raw=data,
         )

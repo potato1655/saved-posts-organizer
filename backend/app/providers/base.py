@@ -218,6 +218,7 @@ class LLMResponse:
     tokens_used: int = 0
     input_tokens: int | None = None
     output_tokens: int | None = None
+    usage_is_estimated: bool = False
     parsed_json: dict[str, Any] | list[Any] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 

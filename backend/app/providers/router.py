@@ -246,20 +246,27 @@ class ProviderRouter:
     @staticmethod
     def _classify_adaptive_quota_scope(exc: Exception, category: str) -> str:
         """
-        Determines whether a provider failure affects only a single model, a pool, the whole
-        provider, or is unknown (unknown fails closed to provider-wide cooldown to prevent
-        blindly cycling through models).
+        Determines whether a provider failure affects only an isolated model, the whole
+        provider, or is unknown. Must emit `'model_isolated'` (matching `quota_ledger.py`)
+        ONLY when independent per-model isolation is explicitly established; unknown, mixed,
+        shared, or project-wide failures fail closed to provider-wide cooldown.
         """
         if category in ("auth_error", "billing_or_permission", "service_overload", "timeout_or_network"):
             return "provider"
         if category == "model_invalid":
-            return "model"
+            return "model_isolated"
         metric = str(getattr(exc, "quota_metric", "") or "")
         metric_low = metric.lower()
-        if "perproject" in metric_low or "per_project" in metric_low:
+        if (
+            "perproject" in metric_low
+            or "per_project" in metric_low
+            or "perpool" in metric_low
+            or "per_pool" in metric_low
+            or "shared" in metric_low
+        ):
             return "provider"
         if "permodel" in metric_low or "per_model" in metric_low:
-            return "model"
+            return "model_isolated"
         if category in ("daily_quota_exhausted", "rate_limit", "quota_exhausted"):
             return "unknown"
         return "provider"
@@ -379,8 +386,43 @@ class ProviderRouter:
                 attempted_models.append(model_id)
                 continue
 
-            try:
+            dispatched_state = {"done": False}
+            started = time.monotonic()
+
+            def _final_dispatch_gate() -> None:
+                nonlocal res, started
+                if dispatched_state["done"]:
+                    return
+                if preflight_check is not None:
+                    preflight_check()
                 res = self.quota_ledger.mark_dispatched(res["reservation_id"])
+                dispatched_state["done"] = True
+                started = time.monotonic()
+
+            # Phase A: Execution (local preparation runs BEFORE `_final_dispatch_gate` / HTTP send)
+            try:
+                gen_kwargs: dict[str, Any] = {
+                    "system_prompt": system_prompt,
+                    "image_paths": image_paths,
+                    "expect_json": expect_json,
+                    "temperature": temperature,
+                }
+                supports_preflight = False
+                try:
+                    sig = inspect.signature(self.gemini.generate)
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                    if "model_override" in sig.parameters or has_var_kw:
+                        gen_kwargs["model_override"] = model_id
+                    if "preflight_check" in sig.parameters or has_var_kw:
+                        gen_kwargs["preflight_check"] = _final_dispatch_gate
+                        supports_preflight = True
+                except (TypeError, ValueError):
+                    supports_preflight = False
+
+                if not supports_preflight:
+                    _final_dispatch_gate()
+
+                resp = self.gemini.generate(prompt, **gen_kwargs)
             except (
                 PrivacyRevokedMidRunError,
                 StaleEvidenceMidRunError,
@@ -389,8 +431,12 @@ class ProviderRouter:
                 AnalysisDispatchBlockedError,
                 BudgetExceededError,
             ):
+                if not dispatched_state["done"]:
+                    self.quota_ledger.cancel_reservation(res["reservation_id"], reason="blocked_before_send")
                 raise
             except QuotaRejectedError as qerr:
+                if not dispatched_state["done"]:
+                    self.quota_ledger.cancel_reservation(res["reservation_id"], reason=qerr.reason or "blocked_at_dispatch")
                 last_exc = qerr
                 if qerr.reason in ("cooldown_provider", "cooldown_project") or qerr.requires_manual_action:
                     raise
@@ -398,57 +444,12 @@ class ProviderRouter:
                     exhausted_pools.add(pool_id)
                 attempted_models.append(model_id)
                 continue
-
-            started = time.monotonic()
-            try:
-                gen_kwargs: dict[str, Any] = {
-                    "system_prompt": system_prompt,
-                    "image_paths": image_paths,
-                    "expect_json": expect_json,
-                    "temperature": temperature,
-                }
-                try:
-                    sig = inspect.signature(self.gemini.generate)
-                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                    if "model_override" in sig.parameters or has_var_kw:
-                        gen_kwargs["model_override"] = model_id
-                    if preflight_check is not None and ("preflight_check" in sig.parameters or has_var_kw):
-                        gen_kwargs["preflight_check"] = preflight_check
-                except (TypeError, ValueError):
-                    pass
-
-                resp = self.gemini.generate(prompt, **gen_kwargs)
-                elapsed_ms = int((time.monotonic() - started) * 1000)
-                self.quota_ledger.settle_reservation(
-                    res["reservation_id"],
-                    actual_input_tokens=resp.input_tokens,
-                    actual_output_tokens=resp.output_tokens,
-                    actual_total_tokens=resp.tokens_used,
-                    duration_ms=elapsed_ms,
-                    record_usage_ledger=True,
-                    record_provider_event=True,
-                )
-                if (
-                    post_id
-                    or similar_post_ids
-                    or similar_post_dependencies
-                    or job_lease is not None
-                    or expected_evidence_revision is not None
-                ):
-                    ensure_outbound_dispatch_authorized(
-                        self.db,
-                        self.settings,
-                        post_id=post_id,
-                        expected_privacy_revision=expected_privacy_revision,
-                        expected_evidence_revision=expected_evidence_revision,
-                        job_lease=job_lease,
-                        operation=operation,
-                        similar_post_ids=similar_post_ids,
-                        similar_post_dependencies=similar_post_dependencies,
-                        require_post_record=require_post_record,
-                    )
-                return resp
             except Exception as exc:
+                if not dispatched_state["done"]:
+                    # Known-unsent failure (e.g., local file/image prep error): release reservation cleanly
+                    # without recording a provider failure or consuming quota!
+                    self.quota_ledger.cancel_reservation(res["reservation_id"], reason="unsent_prep_error")
+                    raise
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 category, http_status, retry_after = classify_provider_exception(exc)
                 q_scope = self._classify_adaptive_quota_scope(exc, category)
@@ -466,10 +467,51 @@ class ProviderRouter:
                     secrets_to_redact=[self.settings.gemini_api_key, self.settings.api_token],
                 )
                 last_exc = exc
-                if q_scope == "model":
+                if q_scope == "model_isolated":
                     attempted_models.append(model_id)
                     continue
                 raise
+
+            # Phase B: Settlement (runs OUTSIDE execution try/except so post-response errors never call fail_reservation)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            eff_in_tokens = resp.input_tokens if resp.input_tokens is not None else estimated_tokens
+            eff_out_tokens = resp.output_tokens if resp.output_tokens is not None else estimate_input_tokens(resp.text)
+            eff_total_tokens = (
+                int(resp.tokens_used)
+                if resp.tokens_used and int(resp.tokens_used) > 0
+                else max(1, int(eff_in_tokens) + int(eff_out_tokens))
+            )
+            self.quota_ledger.settle_reservation(
+                res["reservation_id"],
+                actual_input_tokens=eff_in_tokens,
+                actual_output_tokens=eff_out_tokens,
+                actual_total_tokens=eff_total_tokens,
+                duration_ms=elapsed_ms,
+                record_usage_ledger=True,
+                record_provider_event=True,
+            )
+
+            # Phase C: Post-response validation (actual usage stays settled once; typed exception propagates cleanly)
+            if (
+                post_id
+                or similar_post_ids
+                or similar_post_dependencies
+                or job_lease is not None
+                or expected_evidence_revision is not None
+            ):
+                ensure_outbound_dispatch_authorized(
+                    self.db,
+                    self.settings,
+                    post_id=post_id,
+                    expected_privacy_revision=expected_privacy_revision,
+                    expected_evidence_revision=expected_evidence_revision,
+                    job_lease=job_lease,
+                    operation=operation,
+                    similar_post_ids=similar_post_ids,
+                    similar_post_dependencies=similar_post_dependencies,
+                    require_post_record=require_post_record,
+                )
+            return resp
 
         assert last_exc is not None
         raise last_exc

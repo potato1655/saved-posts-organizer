@@ -48,6 +48,7 @@ def evaluate_analysis_dispatch(
     target_provider: str | None = None,
     target_model: str | None = None,
     now_iso: str | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """
     Computes authoritative analysis processing & dispatch authorization state distinguishing:
@@ -61,16 +62,16 @@ def evaluate_analysis_dispatch(
     check_provider = (target_provider or primary_provider).strip().lower()
     check_model = target_model if target_model is not None else (primary_model if check_provider == primary_provider else None)
 
-    active_suspensions = db.list_active_provider_suspensions(now_iso=now_iso)
+    active_suspensions = db.list_active_provider_suspensions(now_iso=now_iso, read_only=read_only)
     blocking = None
     if check_provider not in ("mock", "none"):
         # If targeting auto/gemini while Ollama fallback is explicitly enabled, do not block pipeline globally
         if target_provider is None and settings.llm_provider == "auto" and settings.ollama_fallback_enabled and settings.ollama_enabled:
             blocking = None
         else:
-            blocking = db.get_blocking_suspension(check_provider, model=check_model, now_iso=now_iso)
+            blocking = db.get_blocking_suspension(check_provider, model=check_model, now_iso=now_iso, read_only=read_only)
     if blocking is None and check_provider == "gemini":
-        blocking = db.get_blocking_suspension("gemini", model=settings.gemini_model, now_iso=now_iso)
+        blocking = db.get_blocking_suspension("gemini", model=settings.gemini_model, now_iso=now_iso, read_only=read_only)
 
     if not settings.enable_background_worker:
         return {

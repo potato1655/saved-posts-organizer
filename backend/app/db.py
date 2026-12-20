@@ -3831,9 +3831,26 @@ class Database:
             "updated_at": row["updated_at"],
         }
 
-    def list_active_provider_suspensions(self, now_iso: str | None = None) -> list[dict[str, Any]]:
+    def list_active_provider_suspensions(
+        self,
+        now_iso: str | None = None,
+        *,
+        read_only: bool = False,
+    ) -> list[dict[str, Any]]:
         now = now_iso or utc_now_iso()
         with self.connect() as conn:
+            if read_only:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM provider_suspensions
+                    WHERE requires_manual_action = 1
+                       OR suspended_until IS NULL
+                       OR suspended_until > ?
+                    ORDER BY updated_at DESC
+                    """,
+                    (now,),
+                ).fetchall()
+                return [self._row_to_suspension(r) for r in rows]
             conn.execute(
                 """
                 DELETE FROM provider_suspensions
@@ -3854,8 +3871,9 @@ class Database:
         model: str | None = None,
         *,
         now_iso: str | None = None,
+        read_only: bool = False,
     ) -> dict[str, Any] | None:
-        active = self.list_active_provider_suspensions(now_iso=now_iso)
+        active = self.list_active_provider_suspensions(now_iso=now_iso, read_only=read_only)
         for item in active:
             if item["provider"] != provider:
                 continue

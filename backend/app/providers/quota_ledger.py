@@ -752,6 +752,7 @@ class TransactionalQuotaLedger:
         quota_pool_id: str = DEFAULT_GEMINI_QUOTA_POOL_ID,
         project_scope: str | None = None,
         now_utc: datetime | None = None,
+        read_only: bool = False,
     ) -> dict[str, Any]:
         now_dt = self.now_utc(now_utc)
         now_iso = now_dt.isoformat()
@@ -763,8 +764,9 @@ class TransactionalQuotaLedger:
         eff_model = model_id or self.settings.gemini_model
         eff_proj = (project_scope or self.settings.gemini_project_scope).strip() or "default"
         with self.db.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            self._expire_stale_reservations_conn(conn, now_iso=now_iso)
+            if not read_only:
+                conn.execute("BEGIN IMMEDIATE")
+                self._expire_stale_reservations_conn(conn, now_iso=now_iso)
             usage = self._get_window_usage_conn(
                 conn,
                 provider="gemini",
@@ -862,9 +864,26 @@ class TransactionalQuotaLedger:
             }
         return None
 
-    def list_active_cooldowns(self, *, now_utc: datetime | None = None) -> list[dict[str, Any]]:
+    def list_active_cooldowns(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        read_only: bool = False,
+    ) -> list[dict[str, Any]]:
         now_iso = self.now_utc(now_utc).isoformat()
         with self.db.connect() as conn:
+            if read_only:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM quota_cooldowns
+                    WHERE requires_manual_action = 1
+                       OR cooldown_until IS NULL
+                       OR cooldown_until > ?
+                    ORDER BY updated_at DESC
+                    """,
+                    (now_iso,),
+                ).fetchall()
+                return [self._row_to_cooldown(r) for r in rows]
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """

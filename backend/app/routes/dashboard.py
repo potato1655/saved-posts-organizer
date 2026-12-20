@@ -386,7 +386,7 @@ def dashboard_summary(request: Request) -> dict[str, Any]:
     recent_completed_jobs, _ = db.list_jobs_paginated(status="completed", limit=5, offset=0)
     recent_failures = db.list_recent_failures(limit=5)
     provider_obs = db.get_provider_observability(recent_limit=20)
-    processing = get_effective_processing_state(db, settings)
+    processing = get_effective_processing_state(db, settings, read_only=True)
     has_configured_limits = any(
         val is not None
         for val in (settings.gemini_rpm_limit, settings.gemini_tpm_limit, settings.gemini_rpd_limit)
@@ -614,7 +614,7 @@ def dashboard_jobs(
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
     return {
         "counts": counts,
-        "processing": get_effective_processing_state(db, request.app.state.settings),
+        "processing": get_effective_processing_state(db, request.app.state.settings, read_only=True),
         "items": items,
         "total": total,
         "page": page,
@@ -627,7 +627,7 @@ def dashboard_jobs(
 def dashboard_worker_state(request: Request) -> dict[str, Any]:
     db = request.app.state.db
     settings = request.app.state.settings
-    return get_effective_processing_state(db, settings)
+    return get_effective_processing_state(db, settings, read_only=True)
 
 
 @api_router.post("/worker/pause", dependencies=[Depends(require_dashboard_auth_mutating)])
