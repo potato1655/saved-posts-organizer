@@ -1,20 +1,20 @@
-"""Transactional SQLite quota ledger, DST-safe reset windows, reservations, and cooldown primitives."""
+"""Transactional SQLite quota ledger, DST-safe reset windows, bound reservations, and cooldown primitives."""
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone, tzinfo
+import json
 import sqlite3
 from typing import Any, Callable, Sequence
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.config import Settings
-from app.containment import evaluate_analysis_dispatch, AnalysisDispatchBlockedError
-from app.db import Database, StaleLeaseError
+from app.containment import AnalysisDispatchBlockedError, evaluate_analysis_dispatch
+from app.db import Database, JobLeaseContext, StaleLeaseError
 from app.privacy import ensure_outbound_dispatch_authorized
 from app.providers.base import (
     BudgetExceededError,
-    ProviderError,
     ProviderUnavailableError,
     RateLimitError,
     sanitize_error_message,
@@ -25,6 +25,7 @@ from app.providers.model_catalog import (
     is_model_eligible,
     load_configured_model_catalog,
     rank_eligible_candidates,
+    strictest_limit,
 )
 
 RESERVATION_STATE_RESERVED = "reserved"
@@ -45,10 +46,24 @@ VALID_RESERVATION_STATES = frozenset(
     }
 )
 
+PERMITTED_STATE_TRANSITIONS: dict[str, frozenset[str]] = {
+    RESERVATION_STATE_RESERVED: frozenset(
+        {RESERVATION_STATE_DISPATCHED, RESERVATION_STATE_CANCELLED}
+    ),
+    RESERVATION_STATE_DISPATCHED: frozenset(
+        {RESERVATION_STATE_SETTLED, RESERVATION_STATE_FAILED, RESERVATION_STATE_UNKNOWN_OUTCOME}
+    ),
+    RESERVATION_STATE_UNKNOWN_OUTCOME: frozenset(
+        {RESERVATION_STATE_SETTLED, RESERVATION_STATE_FAILED}
+    ),
+    RESERVATION_STATE_SETTLED: frozenset(),
+    RESERVATION_STATE_FAILED: frozenset(),
+    RESERVATION_STATE_CANCELLED: frozenset(),
+}
+
 
 def _nth_sunday_of_month(year: int, month: int, nth: int) -> datetime:
     first = datetime(year, month, 1)
-    # weekday(): Monday=0 .. Sunday=6
     offset = (6 - first.weekday()) % 7
     day = 1 + offset + 7 * (nth - 1)
     return datetime(year, month, day)
@@ -70,7 +85,6 @@ class _USPacificTimeZone(tzinfo):
             return timedelta(0)
         naive = dt.replace(tzinfo=None)
         start, end = self._dst_bounds_local(naive.year)
-        # In the 1-hour fall-back fold [01:00, 02:00), fold=0 is PDT (+1h) and fold=1 is PST (0h)
         if start <= naive < end - timedelta(hours=1):
             return timedelta(hours=1)
         if end - timedelta(hours=1) <= naive < end:
@@ -85,18 +99,14 @@ class _USPacificTimeZone(tzinfo):
 
     def fromutc(self, dt: datetime) -> datetime:
         naive_utc = dt.replace(tzinfo=None)
-        year = naive_utc.year
-        # Transition instants in UTC:
-        # Spring forward: 02:00 PST == 10:00 UTC
-        # Fall back: 02:00 PDT == 09:00 UTC (ambiguous local 01:00..02:00 -> 08:00..09:00 is fold=0, 09:00..10:00 is fold=1)
-        start_local, end_local = self._dst_bounds_local(year)
+        start_local, end_local = self._dst_bounds_local(naive_utc.year)
         spring_utc = start_local + timedelta(hours=8)
         fall_utc = end_local + timedelta(hours=7)
         if spring_utc <= naive_utc < fall_utc:
             local_naive = naive_utc - timedelta(hours=7)
             return local_naive.replace(tzinfo=self, fold=0)
         local_naive = naive_utc - timedelta(hours=8)
-        in_fold = (fall_utc <= naive_utc < fall_utc + timedelta(hours=1))
+        in_fold = fall_utc <= naive_utc < fall_utc + timedelta(hours=1)
         return local_naive.replace(tzinfo=self, fold=1 if in_fold else 0)
 
 
@@ -104,10 +114,6 @@ _PACIFIC_FALLBACK_TZ = _USPacificTimeZone()
 
 
 def resolve_quota_timezone(tz_name: str = "America/Los_Angeles") -> tzinfo:
-    """
-    Resolves configured quota reset timezone with DST-safe US/Pacific fallback on Windows
-    when system tzdata is unavailable.
-    """
     clean = (tz_name or "America/Los_Angeles").strip()
     if clean.upper() in ("UTC", "Z", "ETC/UTC"):
         return timezone.utc
@@ -147,7 +153,7 @@ def compute_quota_day_window(
 
 
 class QuotaRejectedError(RateLimitError):
-    """Raised when quota reservation or state transition rejects dispatch cleanly without bypassing guards."""
+    """Raised when quota reservation, dispatch revalidation, or state transition fails cleanly."""
 
     def __init__(
         self,
@@ -181,13 +187,42 @@ def _ensure_utc_dt(value: datetime | None) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _json_loads_list(raw: str | None) -> list[Any]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+def _extract_lease_tuple(job_lease: Any) -> tuple[int | None, str | None, int | None]:
+    if job_lease is None:
+        return None, None, None
+    if isinstance(job_lease, dict):
+        jid = job_lease.get("job_id")
+        tok = job_lease.get("claim_token")
+        gen = job_lease.get("claim_generation")
+    else:
+        jid = getattr(job_lease, "job_id", None)
+        tok = getattr(job_lease, "claim_token", None)
+        gen = getattr(job_lease, "claim_generation", None)
+    return (
+        int(jid) if jid is not None else None,
+        str(tok) if tok is not None else None,
+        int(gen) if gen is not None else None,
+    )
+
+
 class TransactionalQuotaLedger:
     """
-    SQLite-backed atomic reservation & settlement ledger separating:
-      - Rolling 60s RPM & rolling 60s input-TPM (per quota_pool_id and per model_id)
-      - Daily RPD (in DST-safe configured timezone)
-      - Monthly cloud request & total-token application budgets (preventing double counting with usage_ledger)
-      - Persistent cooldowns across provider, shared pool, and model scopes.
+    SQLite-backed atomic reservation & settlement ledger enforcing:
+      - Four accounting dimensions: provider/project, shared pool, individual model, monthly app budget
+      - Dispatch-time rolling 60s RPM & input-TPM + DST-safe daily RPD + monthly total-token allowance
+      - Immutable bound authorization context (`post_id`, `operation`, `model_id`, revisions, dependencies, lease)
+      - Explicit strict state machine (`reserved` -> `dispatched` -> `settled`/`failed`/`unknown_outcome`, `reserved` -> `cancelled`)
+      - Zero SQLite write locks held during HTTP I/O & zero double-counting with `usage_ledger`.
     """
 
     def __init__(
@@ -206,6 +241,7 @@ class TransactionalQuotaLedger:
 
     @staticmethod
     def _row_to_reservation(row: sqlite3.Row) -> dict[str, Any]:
+        keys = set(row.keys())
         return {
             "reservation_id": row["reservation_id"],
             "idempotency_key": row["idempotency_key"],
@@ -221,6 +257,9 @@ class TransactionalQuotaLedger:
             "state": row["state"],
             "requests_reserved": int(row["requests_reserved"]),
             "estimated_input_tokens": int(row["estimated_input_tokens"]),
+            "reserved_output_token_allowance": int(row["reserved_output_token_allowance"] or 0)
+            if "reserved_output_token_allowance" in keys
+            else 0,
             "actual_input_tokens": row["actual_input_tokens"],
             "actual_output_tokens": row["actual_output_tokens"],
             "actual_total_tokens": row["actual_total_tokens"],
@@ -229,6 +268,29 @@ class TransactionalQuotaLedger:
             "counted_against_quota": bool(row["counted_against_quota"]),
             "usage_ledger_recorded": bool(row["usage_ledger_recorded"]),
             "provider_event_recorded": bool(row["provider_event_recorded"]),
+            "bound_post_id": row["bound_post_id"] if "bound_post_id" in keys else row["post_id"],
+            "bound_operation": row["bound_operation"] if "bound_operation" in keys else row["operation"],
+            "bound_model_id": row["bound_model_id"] if "bound_model_id" in keys else row["model_id"],
+            "bound_expected_privacy_revision": row["bound_expected_privacy_revision"]
+            if "bound_expected_privacy_revision" in keys
+            else None,
+            "bound_expected_evidence_revision": row["bound_expected_evidence_revision"]
+            if "bound_expected_evidence_revision" in keys
+            else None,
+            "bound_similar_post_ids": _json_loads_list(row["bound_similar_post_ids_json"])
+            if "bound_similar_post_ids_json" in keys
+            else [],
+            "bound_similar_dependencies": _json_loads_list(row["bound_similar_dependencies_json"])
+            if "bound_similar_dependencies_json" in keys
+            else [],
+            "bound_require_post_record": bool(row["bound_require_post_record"])
+            if "bound_require_post_record" in keys
+            else bool(row["post_id"]),
+            "bound_job_id": row["bound_job_id"] if "bound_job_id" in keys else row["job_id"],
+            "bound_claim_token": row["bound_claim_token"] if "bound_claim_token" in keys else row["claim_token"],
+            "bound_claim_generation": row["bound_claim_generation"]
+            if "bound_claim_generation" in keys
+            else row["claim_generation"],
             "error_category": row["error_category"],
             "http_status": row["http_status"],
             "retry_after_seconds": row["retry_after_seconds"],
@@ -297,12 +359,6 @@ class TransactionalQuotaLedger:
         }
 
     def recover_orphaned_reservations(self, *, now_utc: datetime | None = None) -> dict[str, int]:
-        """
-        Crash-recovery primitive:
-        - Automatically cancels & releases expired undispatched ('reserved') reservations.
-        - Transitions expired 'dispatched' reservations to conservative 'unknown_outcome'
-          keeping capacity counted against quota.
-        """
         now_dt = self.now_utc(now_utc)
         now_iso = now_dt.isoformat()
         with self.db.connect() as conn:
@@ -366,62 +422,155 @@ class TransactionalQuotaLedger:
                 require_post_record=require_post_record,
             )
 
+    def _resolve_effective_ceilings_conn(
+        self,
+        conn: sqlite3.Connection,
+        entry: ModelCatalogEntry,
+        *,
+        project_scope: str,
+    ) -> dict[str, int | None | bool]:
+        pool_row = conn.execute(
+            "SELECT rpm_limit, tpm_limit, rpd_limit, project_scope FROM quota_pools WHERE quota_pool_id = ?",
+            (entry.quota_pool_id,),
+        ).fetchone()
+        pool_rpm = pool_row["rpm_limit"] if pool_row is not None else None
+        pool_tpm = pool_row["tpm_limit"] if pool_row is not None else None
+        pool_rpd = pool_row["rpd_limit"] if pool_row is not None else None
+
+        project_rpm = strictest_limit(self.settings.gemini_project_rpm_limit, self.settings.gemini_rpm_limit)
+        project_tpm = strictest_limit(self.settings.gemini_project_tpm_limit, self.settings.gemini_tpm_limit)
+        project_rpd = strictest_limit(self.settings.gemini_project_rpd_limit, self.settings.gemini_rpd_limit)
+
+        eff_pool_rpm = strictest_limit(pool_rpm, project_rpm)
+        eff_pool_tpm = strictest_limit(pool_tpm, project_tpm)
+        eff_pool_rpd = strictest_limit(pool_rpd, project_rpd)
+
+        eff_model_rpm = strictest_limit(entry.rpm_limit, eff_pool_rpm)
+        eff_model_tpm = strictest_limit(entry.tpm_limit, eff_pool_tpm)
+        eff_model_rpd = strictest_limit(entry.rpd_limit, eff_pool_rpd)
+
+        has_known = any(v is not None for v in (eff_model_rpm, eff_model_tpm, eff_model_rpd))
+        return {
+            "project_rpm": project_rpm,
+            "project_tpm": project_tpm,
+            "project_rpd": project_rpd,
+            "pool_rpm": eff_pool_rpm,
+            "pool_tpm": eff_pool_tpm,
+            "pool_rpd": eff_pool_rpd,
+            "model_rpm": eff_model_rpm,
+            "model_tpm": eff_model_tpm,
+            "model_rpd": eff_model_rpd,
+            "has_known_ceiling": has_known,
+        }
+
     def _get_window_usage_conn(
         self,
         conn: sqlite3.Connection,
         *,
+        provider: str = "gemini",
+        project_scope: str = "default",
         quota_pool_id: str,
         model_id: str,
         window_60s_start_iso: str,
         quota_day_key: str,
         month_key: str,
+        exclude_reservation_id: str | None = None,
     ) -> dict[str, int]:
+        excl_sql = " AND reservation_id != ? " if exclude_reservation_id else ""
+        excl_arg: tuple[Any, ...] = (exclude_reservation_id,) if exclude_reservation_id else ()
+
+        # Rolling 60-second windows measure from actual dispatch time when dispatched,
+        # else from reservation creation time while pending.
+        proj_min = conn.execute(
+            f"""
+            SELECT
+                COALESCE(SUM(requests_reserved), 0) AS rpm,
+                COALESCE(SUM(COALESCE(actual_input_tokens, estimated_input_tokens)), 0) AS input_tpm
+            FROM quota_reservations
+            WHERE LOWER(provider) = LOWER(?)
+              AND project_scope = ?
+              AND counted_against_quota = 1
+              AND COALESCE(dispatched_at, reserved_at) > ?
+              {excl_sql}
+            """,
+            (provider, project_scope, window_60s_start_iso, *excl_arg),
+        ).fetchone()
         pool_min = conn.execute(
-            """
+            f"""
             SELECT
                 COALESCE(SUM(requests_reserved), 0) AS rpm,
                 COALESCE(SUM(COALESCE(actual_input_tokens, estimated_input_tokens)), 0) AS input_tpm
             FROM quota_reservations
             WHERE quota_pool_id = ?
               AND counted_against_quota = 1
-              AND reserved_at > ?
+              AND COALESCE(dispatched_at, reserved_at) > ?
+              {excl_sql}
             """,
-            (quota_pool_id, window_60s_start_iso),
+            (quota_pool_id, window_60s_start_iso, *excl_arg),
         ).fetchone()
         model_min = conn.execute(
-            """
+            f"""
             SELECT
                 COALESCE(SUM(requests_reserved), 0) AS rpm,
                 COALESCE(SUM(COALESCE(actual_input_tokens, estimated_input_tokens)), 0) AS input_tpm
             FROM quota_reservations
             WHERE model_id = ?
               AND counted_against_quota = 1
-              AND reserved_at > ?
+              AND COALESCE(dispatched_at, reserved_at) > ?
+              {excl_sql}
             """,
-            (model_id, window_60s_start_iso),
+            (model_id, window_60s_start_iso, *excl_arg),
+        ).fetchone()
+
+        proj_day = conn.execute(
+            f"""
+            SELECT COALESCE(SUM(requests_reserved), 0) AS rpd
+            FROM quota_reservations
+            WHERE LOWER(provider) = LOWER(?)
+              AND project_scope = ?
+              AND quota_day_key = ?
+              AND counted_against_quota = 1
+              {excl_sql}
+            """,
+            (provider, project_scope, quota_day_key, *excl_arg),
         ).fetchone()
         pool_day = conn.execute(
-            """
+            f"""
             SELECT COALESCE(SUM(requests_reserved), 0) AS rpd
             FROM quota_reservations
             WHERE quota_pool_id = ?
               AND quota_day_key = ?
               AND counted_against_quota = 1
+              {excl_sql}
             """,
-            (quota_pool_id, quota_day_key),
+            (quota_pool_id, quota_day_key, *excl_arg),
         ).fetchone()
         model_day = conn.execute(
-            """
+            f"""
             SELECT COALESCE(SUM(requests_reserved), 0) AS rpd
             FROM quota_reservations
             WHERE model_id = ?
               AND quota_day_key = ?
               AND counted_against_quota = 1
+              {excl_sql}
             """,
-            (model_id, quota_day_key),
+            (model_id, quota_day_key, *excl_arg),
         ).fetchone()
 
-        # Monthly cloud budget = settled usage_ledger (cloud) + uncommitted active/unknown reservations
+        inflight_row = conn.execute(
+            f"""
+            SELECT COALESCE(SUM(requests_reserved), 0) AS inflight
+            FROM quota_reservations
+            WHERE LOWER(provider) = LOWER(?)
+              AND project_scope = ?
+              AND counted_against_quota = 1
+              AND state IN ('reserved', 'dispatched', 'unknown_outcome')
+              {excl_sql}
+            """,
+            (provider, project_scope, *excl_arg),
+        ).fetchone()
+
+        # Monthly cloud budget = settled usage_ledger (cloud) + uncommitted active/unknown/failed reservations
         ledger_month = conn.execute(
             """
             SELECT COALESCE(SUM(requests_count), 0) AS reqs,
@@ -434,26 +583,39 @@ class TransactionalQuotaLedger:
             (month_key,),
         ).fetchone()
         pending_month = conn.execute(
-            """
+            f"""
             SELECT COALESCE(SUM(requests_reserved), 0) AS reqs,
-                   COALESCE(SUM(estimated_input_tokens), 0) AS est_toks
+                   COALESCE(
+                       SUM(
+                           CASE
+                               WHEN state = 'failed' THEN estimated_input_tokens
+                               ELSE estimated_input_tokens + COALESCE(reserved_output_token_allowance, 0)
+                           END
+                       ),
+                       0
+                   ) AS est_toks
             FROM quota_reservations
             WHERE month_key = ?
               AND LOWER(provider) = 'gemini'
               AND counted_against_quota = 1
               AND usage_ledger_recorded = 0
-              AND state IN ('reserved', 'dispatched', 'unknown_outcome')
+              AND state IN ('reserved', 'dispatched', 'unknown_outcome', 'failed')
+              {excl_sql}
             """,
-            (month_key,),
+            (month_key, *excl_arg),
         ).fetchone()
 
         return {
+            "project_rpm": int(proj_min["rpm"]),
+            "project_input_tpm": int(proj_min["input_tpm"]),
             "pool_rpm": int(pool_min["rpm"]),
             "pool_input_tpm": int(pool_min["input_tpm"]),
             "model_rpm": int(model_min["rpm"]),
             "model_input_tpm": int(model_min["input_tpm"]),
+            "project_rpd": int(proj_day["rpd"]),
             "pool_rpd": int(pool_day["rpd"]),
             "model_rpd": int(model_day["rpd"]),
+            "project_inflight": int(inflight_row["inflight"]),
             "monthly_requests": int(ledger_month["reqs"]) + int(pending_month["reqs"]),
             "monthly_tokens": int(ledger_month["toks"]) + int(pending_month["est_toks"]),
         }
@@ -463,6 +625,7 @@ class TransactionalQuotaLedger:
         *,
         model_id: str | None = None,
         quota_pool_id: str = DEFAULT_GEMINI_QUOTA_POOL_ID,
+        project_scope: str | None = None,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         now_dt = self.now_utc(now_utc)
@@ -473,11 +636,14 @@ class TransactionalQuotaLedger:
         )
         month_key = now_dt.strftime("%Y-%m")
         eff_model = model_id or self.settings.gemini_model
+        eff_proj = (project_scope or self.settings.gemini_project_scope).strip() or "default"
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._expire_stale_reservations_conn(conn, now_iso=now_iso)
             usage = self._get_window_usage_conn(
                 conn,
+                provider="gemini",
+                project_scope=eff_proj,
                 quota_pool_id=quota_pool_id,
                 model_id=eff_model,
                 window_60s_start_iso=window_60s_start_iso,
@@ -491,6 +657,7 @@ class TransactionalQuotaLedger:
             "next_reset_utc": next_reset_utc.isoformat(),
             "month_key": month_key,
             "quota_pool_id": quota_pool_id,
+            "project_scope": eff_proj,
             "model_id": eff_model,
         }
 
@@ -499,6 +666,7 @@ class TransactionalQuotaLedger:
         conn: sqlite3.Connection,
         *,
         provider: str,
+        project_scope: str,
         quota_pool_id: str,
         model_id: str,
         now_iso: str,
@@ -518,13 +686,14 @@ class TransactionalQuotaLedger:
             WHERE provider = ?
               AND (
                     (scope = 'provider' AND target_key = ?)
+                 OR (scope = 'project' AND target_key = ?)
                  OR (scope = 'pool' AND target_key = ?)
                  OR (scope = 'model' AND target_key = ?)
               )
             ORDER BY updated_at DESC
             LIMIT 1
             """,
-            (provider, provider, quota_pool_id, model_id),
+            (provider, provider, project_scope, quota_pool_id, model_id),
         ).fetchall()
         if rows:
             return self._row_to_cooldown(rows[0])
@@ -544,13 +713,14 @@ class TransactionalQuotaLedger:
             WHERE provider = ?
               AND (
                     scope = 'provider'
+                 OR (scope = 'project' AND model = ?)
                  OR (scope = 'pool' AND model = ?)
                  OR (scope = 'model' AND model = ?)
               )
             ORDER BY updated_at DESC
             LIMIT 1
             """,
-            (provider, quota_pool_id, model_id),
+            (provider, project_scope, quota_pool_id, model_id),
         ).fetchone()
         if susp:
             return {
@@ -583,6 +753,149 @@ class TransactionalQuotaLedger:
             rows = conn.execute("SELECT * FROM quota_cooldowns ORDER BY updated_at DESC").fetchall()
             return [self._row_to_cooldown(r) for r in rows]
 
+    def _validate_capacity_and_cooldowns_conn(
+        self,
+        conn: sqlite3.Connection,
+        entry: ModelCatalogEntry,
+        *,
+        project_scope: str,
+        est_input_tokens: int,
+        est_output_allowance: int,
+        allow_unknown_limits: bool,
+        now_dt: datetime,
+        now_iso: str,
+        exclude_reservation_id: str | None = None,
+    ) -> tuple[str, str]:
+        blocking_cd = self._get_blocking_cooldown_conn(
+            conn,
+            provider=entry.provider,
+            project_scope=project_scope,
+            quota_pool_id=entry.quota_pool_id,
+            model_id=entry.model_id,
+            now_iso=now_iso,
+        )
+        if blocking_cd is not None:
+            wait_s = 60.0
+            if blocking_cd.get("cooldown_until"):
+                try:
+                    rem = (datetime.fromisoformat(blocking_cd["cooldown_until"]) - now_dt).total_seconds()
+                    wait_s = max(1.0, rem)
+                except ValueError:
+                    wait_s = float(blocking_cd.get("retry_after_seconds") or 60.0)
+            raise QuotaRejectedError(
+                f"Active {blocking_cd['scope']} cooldown for '{blocking_cd['target_key']}': {blocking_cd['reason']}",
+                reason=f"cooldown_{blocking_cd['scope']}",
+                retry_after=wait_s,
+                error_category=str(blocking_cd.get("error_category") or "rate_limit"),
+                requires_manual_action=bool(blocking_cd.get("requires_manual_action")),
+                model_id=entry.model_id,
+                quota_pool_id=entry.quota_pool_id,
+            )
+
+        ceilings = self._resolve_effective_ceilings_conn(conn, entry, project_scope=project_scope)
+        if not ceilings["has_known_ceiling"] and not (allow_unknown_limits or self.settings.gemini_allow_unknown_quota_dispatch):
+            raise QuotaRejectedError(
+                f"Quota ceilings are unconfigured/unknown for model '{entry.model_id}' and pool '{entry.quota_pool_id}'.",
+                reason="unknown_quota_limits",
+                retry_after=60.0,
+                error_category="quota_exhausted",
+                requires_manual_action=True,
+                model_id=entry.model_id,
+                quota_pool_id=entry.quota_pool_id,
+            )
+
+        window_60s_start_iso = (now_dt - timedelta(seconds=60)).isoformat()
+        quota_day_key, _day_start_utc, next_reset_utc = compute_quota_day_window(
+            now_dt, self.settings.gemini_quota_reset_timezone
+        )
+        month_key = now_dt.strftime("%Y-%m")
+
+        usage = self._get_window_usage_conn(
+            conn,
+            provider=entry.provider,
+            project_scope=project_scope,
+            quota_pool_id=entry.quota_pool_id,
+            model_id=entry.model_id,
+            window_60s_start_iso=window_60s_start_iso,
+            quota_day_key=quota_day_key,
+            month_key=month_key,
+            exclude_reservation_id=exclude_reservation_id,
+        )
+
+        # Conservative unknown-limit pacing when caller explicitly opts in
+        if not ceilings["has_known_ceiling"]:
+            max_inf = max(1, int(self.settings.gemini_unknown_quota_max_inflight))
+            if usage["project_inflight"] + 1 > max_inf:
+                raise QuotaRejectedError(
+                    f"Conservative unknown-quota concurrency cap ({usage['project_inflight']}/{max_inf}) reached for project '{project_scope}'.",
+                    reason="unknown_quota_inflight_cap",
+                    retry_after=30.0,
+                    error_category="rate_limit",
+                    model_id=entry.model_id,
+                    quota_pool_id=entry.quota_pool_id,
+                )
+
+        # Monthly cloud application budget (requests + total tokens with conservative output allowance)
+        if usage["monthly_requests"] + 1 > self.settings.monthly_request_budget:
+            raise BudgetExceededError(
+                f"Monthly cloud AI (Gemini) budget reached ({usage['monthly_requests']}/{self.settings.monthly_request_budget} requests)."
+            )
+        if usage["monthly_tokens"] + est_input_tokens + est_output_allowance > self.settings.monthly_token_budget:
+            raise BudgetExceededError(
+                f"Monthly cloud AI (Gemini) token budget reached ({usage['monthly_tokens']}/{self.settings.monthly_token_budget} tokens)."
+            )
+
+        # Project, Pool, and Model RPM checks
+        for dim_name, used_val, lim_val in (
+            (f"project '{project_scope}'", usage["project_rpm"], ceilings["project_rpm"]),
+            (f"pool '{entry.quota_pool_id}'", usage["pool_rpm"], ceilings["pool_rpm"]),
+            (f"model '{entry.model_id}'", usage["model_rpm"], ceilings["model_rpm"]),
+        ):
+            if lim_val is not None and used_val + 1 > int(lim_val):
+                raise QuotaRejectedError(
+                    f"Rolling 60s RPM limit reached for {dim_name} ({used_val}/{lim_val}).",
+                    reason="rpm_limit_exceeded",
+                    retry_after=60.0,
+                    error_category="rate_limit",
+                    model_id=entry.model_id,
+                    quota_pool_id=entry.quota_pool_id,
+                )
+
+        # Project, Pool, and Model input-TPM checks (input tokens ONLY)
+        for dim_name, used_val, lim_val in (
+            (f"project '{project_scope}'", usage["project_input_tpm"], ceilings["project_tpm"]),
+            (f"pool '{entry.quota_pool_id}'", usage["pool_input_tpm"], ceilings["pool_tpm"]),
+            (f"model '{entry.model_id}'", usage["model_input_tpm"], ceilings["model_tpm"]),
+        ):
+            if lim_val is not None and used_val + est_input_tokens > int(lim_val):
+                raise QuotaRejectedError(
+                    f"Rolling 60s input TPM limit reached for {dim_name} ({used_val}/{lim_val}).",
+                    reason="input_tpm_limit_exceeded",
+                    retry_after=60.0,
+                    error_category="rate_limit",
+                    model_id=entry.model_id,
+                    quota_pool_id=entry.quota_pool_id,
+                )
+
+        # Project, Pool, and Model daily RPD checks (in DST-safe configured timezone)
+        until_reset = max(60.0, (next_reset_utc - now_dt).total_seconds())
+        for dim_name, used_val, lim_val in (
+            (f"project '{project_scope}'", usage["project_rpd"], ceilings["project_rpd"]),
+            (f"pool '{entry.quota_pool_id}'", usage["pool_rpd"], ceilings["pool_rpd"]),
+            (f"model '{entry.model_id}'", usage["model_rpd"], ceilings["model_rpd"]),
+        ):
+            if lim_val is not None and used_val + 1 > int(lim_val):
+                raise QuotaRejectedError(
+                    f"Daily RPD limit reached for {dim_name} ({used_val}/{lim_val}).",
+                    reason="rpd_limit_exceeded",
+                    retry_after=until_reset,
+                    error_category="daily_quota_exhausted",
+                    model_id=entry.model_id,
+                    quota_pool_id=entry.quota_pool_id,
+                )
+
+        return quota_day_key, month_key
+
     def reserve_for_model(
         self,
         *,
@@ -592,6 +905,7 @@ class TransactionalQuotaLedger:
         requires_vision: bool = False,
         requires_json: bool = False,
         estimated_input_tokens: int = 0,
+        estimated_output_tokens: int | None = None,
         post_id: str | None = None,
         job_lease: Any = None,
         expected_privacy_revision: int | None = None,
@@ -602,7 +916,8 @@ class TransactionalQuotaLedger:
         idempotency_key: str | None = None,
         ttl_seconds: float | None = None,
         now_utc: datetime | None = None,
-        project_scope: str = "default",
+        project_scope: str | None = None,
+        allow_unknown_limits: bool | None = None,
     ) -> dict[str, Any]:
         """
         Ranks eligible candidates BEFORE reservation, then atomically validates and reserves
@@ -613,16 +928,49 @@ class TransactionalQuotaLedger:
         now_iso = now_dt.isoformat()
         eff_ttl = max(1.0, float(ttl_seconds if ttl_seconds is not None else self.settings.quota_reservation_ttl_seconds))
         est_tokens = max(0, int(estimated_input_tokens))
+        eff_out_allowance = (
+            max(0, int(estimated_output_tokens))
+            if estimated_output_tokens is not None
+            else max(0, int(self.settings.gemini_default_output_token_allowance))
+        )
+        eff_proj = (project_scope or self.settings.gemini_project_scope).strip() or "default"
+        eff_allow_unknown = (
+            bool(allow_unknown_limits)
+            if allow_unknown_limits is not None
+            else bool(self.settings.gemini_allow_unknown_quota_dispatch)
+        )
+
+        # Fail closed on cross-post lease mismatch before reservation
+        if job_lease is not None and post_id is not None:
+            lease_post = getattr(job_lease, "post_id", None) if not isinstance(job_lease, dict) else job_lease.get("post_id")
+            if lease_post and str(lease_post) != str(post_id):
+                raise StaleLeaseError(
+                    f"Job lease belongs to post '{lease_post}', cannot bind reservation to post '{post_id}'."
+                )
+
+        # 0. Enforce global local-only & containment gates BEFORE model catalog / quota checks
+        self._enforce_guards(
+            operation=operation,
+            model_id=model_id,
+            now_iso=now_iso,
+            check_dispatch_containment=True,
+        )
 
         # 1. Load offline catalog and rank eligible candidates BEFORE opening transaction
         catalog = load_configured_model_catalog(
             self.settings,
             db_entries=self.db.list_model_catalog_entries(provider="gemini"),
         )
+        # Account for SQLite pool ceilings when determining if candidate has a known ceiling
+        pool_limits = {p["quota_pool_id"]: p for p in self.db.list_quota_pools()}
 
         selected: ModelCatalogEntry | None = None
         if model_id is not None:
             requested_entry = catalog.get(model_id.strip())
+            has_pool_limit = False
+            if requested_entry is not None and requested_entry.quota_pool_id in pool_limits:
+                pr = pool_limits[requested_entry.quota_pool_id]
+                has_pool_limit = any(pr.get(k) is not None for k in ("rpm_limit", "tpm_limit", "rpd_limit"))
             ok, rej_reason = is_model_eligible(
                 requested_entry,
                 operation=operation,
@@ -630,18 +978,19 @@ class TransactionalQuotaLedger:
                 requires_json=requires_json,
                 estimated_input_tokens=est_tokens,
                 allow_paid_models=self.settings.gemini_allow_paid_models,
+                require_known_limits=(not has_pool_limit),
+                allow_unknown_limits=eff_allow_unknown,
             )
             if not ok:
                 raise QuotaRejectedError(
                     f"Model '{model_id}' rejected for reservation ({rej_reason}).",
                     reason=rej_reason or "ineligible_model",
-                    error_category="model_invalid",
+                    error_category=("quota_exhausted" if rej_reason == "unknown_quota_limits" else "model_invalid"),
                     requires_manual_action=True,
                     model_id=model_id,
                 )
             selected = requested_entry
         else:
-            pool_entries: Sequence[ModelCatalogEntry]
             if candidate_model_ids is not None:
                 pool_entries = [catalog[mid] for mid in candidate_model_ids if mid in catalog]
                 if not pool_entries:
@@ -661,10 +1010,12 @@ class TransactionalQuotaLedger:
                 requires_json=requires_json,
                 estimated_input_tokens=est_tokens,
                 allow_paid_models=self.settings.gemini_allow_paid_models,
+                require_known_limits=True,
+                allow_unknown_limits=eff_allow_unknown,
             )
             if not ranked:
                 raise QuotaRejectedError(
-                    f"No eligible free-tier Gemini model available for operation '{operation}'.",
+                    f"No verified eligible free-tier Gemini model with configured limits available for operation '{operation}'.",
                     reason="no_eligible_model",
                     error_category="model_invalid",
                     requires_manual_action=True,
@@ -672,6 +1023,11 @@ class TransactionalQuotaLedger:
             selected = ranked[0]
 
         assert selected is not None
+
+        if selected.output_token_limit is not None:
+            eff_out_allowance = min(eff_out_allowance, int(selected.output_token_limit))
+
+        eff_require_post = bool(require_post_record or (post_id is not None))
 
         # 2. Enforce existing containment, local-only, lease, privacy, dependency & evidence guards
         self._enforce_guards(
@@ -683,130 +1039,77 @@ class TransactionalQuotaLedger:
             job_lease=job_lease,
             similar_post_ids=similar_post_ids,
             similar_post_dependencies=similar_post_dependencies,
-            require_post_record=require_post_record,
+            require_post_record=eff_require_post,
             now_iso=now_iso,
         )
 
-        # 3. Compute time windows
-        window_60s_start_iso = (now_dt - timedelta(seconds=60)).isoformat()
-        quota_day_key, _day_start_utc, next_reset_utc = compute_quota_day_window(
-            now_dt, self.settings.gemini_quota_reset_timezone
-        )
-        month_key = now_dt.strftime("%Y-%m")
         expires_iso = (now_dt + timedelta(seconds=eff_ttl)).isoformat()
+        job_id, claim_token, claim_gen = _extract_lease_tuple(job_lease)
+        bound_sim_ids_json = json.dumps([str(x) for x in similar_post_ids if str(x)], ensure_ascii=True)
+        bound_sim_deps_json = json.dumps(list(similar_post_dependencies or ()), sort_keys=True, ensure_ascii=True)
 
-        # 4. Validate and reserve ONLY selected candidate inside one short BEGIN IMMEDIATE transaction
+        # 3. Validate and reserve ONLY selected candidate inside one short BEGIN IMMEDIATE transaction
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._expire_stale_reservations_conn(conn, now_iso=now_iso)
+
             if idempotency_key:
                 existing = conn.execute(
                     "SELECT * FROM quota_reservations WHERE idempotency_key = ? LIMIT 1",
                     (idempotency_key,),
                 ).fetchone()
-                if existing is not None and existing["state"] != RESERVATION_STATE_CANCELLED:
-                    return self._row_to_reservation(existing)
+                if existing is not None:
+                    ex = self._row_to_reservation(existing)
+                    context_mismatch = (
+                        (model_id is not None and ex["bound_model_id"] != model_id.strip())
+                        or ex["bound_operation"] != operation
+                        or ex["bound_post_id"] != post_id
+                        or ex["project_scope"] != eff_proj
+                        or ex["estimated_input_tokens"] != est_tokens
+                        or ex["bound_expected_privacy_revision"] != expected_privacy_revision
+                        or ex["bound_expected_evidence_revision"] != expected_evidence_revision
+                        or ex["bound_job_id"] != job_id
+                    )
+                    if context_mismatch:
+                        raise QuotaRejectedError(
+                            f"Idempotency key '{idempotency_key}' cannot be reused across an incompatible operation context.",
+                            reason="idempotency_key_context_mismatch",
+                            error_category="reservation_invalid_state",
+                        )
+                    if ex["state"] == RESERVATION_STATE_CANCELLED:
+                        raise QuotaRejectedError(
+                            f"Idempotency key '{idempotency_key}' already belongs to a cancelled or expired reservation.",
+                            reason="idempotency_key_cancelled",
+                            error_category="reservation_invalid_state",
+                        )
+                    return ex
 
-            self._expire_stale_reservations_conn(conn, now_iso=now_iso)
-
-            blocking_cd = self._get_blocking_cooldown_conn(
+            quota_day_key, month_key = self._validate_capacity_and_cooldowns_conn(
                 conn,
-                provider=selected.provider,
-                quota_pool_id=selected.quota_pool_id,
-                model_id=selected.model_id,
+                selected,
+                project_scope=eff_proj,
+                est_input_tokens=est_tokens,
+                est_output_allowance=eff_out_allowance,
+                allow_unknown_limits=eff_allow_unknown,
+                now_dt=now_dt,
                 now_iso=now_iso,
             )
-            if blocking_cd is not None:
-                wait_s = 60.0
-                if blocking_cd.get("cooldown_until"):
-                    try:
-                        rem = (datetime.fromisoformat(blocking_cd["cooldown_until"]) - now_dt).total_seconds()
-                        wait_s = max(1.0, rem)
-                    except ValueError:
-                        wait_s = float(blocking_cd.get("retry_after_seconds") or 60.0)
-                raise QuotaRejectedError(
-                    f"Active {blocking_cd['scope']} cooldown for '{blocking_cd['target_key']}': {blocking_cd['reason']}",
-                    reason=f"cooldown_{blocking_cd['scope']}",
-                    retry_after=wait_s,
-                    error_category=str(blocking_cd.get("error_category") or "rate_limit"),
-                    requires_manual_action=bool(blocking_cd.get("requires_manual_action")),
-                    model_id=selected.model_id,
-                    quota_pool_id=selected.quota_pool_id,
-                )
-
-            usage = self._get_window_usage_conn(
-                conn,
-                quota_pool_id=selected.quota_pool_id,
-                model_id=selected.model_id,
-                window_60s_start_iso=window_60s_start_iso,
-                quota_day_key=quota_day_key,
-                month_key=month_key,
-            )
-
-            # Monthly cloud application budget (strictly checked alongside rolling/daily pool limits)
-            if usage["monthly_requests"] + 1 > self.settings.monthly_request_budget:
-                raise BudgetExceededError(
-                    f"Monthly cloud AI (Gemini) budget reached ({usage['monthly_requests']}/{self.settings.monthly_request_budget} requests)."
-                )
-            if usage["monthly_tokens"] + est_tokens > self.settings.monthly_token_budget:
-                raise BudgetExceededError(
-                    f"Monthly cloud AI (Gemini) token budget reached ({usage['monthly_tokens']}/{self.settings.monthly_token_budget} tokens)."
-                )
-
-            # Rolling 60s RPM (pool and model)
-            if selected.rpm_limit is not None:
-                if usage["pool_rpm"] + 1 > selected.rpm_limit or usage["model_rpm"] + 1 > selected.rpm_limit:
-                    raise QuotaRejectedError(
-                        f"Rolling 60s RPM limit reached for pool '{selected.quota_pool_id}' / model '{selected.model_id}' ({max(usage['pool_rpm'], usage['model_rpm'])}/{selected.rpm_limit}).",
-                        reason="rpm_limit_exceeded",
-                        retry_after=60.0,
-                        error_category="rate_limit",
-                        model_id=selected.model_id,
-                        quota_pool_id=selected.quota_pool_id,
-                    )
-
-            # Rolling 60s input TPM (pool and model)
-            if selected.tpm_limit is not None:
-                if (
-                    usage["pool_input_tpm"] + est_tokens > selected.tpm_limit
-                    or usage["model_input_tpm"] + est_tokens > selected.tpm_limit
-                ):
-                    raise QuotaRejectedError(
-                        f"Rolling 60s input TPM limit reached for pool '{selected.quota_pool_id}' / model '{selected.model_id}'.",
-                        reason="input_tpm_limit_exceeded",
-                        retry_after=60.0,
-                        error_category="rate_limit",
-                        model_id=selected.model_id,
-                        quota_pool_id=selected.quota_pool_id,
-                    )
-
-            # Daily RPD in DST-safe timezone (pool and model)
-            if selected.rpd_limit is not None:
-                if usage["pool_rpd"] + 1 > selected.rpd_limit or usage["model_rpd"] + 1 > selected.rpd_limit:
-                    until_reset = max(60.0, (next_reset_utc - now_dt).total_seconds())
-                    raise QuotaRejectedError(
-                        f"Daily RPD limit reached for pool '{selected.quota_pool_id}' / model '{selected.model_id}' ({max(usage['pool_rpd'], usage['model_rpd'])}/{selected.rpd_limit}).",
-                        reason="rpd_limit_exceeded",
-                        retry_after=until_reset,
-                        error_category="daily_quota_exhausted",
-                        model_id=selected.model_id,
-                        quota_pool_id=selected.quota_pool_id,
-                    )
 
             res_id = str(uuid.uuid4())
-            job_id = int(getattr(job_lease, "job_id")) if job_lease is not None and getattr(job_lease, "job_id", None) is not None else None
-            claim_token = getattr(job_lease, "claim_token", None) if job_lease is not None else None
-            claim_gen = getattr(job_lease, "claim_generation", None) if job_lease is not None else None
-
             conn.execute(
                 """
                 INSERT INTO quota_reservations (
                     reservation_id, idempotency_key, provider, model_id, quota_pool_id,
                     project_scope, operation, post_id, job_id, claim_token, claim_generation,
-                    state, requests_reserved, estimated_input_tokens,
+                    state, requests_reserved, estimated_input_tokens, reserved_output_token_allowance,
                     quota_day_key, month_key, counted_against_quota,
                     usage_ledger_recorded, provider_event_recorded,
+                    bound_post_id, bound_operation, bound_model_id,
+                    bound_expected_privacy_revision, bound_expected_evidence_revision,
+                    bound_similar_post_ids_json, bound_similar_dependencies_json,
+                    bound_require_post_record, bound_job_id, bound_claim_token, bound_claim_generation,
                     reserved_at, expires_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 1, 0, 0, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 1, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     res_id,
@@ -814,7 +1117,7 @@ class TransactionalQuotaLedger:
                     selected.provider,
                     selected.model_id,
                     selected.quota_pool_id,
-                    project_scope,
+                    eff_proj,
                     operation,
                     post_id,
                     job_id,
@@ -822,8 +1125,20 @@ class TransactionalQuotaLedger:
                     claim_gen,
                     RESERVATION_STATE_RESERVED,
                     est_tokens,
+                    eff_out_allowance,
                     quota_day_key,
                     month_key,
+                    post_id,
+                    operation,
+                    selected.model_id,
+                    expected_privacy_revision,
+                    expected_evidence_revision,
+                    bound_sim_ids_json,
+                    bound_sim_deps_json,
+                    1 if eff_require_post else 0,
+                    job_id,
+                    claim_token,
+                    claim_gen,
                     now_iso,
                     expires_iso,
                     now_iso,
@@ -832,52 +1147,205 @@ class TransactionalQuotaLedger:
             row = conn.execute("SELECT * FROM quota_reservations WHERE reservation_id = ?", (res_id,)).fetchone()
             return self._row_to_reservation(row)
 
+    def _cancel_undispatched_internal(
+        self,
+        reservation_id: str,
+        *,
+        reason: str,
+        now_iso: str,
+    ) -> None:
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                UPDATE quota_reservations
+                SET state = ?,
+                    counted_against_quota = 0,
+                    error_category = ?,
+                    settled_at = ?,
+                    updated_at = ?
+                WHERE reservation_id = ? AND state = ?
+                """,
+                (
+                    RESERVATION_STATE_CANCELLED,
+                    reason[:120],
+                    now_iso,
+                    now_iso,
+                    reservation_id,
+                    RESERVATION_STATE_RESERVED,
+                ),
+            )
+
     def mark_dispatched(
         self,
         reservation_id: str,
         *,
         post_id: str | None = None,
+        operation: str | None = None,
+        model_id: str | None = None,
         expected_privacy_revision: int | None = None,
         expected_evidence_revision: int | None = None,
         job_lease: Any = None,
-        similar_post_ids: Sequence[str] = (),
-        similar_post_dependencies: Sequence[dict[str, Any]] = (),
-        require_post_record: bool = False,
+        similar_post_ids: Sequence[str] | None = None,
+        similar_post_dependencies: Sequence[dict[str, Any]] | None = None,
+        require_post_record: bool | None = None,
         dispatch_timeout_seconds: float | None = None,
         now_utc: datetime | None = None,
+        allow_unknown_limits: bool | None = None,
     ) -> dict[str, Any]:
         """
-        Transitions `reserved -> dispatched` immediately before outbound network I/O.
-        Re-validates containment, privacy, dependency revisions, evidence revisions, and job lease:
-        if any guard fails BEFORE dispatch, atomically cancels the undispatched reservation so capacity
-        is released instead of stranded, then raises cleanly.
+        Atomically transitions `reserved -> dispatched` immediately before outbound network I/O.
+        - Rejects duplicate dispatch authorization cleanly.
+        - Enforces immutable bound authorization context (omitted args cannot weaken original guards;
+          mismatched post IDs, jobs, lease generations, revisions, or dependencies are rejected).
+        - Revalidates active cooldowns, model eligibility, and dispatch-time quota windows (excluding
+          the current reservation from duplicate capacity checks) without holding DB locks across HTTP.
         """
         now_dt = self.now_utc(now_utc)
         now_iso = now_dt.isoformat()
-        timeout_s = max(1.0, float(dispatch_timeout_seconds if dispatch_timeout_seconds is not None else self.settings.quota_reservation_ttl_seconds))
+        timeout_s = max(
+            1.0,
+            float(
+                dispatch_timeout_seconds
+                if dispatch_timeout_seconds is not None
+                else self.settings.quota_reservation_ttl_seconds
+            ),
+        )
         new_expires_iso = (now_dt + timedelta(seconds=timeout_s)).isoformat()
+        eff_allow_unknown = (
+            bool(allow_unknown_limits)
+            if allow_unknown_limits is not None
+            else bool(self.settings.gemini_allow_unknown_quota_dispatch)
+        )
+
+        # Expire stale reservations first so expired undispatched tokens cannot be dispatched
+        self.recover_orphaned_reservations(now_utc=now_dt)
 
         res = self.get_reservation(reservation_id)
         if res is None:
             raise ValueError(f"Unknown quota reservation '{reservation_id}'")
+        if res["state"] != RESERVATION_STATE_RESERVED:
+            raise QuotaRejectedError(
+                f"Cannot dispatch reservation '{reservation_id}' from state '{res['state']}' (duplicate or invalid transition).",
+                reason=f"invalid_state_{res['state']}",
+                error_category="reservation_invalid_state",
+            )
 
-        eff_post_id = post_id if post_id is not None else res["post_id"]
+        # Validate caller args do NOT conflict with bound context
+        caller_jid, caller_tok, caller_gen = _extract_lease_tuple(job_lease)
+        mismatch_reasons: list[str] = []
+        if post_id is not None and post_id != res["bound_post_id"]:
+            mismatch_reasons.append("post_id")
+        if operation is not None and operation != res["bound_operation"]:
+            mismatch_reasons.append("operation")
+        if model_id is not None and model_id != res["bound_model_id"]:
+            mismatch_reasons.append("model_id")
+        if expected_privacy_revision is not None and (
+            res["bound_expected_privacy_revision"] is None
+            or int(expected_privacy_revision) != int(res["bound_expected_privacy_revision"])
+        ):
+            mismatch_reasons.append("expected_privacy_revision")
+        if expected_evidence_revision is not None and (
+            res["bound_expected_evidence_revision"] is None
+            or int(expected_evidence_revision) != int(res["bound_expected_evidence_revision"])
+        ):
+            mismatch_reasons.append("expected_evidence_revision")
+        if job_lease is not None:
+            if res["bound_job_id"] is None:
+                mismatch_reasons.append("job_lease")
+            elif (
+                caller_jid != res["bound_job_id"]
+                or caller_tok != res["bound_claim_token"]
+                or caller_gen != res["bound_claim_generation"]
+            ):
+                mismatch_reasons.append("job_lease")
+
+        if mismatch_reasons:
+            self._cancel_undispatched_internal(
+                reservation_id,
+                reason="authorization_context_mismatch",
+                now_iso=now_iso,
+            )
+            raise QuotaRejectedError(
+                f"Dispatch authorization context mismatch on reservation '{reservation_id}': {', '.join(mismatch_reasons)}.",
+                reason="authorization_context_mismatch",
+                error_category="reservation_invalid_state",
+            )
+
+        # Always enforce the original immutable bound context (merged safely with any non-conflicting extras)
+        eff_post_id = res["bound_post_id"]
+        eff_priv_rev = res["bound_expected_privacy_revision"]
+        eff_ev_rev = res["bound_expected_evidence_revision"]
+        eff_sim_ids = list(res["bound_similar_post_ids"])
+        if similar_post_ids:
+            for sid in similar_post_ids:
+                if sid and sid not in eff_sim_ids:
+                    eff_sim_ids.append(sid)
+        eff_sim_deps = list(res["bound_similar_dependencies"])
+        if similar_post_dependencies:
+            seen_dep_ids = {str(d.get("post_id") or "") for d in eff_sim_deps if isinstance(d, dict)}
+            for dep in similar_post_dependencies:
+                if isinstance(dep, dict) and str(dep.get("post_id") or "") not in seen_dep_ids:
+                    eff_sim_deps.append(dep)
+        eff_require_post = bool(res["bound_require_post_record"] or require_post_record or (eff_post_id is not None))
+        eff_lease = (
+            {
+                "job_id": res["bound_job_id"],
+                "claim_token": res["bound_claim_token"],
+                "claim_generation": res["bound_claim_generation"],
+            }
+            if res["bound_job_id"] is not None
+            else None
+        )
+
         try:
             self._enforce_guards(
-                operation=res["operation"],
-                model_id=res["model_id"],
+                operation=res["bound_operation"],
+                model_id=res["bound_model_id"],
                 post_id=eff_post_id,
-                expected_privacy_revision=expected_privacy_revision,
-                expected_evidence_revision=expected_evidence_revision,
-                job_lease=job_lease,
-                similar_post_ids=similar_post_ids,
-                similar_post_dependencies=similar_post_dependencies,
-                require_post_record=require_post_record,
+                expected_privacy_revision=eff_priv_rev,
+                expected_evidence_revision=eff_ev_rev,
+                job_lease=eff_lease,
+                similar_post_ids=eff_sim_ids,
+                similar_post_dependencies=eff_sim_deps,
+                require_post_record=eff_require_post,
                 now_iso=now_iso,
             )
         except Exception:
-            self.cancel_reservation(reservation_id, reason="blocked_before_dispatch", now_utc=now_dt)
+            self._cancel_undispatched_internal(
+                reservation_id,
+                reason="blocked_before_dispatch",
+                now_iso=now_iso,
+            )
             raise
+
+        # Re-load catalog & validate capacity/cooldowns at dispatch time inside BEGIN IMMEDIATE
+        catalog = load_configured_model_catalog(
+            self.settings,
+            db_entries=self.db.list_model_catalog_entries(provider=res["provider"]),
+        )
+        entry = catalog.get(res["bound_model_id"])
+        ok, rej_reason = is_model_eligible(
+            entry,
+            operation=res["bound_operation"],
+            estimated_input_tokens=int(res["estimated_input_tokens"]),
+            allow_paid_models=self.settings.gemini_allow_paid_models,
+            require_known_limits=False,
+            allow_unknown_limits=True,
+        )
+        if not ok or entry is None:
+            self._cancel_undispatched_internal(
+                reservation_id,
+                reason=rej_reason or "model_ineligible_at_dispatch",
+                now_iso=now_iso,
+            )
+            raise QuotaRejectedError(
+                f"Model '{res['bound_model_id']}' is no longer eligible at dispatch ({rej_reason}).",
+                reason=rej_reason or "ineligible_model",
+                error_category="model_invalid",
+                requires_manual_action=True,
+                model_id=res["bound_model_id"],
+            )
 
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -885,29 +1353,76 @@ class TransactionalQuotaLedger:
             row = conn.execute("SELECT * FROM quota_reservations WHERE reservation_id = ?", (reservation_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Unknown quota reservation '{reservation_id}'")
-            if row["state"] == RESERVATION_STATE_DISPATCHED:
-                return self._row_to_reservation(row)
             if row["state"] != RESERVATION_STATE_RESERVED:
                 raise QuotaRejectedError(
-                    f"Cannot mark reservation '{reservation_id}' dispatched from state '{row['state']}'.",
+                    f"Cannot dispatch reservation '{reservation_id}' from state '{row['state']}'.",
                     reason=f"invalid_state_{row['state']}",
                     error_category="reservation_invalid_state",
                 )
-            conn.execute(
+
+            try:
+                dispatch_day_key, dispatch_month_key = self._validate_capacity_and_cooldowns_conn(
+                    conn,
+                    entry,
+                    project_scope=res["project_scope"],
+                    est_input_tokens=int(res["estimated_input_tokens"]),
+                    est_output_allowance=int(res["reserved_output_token_allowance"]),
+                    allow_unknown_limits=eff_allow_unknown,
+                    now_dt=now_dt,
+                    now_iso=now_iso,
+                    exclude_reservation_id=reservation_id,
+                )
+            except (QuotaRejectedError, BudgetExceededError) as exc:
+                conn.execute(
+                    """
+                    UPDATE quota_reservations
+                    SET state = ?,
+                        counted_against_quota = 0,
+                        error_category = ?,
+                        settled_at = ?,
+                        updated_at = ?
+                    WHERE reservation_id = ? AND state = ?
+                    """,
+                    (
+                        RESERVATION_STATE_CANCELLED,
+                        str(getattr(exc, "reason", None) or getattr(exc, "error_category", None) or "blocked_at_dispatch")[:120],
+                        now_iso,
+                        now_iso,
+                        reservation_id,
+                        RESERVATION_STATE_RESERVED,
+                    ),
+                )
+                conn.commit()
+                raise
+
+            cur = conn.execute(
                 """
                 UPDATE quota_reservations
-                SET state = ?, dispatched_at = ?, expires_at = ?, updated_at = ?
+                SET state = ?,
+                    dispatched_at = ?,
+                    quota_day_key = ?,
+                    month_key = ?,
+                    expires_at = ?,
+                    updated_at = ?
                 WHERE reservation_id = ? AND state = ?
                 """,
                 (
                     RESERVATION_STATE_DISPATCHED,
                     now_iso,
+                    dispatch_day_key,
+                    dispatch_month_key,
                     new_expires_iso,
                     now_iso,
                     reservation_id,
                     RESERVATION_STATE_RESERVED,
                 ),
             )
+            if cur.rowcount == 0:
+                raise QuotaRejectedError(
+                    f"Concurrent state change blocked dispatch of reservation '{reservation_id}'.",
+                    reason="concurrent_dispatch_conflict",
+                    error_category="reservation_invalid_state",
+                )
             updated = conn.execute("SELECT * FROM quota_reservations WHERE reservation_id = ?", (reservation_id,)).fetchone()
             return self._row_to_reservation(updated)
 
@@ -918,7 +1433,6 @@ class TransactionalQuotaLedger:
         reason: str = "cancelled_before_dispatch",
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """Cancels an undispatched reservation idempotently and releases reserved quota."""
         now_iso = self.now_utc(now_utc).isoformat()
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -927,7 +1441,7 @@ class TransactionalQuotaLedger:
                 raise ValueError(f"Unknown quota reservation '{reservation_id}'")
             if row["state"] == RESERVATION_STATE_CANCELLED:
                 return self._row_to_reservation(row)
-            if row["state"] != RESERVATION_STATE_RESERVED:
+            if RESERVATION_STATE_CANCELLED not in PERMITTED_STATE_TRANSITIONS.get(row["state"], frozenset()):
                 raise QuotaRejectedError(
                     f"Cannot cancel reservation '{reservation_id}' in state '{row['state']}'.",
                     reason="cannot_cancel_after_dispatch",
@@ -968,9 +1482,9 @@ class TransactionalQuotaLedger:
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """
-        Idempotently settles a dispatched or unknown_outcome reservation and records actual
-        token consumption ONCE in `usage_ledger` (never double-counting).
-        Even if a worker lost its lease after HTTP dispatch, usage accounting still succeeds.
+        Idempotently settles a `dispatched` or `unknown_outcome` reservation and records
+        actual consumption ONCE in `usage_ledger`. Strictly rejects undispatched `reserved`,
+        `cancelled`, or `failed` reservations.
         """
         now_dt = self.now_utc(now_utc)
         now_iso = now_dt.isoformat()
@@ -979,18 +1493,19 @@ class TransactionalQuotaLedger:
             row = conn.execute("SELECT * FROM quota_reservations WHERE reservation_id = ?", (reservation_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Unknown quota reservation '{reservation_id}'")
-            if row["state"] == RESERVATION_STATE_SETTLED:
+            cur_state = row["state"]
+            if cur_state == RESERVATION_STATE_SETTLED:
                 return self._row_to_reservation(row)
-            if row["state"] == RESERVATION_STATE_CANCELLED:
+            if cur_state == RESERVATION_STATE_RESERVED:
                 raise QuotaRejectedError(
-                    f"Cannot settle cancelled reservation '{reservation_id}'.",
-                    reason="cannot_settle_cancelled",
+                    f"Cannot settle undispatched reservation '{reservation_id}' (state='reserved'). Call mark_dispatched first.",
+                    reason="cannot_settle_undispatched",
                     error_category="reservation_invalid_state",
                 )
-            if row["state"] == RESERVATION_STATE_FAILED:
+            if RESERVATION_STATE_SETTLED not in PERMITTED_STATE_TRANSITIONS.get(cur_state, frozenset()):
                 raise QuotaRejectedError(
-                    f"Cannot settle already-failed reservation '{reservation_id}'.",
-                    reason="cannot_settle_failed",
+                    f"Cannot settle reservation '{reservation_id}' from state '{cur_state}'.",
+                    reason=f"cannot_settle_{cur_state}",
                     error_category="reservation_invalid_state",
                 )
 
@@ -1021,7 +1536,7 @@ class TransactionalQuotaLedger:
                     provider_event_recorded = CASE WHEN ? = 1 THEN 1 ELSE provider_event_recorded END,
                     settled_at = ?,
                     updated_at = ?
-                WHERE reservation_id = ?
+                WHERE reservation_id = ? AND state IN ('dispatched', 'unknown_outcome')
                 """,
                 (
                     RESERVATION_STATE_SETTLED,
@@ -1037,7 +1552,7 @@ class TransactionalQuotaLedger:
             )
 
             if should_write_ledger:
-                ledger_month = now_dt.strftime("%Y-%m")
+                ledger_month = str(row["month_key"] or now_dt.strftime("%Y-%m"))
                 ledger_day = now_dt.strftime("%Y-%m-%d")
                 conn.execute(
                     """
@@ -1098,29 +1613,34 @@ class TransactionalQuotaLedger:
     ) -> dict[str, Any]:
         """
         Idempotently records a post-dispatch failure conservatively (`counted_against_quota=1`,
-        `usage_ledger_recorded=0`) and applies structured cooldown rules.
+        preserving request & input-token consumption across rolling, daily, and monthly budgets).
+        Strictly rejects undispatched `reserved`, `settled`, or `cancelled` reservations.
         """
         now_dt = self.now_utc(now_utc)
         now_iso = now_dt.isoformat()
-        safe_err = sanitize_error_message(error_message, [*secrets_to_redact, self.settings.gemini_api_key, self.settings.api_token])[:300]
+        safe_err = sanitize_error_message(
+            error_message,
+            [*secrets_to_redact, self.settings.gemini_api_key, self.settings.api_token],
+        )[:300]
 
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM quota_reservations WHERE reservation_id = ?", (reservation_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Unknown quota reservation '{reservation_id}'")
-            if row["state"] == RESERVATION_STATE_FAILED:
+            cur_state = row["state"]
+            if cur_state == RESERVATION_STATE_FAILED:
                 return self._row_to_reservation(row)
-            if row["state"] == RESERVATION_STATE_SETTLED:
+            if cur_state == RESERVATION_STATE_RESERVED:
                 raise QuotaRejectedError(
-                    f"Cannot mark already-settled reservation '{reservation_id}' failed.",
-                    reason="cannot_fail_settled",
+                    f"Cannot mark undispatched reservation '{reservation_id}' failed (state='reserved'). Use cancel_reservation instead.",
+                    reason="cannot_fail_undispatched",
                     error_category="reservation_invalid_state",
                 )
-            if row["state"] == RESERVATION_STATE_CANCELLED:
+            if RESERVATION_STATE_FAILED not in PERMITTED_STATE_TRANSITIONS.get(cur_state, frozenset()):
                 raise QuotaRejectedError(
-                    f"Cannot mark cancelled reservation '{reservation_id}' failed.",
-                    reason="cannot_fail_cancelled",
+                    f"Cannot mark reservation '{reservation_id}' failed from state '{cur_state}'.",
+                    reason=f"cannot_fail_{cur_state}",
                     error_category="reservation_invalid_state",
                 )
 
@@ -1137,7 +1657,7 @@ class TransactionalQuotaLedger:
                     provider_event_recorded = CASE WHEN ? = 1 THEN 1 ELSE provider_event_recorded END,
                     settled_at = ?,
                     updated_at = ?
-                WHERE reservation_id = ?
+                WHERE reservation_id = ? AND state IN ('dispatched', 'unknown_outcome')
                 """,
                 (
                     RESERVATION_STATE_FAILED,
@@ -1151,7 +1671,11 @@ class TransactionalQuotaLedger:
                 ),
             )
             if should_write_event:
-                outcome = "rate_limited" if error_category in ("rate_limit", "daily_quota_exhausted", "quota_exhausted") else "failed"
+                outcome = (
+                    "rate_limited"
+                    if error_category in ("rate_limit", "daily_quota_exhausted", "quota_exhausted")
+                    else "failed"
+                )
                 conn.execute(
                     """
                     INSERT INTO provider_call_events (
@@ -1193,6 +1717,7 @@ class TransactionalQuotaLedger:
                 provider=out_res["provider"],
                 model_id=out_res["model_id"],
                 quota_pool_id=out_res["quota_pool_id"],
+                project_scope=out_res["project_scope"],
                 error_category=error_category,
                 reason=safe_err or error_category,
                 retry_after_seconds=retry_after_seconds,
@@ -1208,6 +1733,7 @@ class TransactionalQuotaLedger:
         provider: str,
         model_id: str,
         quota_pool_id: str = DEFAULT_GEMINI_QUOTA_POOL_ID,
+        project_scope: str | None = None,
         error_category: str,
         reason: str,
         retry_after_seconds: float | None = None,
@@ -1216,15 +1742,15 @@ class TransactionalQuotaLedger:
         now_utc: datetime | None = None,
         minimum_backoff_seconds: float = 15.0,
     ) -> dict[str, Any]:
-        """
-        Persists cooldown/suspension state across restarts without causing retry storms or
-        draining alternative models when quota scope is unknown or pool-shared.
-        """
         now_dt = self.now_utc(now_utc)
         now_iso = now_dt.isoformat()
-        clean_reason = sanitize_error_message(reason, [self.settings.gemini_api_key, self.settings.api_token])[:300] or error_category
+        clean_reason = (
+            sanitize_error_message(reason, [self.settings.gemini_api_key, self.settings.api_token])[:300]
+            or error_category
+        )
         norm_scope = (quota_scope or "unknown").strip().lower()
         scope_unknown = norm_scope in ("unknown", "")
+        eff_proj = (project_scope or self.settings.gemini_project_scope).strip() or "default"
 
         requires_manual = error_category in ("auth_error", "billing_or_permission", "model_invalid")
         if error_category in ("auth_error", "billing_or_permission"):
@@ -1248,19 +1774,24 @@ class TransactionalQuotaLedger:
                 cd_scope, target_key = "model", model_id
             elif norm_scope == "pool":
                 cd_scope, target_key = "pool", quota_pool_id
+            elif norm_scope == "project":
+                cd_scope, target_key = "project", eff_proj
             else:
-                # Unknown or provider-wide quota scope -> block entire provider cleanly so other models are NOT drained!
                 cd_scope, target_key = "provider", provider
         else:
             default_wait = 60.0 if error_category in ("rate_limit", "service_overload", "unknown_quota") else 30.0
-            eff_delay = max(float(minimum_backoff_seconds), float(retry_after_seconds if retry_after_seconds is not None else default_wait))
+            eff_delay = max(
+                float(minimum_backoff_seconds),
+                float(retry_after_seconds if retry_after_seconds is not None else default_wait),
+            )
             cooldown_until = (now_dt + timedelta(seconds=eff_delay)).isoformat()
             if norm_scope == "model_isolated":
                 cd_scope, target_key = "model", model_id
             elif norm_scope == "pool":
                 cd_scope, target_key = "pool", quota_pool_id
+            elif norm_scope == "project":
+                cd_scope, target_key = "project", eff_proj
             else:
-                # Never assume distinct models are independent when quota scope is unknown
                 cd_scope, target_key = "provider", provider
 
         with self.db.connect() as conn:

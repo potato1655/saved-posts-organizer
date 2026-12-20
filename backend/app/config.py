@@ -53,21 +53,89 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.8-flash"
-    # Optional user-entered Google AI Studio ceilings for observability (never invented automatically)
+    # Optional user-entered Google AI Studio ceilings for observability/enforcement (never invented automatically)
     gemini_rpm_limit: int | None = None
     gemini_tpm_limit: int | None = None
     gemini_rpd_limit: int | None = None
+    gemini_project_scope: str = "default"
+    gemini_project_rpm_limit: int | None = None
+    gemini_project_tpm_limit: int | None = None
+    gemini_project_rpd_limit: int | None = None
     gemini_quota_reset_timezone: str = "America/Los_Angeles"
     gemini_model_catalog_json: str = ""
     gemini_allow_paid_models: bool = False
+    gemini_allow_unknown_quota_dispatch: bool = False
+    gemini_unknown_quota_max_inflight: int = 1
+    gemini_default_output_token_allowance: int = 256
     quota_reservation_ttl_seconds: float = 120.0
 
-    @field_validator("gemini_rpm_limit", "gemini_tpm_limit", "gemini_rpd_limit", mode="before")
+    @field_validator(
+        "gemini_rpm_limit",
+        "gemini_tpm_limit",
+        "gemini_rpd_limit",
+        "gemini_project_rpm_limit",
+        "gemini_project_tpm_limit",
+        "gemini_project_rpd_limit",
+        mode="before",
+    )
     @classmethod
     def _empty_limit_to_none(cls, value: object) -> int | None:
         if value is None or (isinstance(value, str) and not value.strip()):
             return None
-        return int(value)  # type: ignore[arg-type]
+        if isinstance(value, bool):
+            raise ValueError("Quota ceiling cannot be a boolean; provide a positive integer.")
+        if isinstance(value, float):
+            raise ValueError("Quota ceiling must be a positive integer, not a float.")
+        try:
+            parsed = int(value) if isinstance(value, int) else int(str(value).strip(), 10)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid positive integer quota ceiling: {value!r}") from exc
+        if parsed <= 0:
+            raise ValueError(f"Quota ceiling must be > 0, got {parsed}.")
+        return parsed
+
+    @field_validator("gemini_allow_paid_models", "gemini_allow_unknown_quota_dispatch", mode="before")
+    @classmethod
+    def _strict_bool_flags(cls, value: object) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int) and value in (0, 1):
+            return bool(value)
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ("true", "1", "yes"):
+                return True
+            if low in ("false", "0", "no"):
+                return False
+        raise ValueError(f"Invalid boolean flag value: {value!r}")
+
+    @field_validator("gemini_project_scope")
+    @classmethod
+    def _validate_project_scope(cls, value: str) -> str:
+        clean = (value or "").strip()
+        if not clean:
+            raise ValueError("gemini_project_scope cannot be empty.")
+        return clean
+
+    @field_validator("gemini_unknown_quota_max_inflight", mode="before")
+    @classmethod
+    def _validate_unknown_inflight(cls, value: object) -> int:
+        if isinstance(value, bool) or isinstance(value, float):
+            raise ValueError("gemini_unknown_quota_max_inflight must be a positive integer.")
+        parsed = int(value) if isinstance(value, int) else int(str(value).strip(), 10)
+        if parsed <= 0:
+            raise ValueError("gemini_unknown_quota_max_inflight must be > 0.")
+        return parsed
+
+    @field_validator("gemini_default_output_token_allowance", mode="before")
+    @classmethod
+    def _validate_output_allowance(cls, value: object) -> int:
+        if isinstance(value, bool) or isinstance(value, float):
+            raise ValueError("gemini_default_output_token_allowance must be a non-negative integer.")
+        parsed = int(value) if isinstance(value, int) else int(str(value).strip(), 10)
+        if parsed < 0:
+            raise ValueError("gemini_default_output_token_allowance must be >= 0.")
+        return parsed
 
     # Privacy controls for outbound cloud LLM & web-search calls
     cloud_share_personal_annotations: bool = False

@@ -41,7 +41,7 @@ def test_offline_model_catalog_excludes_unknown_unverified_and_paid_models(tmp_p
     db = Database(tmp_path / "catalog.db")
     db.init_schema()
 
-    # Migration 6 seeded verified free-tier baseline entries with uninvented (None) limits
+    # Migration 6/7 seeded known metadata only with unverified defaults and uninvented (None) limits
     rows = db.list_model_catalog_entries("gemini")
     ids = {r["model_id"] for r in rows}
     assert {"gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"}.issubset(ids)
@@ -49,7 +49,26 @@ def test_offline_model_catalog_excludes_unknown_unverified_and_paid_models(tmp_p
         assert r["rpm_limit"] is None
         assert r["tpm_limit"] is None
         assert r["rpd_limit"] is None
+        assert r["verified"] is False
+        assert r["free_tier_eligible"] is False
+        assert r["verified_at"] is None
         assert r["quota_pool_id"] == DEFAULT_GEMINI_QUOTA_POOL_ID
+
+    # Explicitly verify baseline test entries so verified vs unverified distinction is tested cleanly
+    for mid, tier in (("gemini-2.5-flash-lite", 10), ("gemini-2.5-flash", 20), ("gemini-2.5-pro", 30)):
+        db.upsert_model_catalog_entry(
+            ModelCatalogEntry(
+                model_id=mid,
+                display_name=mid,
+                supports_vision=True,
+                context_token_limit=1_048_576,
+                output_token_limit=65_536,
+                free_tier_eligible=True,
+                verified=True,
+                priority_tier=tier,
+                config_source="user_verified",
+            ).to_db_dict()
+        )
 
     # Discovery metadata MUST NOT make an unknown model verified or free-tier eligible
     discovered = make_unverified_discovered_entry(
@@ -115,6 +134,17 @@ def test_concurrent_quota_reservations_never_oversubscribe(tmp_path: Path):
     db_file = tmp_path / "concurrent_quota.db"
     db = Database(db_file)
     db.init_schema()
+    for mid in ("gemini-2.5-flash", "gemini-2.5-pro"):
+        db.upsert_model_catalog_entry(
+            ModelCatalogEntry(
+                model_id=mid,
+                display_name=mid,
+                supports_vision=True,
+                free_tier_eligible=True,
+                verified=True,
+                config_source="user_verified",
+            ).to_db_dict()
+        )
     db.upsert_model_catalog_entry(
         ModelCatalogEntry(
             model_id="gemini-2.5-flash",
@@ -168,6 +198,17 @@ def test_concurrent_quota_reservations_never_oversubscribe(tmp_path: Path):
 def test_rolling_60s_rpm_input_tpm_shared_pool_and_monthly_budget(tmp_path: Path):
     db = Database(tmp_path / "windows.db")
     db.init_schema()
+    for mid in ("gemini-2.5-flash", "gemini-2.5-pro"):
+        db.upsert_model_catalog_entry(
+            ModelCatalogEntry(
+                model_id=mid,
+                display_name=mid,
+                supports_vision=True,
+                free_tier_eligible=True,
+                verified=True,
+                config_source="user_verified",
+            ).to_db_dict()
+        )
 
     clock_state = {"now": datetime(2026, 12, 19, 15, 0, 0, tzinfo=timezone.utc)}
     settings = Settings(
@@ -176,6 +217,7 @@ def test_rolling_60s_rpm_input_tpm_shared_pool_and_monthly_budget(tmp_path: Path
         gemini_rpm_limit=4,
         gemini_tpm_limit=1000,
         gemini_rpd_limit=10,
+        gemini_default_output_token_allowance=0,
         monthly_request_budget=4,
         monthly_token_budget=2500,
     )
@@ -232,6 +274,16 @@ def test_rolling_60s_rpm_input_tpm_shared_pool_and_monthly_budget(tmp_path: Path
 def test_pacific_daily_reset_and_dst_transitions(tmp_path: Path):
     db = Database(tmp_path / "dst.db")
     db.init_schema()
+    db.upsert_model_catalog_entry(
+        ModelCatalogEntry(
+            model_id="gemini-2.5-flash",
+            display_name="Gemini 2.5 Flash",
+            supports_vision=True,
+            free_tier_eligible=True,
+            verified=True,
+            config_source="user_verified",
+        ).to_db_dict()
+    )
 
     # Check Windows/stdlib Pacific DST behavior cleanly for Spring Forward (23h) and Fall Back (25h)
     tz = resolve_quota_timezone("America/Los_Angeles")
@@ -283,6 +335,17 @@ def test_expiry_crash_recovery_unknown_outcomes_and_cooldown_persistence(tmp_pat
     db_file = tmp_path / "recovery_cooldown.db"
     db = Database(db_file)
     db.init_schema()
+    for mid in ("gemini-2.5-flash", "gemini-2.5-pro"):
+        db.upsert_model_catalog_entry(
+            ModelCatalogEntry(
+                model_id=mid,
+                display_name=mid,
+                supports_vision=True,
+                free_tier_eligible=True,
+                verified=True,
+                config_source="user_verified",
+            ).to_db_dict()
+        )
 
     clock_state = {"now": datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc)}
     settings = Settings(
@@ -339,7 +402,9 @@ def test_expiry_crash_recovery_unknown_outcomes_and_cooldown_persistence(tmp_pat
     )
     assert failed["state"] == RESERVATION_STATE_FAILED
     assert failed["counted_against_quota"] is True
-    assert get_budget_status(db, settings).monthly_requests_used == 1  # failed did NOT write usage_ledger
+    bstat_after_fail = get_budget_status(db, settings)
+    assert bstat_after_fail.monthly_requests_used == 2  # 1 settled + 1 post-dispatch failed both count against budget
+    assert bstat_after_fail.total_llm_requests_used == 1  # failed did NOT write usage_ledger
 
     # Simulate process restart with new Database & ledger instance
     db_restarted = Database(db_file)
@@ -406,6 +471,16 @@ def test_expiry_crash_recovery_unknown_outcomes_and_cooldown_persistence(tmp_pat
 def test_quota_guards_containment_privacy_dependencies_evidence_and_lease_loss(tmp_path: Path):
     db = Database(tmp_path / "guards.db")
     db.init_schema()
+    db.upsert_model_catalog_entry(
+        ModelCatalogEntry(
+            model_id="gemini-2.5-flash",
+            display_name="Gemini 2.5 Flash",
+            supports_vision=True,
+            free_tier_eligible=True,
+            verified=True,
+            config_source="user_verified",
+        ).to_db_dict()
+    )
 
     post_pub, _ = db.upsert_captured_post(PostCaptureRequest(url="https://www.instagram.com/p/QGUARD_PUB/", caption="Public post"))
     sim_post, _ = db.upsert_captured_post(PostCaptureRequest(url="https://www.instagram.com/p/QGUARD_SIM/", caption="Similar"))
@@ -543,6 +618,17 @@ def test_migration_v6_idempotency_and_existing_data_preservation(tmp_path: Path)
     db_file = tmp_path / "mig6_preserve.db"
     db = Database(db_file)
     db.init_schema()
+    for mid in ("gemini-2.5-flash", "gemini-2.5-pro"):
+        db.upsert_model_catalog_entry(
+            ModelCatalogEntry(
+                model_id=mid,
+                display_name=mid,
+                supports_vision=True,
+                free_tier_eligible=True,
+                verified=True,
+                config_source="user_verified",
+            ).to_db_dict()
+        )
     p, _ = db.upsert_captured_post(PostCaptureRequest(url="https://www.instagram.com/p/MIG6_KEEP/", caption="Preserve me"))
     db.record_usage("gemini", "gemini-2.5-flash", tokens_used=321, post_id=p["id"])
 
@@ -558,7 +644,7 @@ def test_migration_v6_idempotency_and_existing_data_preservation(tmp_path: Path)
         assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         migs = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert migs == [1, 2, 3, 4, 5, 6]
+        assert migs == [1, 2, 3, 4, 5, 6, 7]
         assert db.get_post(p["id"])["caption"] == "Preserve me"
         assert db.get_monthly_usage(providers=("gemini",)) == {"requests": 1, "tokens": 321}
         assert len(db.list_model_catalog_entries("gemini")) >= 3

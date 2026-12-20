@@ -402,6 +402,7 @@ class Database:
                     state TEXT NOT NULL,
                     requests_reserved INTEGER NOT NULL DEFAULT 1,
                     estimated_input_tokens INTEGER NOT NULL DEFAULT 0,
+                    reserved_output_token_allowance INTEGER NOT NULL DEFAULT 0,
                     actual_input_tokens INTEGER,
                     actual_output_tokens INTEGER,
                     actual_total_tokens INTEGER,
@@ -410,6 +411,17 @@ class Database:
                     counted_against_quota INTEGER NOT NULL DEFAULT 1,
                     usage_ledger_recorded INTEGER NOT NULL DEFAULT 0,
                     provider_event_recorded INTEGER NOT NULL DEFAULT 0,
+                    bound_post_id TEXT,
+                    bound_operation TEXT NOT NULL DEFAULT 'llm_call',
+                    bound_model_id TEXT NOT NULL DEFAULT '',
+                    bound_expected_privacy_revision INTEGER,
+                    bound_expected_evidence_revision INTEGER,
+                    bound_similar_post_ids_json TEXT NOT NULL DEFAULT '[]',
+                    bound_similar_dependencies_json TEXT NOT NULL DEFAULT '[]',
+                    bound_require_post_record INTEGER NOT NULL DEFAULT 0,
+                    bound_job_id INTEGER,
+                    bound_claim_token TEXT,
+                    bound_claim_generation INTEGER,
                     error_category TEXT,
                     http_status INTEGER,
                     retry_after_seconds REAL,
@@ -422,8 +434,21 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_qres_state_expires ON quota_reservations(state, expires_at);
                 CREATE INDEX IF NOT EXISTS idx_qres_pool_day ON quota_reservations(quota_pool_id, quota_day_key, state);
+                CREATE INDEX IF NOT EXISTS idx_qres_project_day ON quota_reservations(project_scope, quota_day_key, state);
                 CREATE INDEX IF NOT EXISTS idx_qres_provider_model_time ON quota_reservations(provider, model_id, reserved_at);
                 CREATE INDEX IF NOT EXISTS idx_qres_month_state ON quota_reservations(month_key, state);
+
+                CREATE TABLE IF NOT EXISTS quota_pools (
+                    quota_pool_id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL DEFAULT 'gemini',
+                    project_scope TEXT NOT NULL DEFAULT 'default',
+                    rpm_limit INTEGER,
+                    tpm_limit INTEGER,
+                    rpd_limit INTEGER,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS quota_cooldowns (
                     scope TEXT NOT NULL,
@@ -716,6 +741,65 @@ class Database:
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (6, ?, ?)",
             ("phase2b2_model_catalog_and_quota_ledger", now),
+        )
+
+        # Migration 7: Phase 2B.2.1A bound reservation authorization, output token allowance,
+        # project/pool limits, and non-fabricated catalog defaults (preserving user overrides).
+        mig7_done = conn.execute("SELECT 1 FROM schema_migrations WHERE version = 7").fetchone() is not None
+        self._ensure_table_columns(
+            conn,
+            "quota_reservations",
+            [
+                ("reserved_output_token_allowance", "INTEGER NOT NULL DEFAULT 0"),
+                ("bound_post_id", "TEXT"),
+                ("bound_operation", "TEXT NOT NULL DEFAULT 'llm_call'"),
+                ("bound_model_id", "TEXT NOT NULL DEFAULT ''"),
+                ("bound_expected_privacy_revision", "INTEGER"),
+                ("bound_expected_evidence_revision", "INTEGER"),
+                ("bound_similar_post_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("bound_similar_dependencies_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("bound_require_post_record", "INTEGER NOT NULL DEFAULT 0"),
+                ("bound_job_id", "INTEGER"),
+                ("bound_claim_token", "TEXT"),
+                ("bound_claim_generation", "INTEGER"),
+            ],
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_qres_project_day ON quota_reservations(project_scope, quota_day_key, state)"
+        )
+        if not mig7_done:
+            # Backfill legacy Migration 6 reservation rows safely
+            conn.execute(
+                """
+                UPDATE quota_reservations
+                SET bound_post_id = COALESCE(bound_post_id, post_id),
+                    bound_operation = CASE WHEN TRIM(COALESCE(bound_operation, '')) = '' THEN operation ELSE bound_operation END,
+                    bound_model_id = CASE WHEN TRIM(COALESCE(bound_model_id, '')) = '' THEN model_id ELSE bound_model_id END,
+                    bound_job_id = COALESCE(bound_job_id, job_id),
+                    bound_claim_token = COALESCE(bound_claim_token, claim_token),
+                    bound_claim_generation = COALESCE(bound_claim_generation, claim_generation)
+                """
+            )
+            # Clear uncustomized Phase 2B.2.1 fabricated builtin verification defaults while
+            # strictly preserving any user-configured limits or explicitly verified overrides.
+            conn.execute(
+                """
+                UPDATE model_catalog
+                SET verified = 0,
+                    free_tier_eligible = 0,
+                    verified_at = NULL,
+                    config_source = 'builtin_metadata',
+                    notes = 'Known model metadata only; requires explicit project verification and quota limits before automatic selection.'
+                WHERE config_source = 'builtin_catalog'
+                  AND verified_at = '2026-12-19T00:00:00+00:00'
+                  AND rpm_limit IS NULL
+                  AND tpm_limit IS NULL
+                  AND rpd_limit IS NULL
+                """
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (7, ?, ?)",
+            ("phase2b2_quota_hardening_v2", now),
         )
 
     def ping(self) -> bool:
@@ -3109,6 +3193,34 @@ class Database:
             "total": {"requests": total_reqs, "tokens": total_toks},
         }
 
+    def get_unrecorded_cloud_reservation_usage(self, month_key: str | None = None) -> dict[str, int]:
+        if month_key is None:
+            month_key = datetime.now(timezone.utc).strftime("%Y-%m")
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(requests_reserved), 0) AS reqs,
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN state = 'failed' THEN estimated_input_tokens
+                                ELSE estimated_input_tokens + COALESCE(reserved_output_token_allowance, 0)
+                            END
+                        ),
+                        0
+                    ) AS toks
+                FROM quota_reservations
+                WHERE month_key = ?
+                  AND LOWER(provider) = 'gemini'
+                  AND counted_against_quota = 1
+                  AND usage_ledger_recorded = 0
+                  AND state IN ('reserved', 'dispatched', 'unknown_outcome', 'failed')
+                """,
+                (month_key,),
+            ).fetchone()
+            return {"requests": int(row["reqs"] or 0), "tokens": int(row["toks"] or 0)}
+
     def get_daily_moves_count(self, day_key: str | None = None) -> int:
         if day_key is None:
             day_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -3712,9 +3824,15 @@ class Database:
             return self._row_to_model_catalog_dict(row) if row else None
 
     def upsert_model_catalog_entry(self, entry_data: dict[str, Any]) -> dict[str, Any]:
+        from app.providers.model_catalog import ModelCatalogEntry
+
+        validated = ModelCatalogEntry.from_mapping(
+            entry_data,
+            default_source=str(entry_data.get("config_source") or "sqlite_catalog"),
+        ).to_db_dict()
         now = utc_now_iso()
-        model_id = str(entry_data["model_id"]).strip()
-        ops = entry_data.get("supported_operations") or []
+        model_id = validated["model_id"]
+        ops = validated["supported_operations"]
         with self.connect() as conn:
             conn.execute(
                 """
@@ -3751,32 +3869,82 @@ class Database:
                 """,
                 (
                     model_id,
-                    str(entry_data.get("display_name") or model_id),
-                    str(entry_data.get("provider") or "gemini").lower(),
-                    1 if entry_data.get("supports_text", True) else 0,
-                    1 if entry_data.get("supports_vision", False) else 0,
-                    1 if entry_data.get("supports_structured_json", True) else 0,
+                    validated["display_name"],
+                    validated["provider"],
+                    1 if validated["supports_text"] else 0,
+                    1 if validated["supports_vision"] else 0,
+                    1 if validated["supports_structured_json"] else 0,
                     _json_dumps(list(ops)),
-                    entry_data.get("context_token_limit"),
-                    entry_data.get("output_token_limit"),
-                    1 if entry_data.get("free_tier_eligible", False) else 0,
-                    1 if entry_data.get("is_paid_only", False) else 0,
-                    1 if entry_data.get("enabled", True) else 0,
-                    1 if entry_data.get("verified", False) else 0,
-                    str(entry_data.get("quota_pool_id") or "gemini:default_project_pool"),
-                    entry_data.get("rpm_limit"),
-                    entry_data.get("tpm_limit"),
-                    entry_data.get("rpd_limit"),
-                    int(entry_data.get("priority_tier", 100)),
-                    str(entry_data.get("config_source") or "sqlite_catalog"),
-                    entry_data.get("verified_at"),
-                    str(entry_data.get("notes") or ""),
+                    validated["context_token_limit"],
+                    validated["output_token_limit"],
+                    1 if validated["free_tier_eligible"] else 0,
+                    1 if validated["is_paid_only"] else 0,
+                    1 if validated["enabled"] else 0,
+                    1 if validated["verified"] else 0,
+                    validated["quota_pool_id"],
+                    validated["rpm_limit"],
+                    validated["tpm_limit"],
+                    validated["rpd_limit"],
+                    int(validated["priority_tier"]),
+                    validated["config_source"],
+                    validated["verified_at"],
+                    validated["notes"],
                     now,
                     now,
                 ),
             )
             row = conn.execute("SELECT * FROM model_catalog WHERE model_id = ?", (model_id,)).fetchone()
             return self._row_to_model_catalog_dict(row)
+
+    def upsert_quota_pool(
+        self,
+        quota_pool_id: str,
+        *,
+        provider: str = "gemini",
+        project_scope: str = "default",
+        rpm_limit: int | None = None,
+        tpm_limit: int | None = None,
+        rpd_limit: int | None = None,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        from app.providers.model_catalog import parse_strict_pool_id, parse_strict_positive_int, parse_strict_provider
+
+        clean_pool = parse_strict_pool_id(quota_pool_id)
+        clean_prov = parse_strict_provider(provider)
+        clean_proj = (project_scope or "").strip() or "default"
+        rpm = parse_strict_positive_int(rpm_limit, field_name="rpm_limit")
+        tpm = parse_strict_positive_int(tpm_limit, field_name="tpm_limit")
+        rpd = parse_strict_positive_int(rpd_limit, field_name="rpd_limit")
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO quota_pools (
+                    quota_pool_id, provider, project_scope, rpm_limit, tpm_limit, rpd_limit, notes, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(quota_pool_id) DO UPDATE SET
+                    provider = excluded.provider,
+                    project_scope = excluded.project_scope,
+                    rpm_limit = excluded.rpm_limit,
+                    tpm_limit = excluded.tpm_limit,
+                    rpd_limit = excluded.rpd_limit,
+                    notes = excluded.notes,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_pool, clean_prov, clean_proj, rpm, tpm, rpd, notes[:300], now, now),
+            )
+            row = conn.execute("SELECT * FROM quota_pools WHERE quota_pool_id = ?", (clean_pool,)).fetchone()
+            return dict(row)
+
+    def get_quota_pool(self, quota_pool_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM quota_pools WHERE quota_pool_id = ?", (quota_pool_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_quota_pools(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM quota_pools ORDER BY quota_pool_id ASC").fetchall()
+            return [dict(r) for r in rows]
 
     def renew_job_lease(
         self,

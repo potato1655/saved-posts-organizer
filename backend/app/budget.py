@@ -82,6 +82,9 @@ def get_budget_status(db: Database, settings: Settings) -> BudgetStatus:
 
     cloud_reqs = sum(int((by_provider.get(p) or {}).get("requests", 0)) for p in CLOUD_LLM_PROVIDERS)
     cloud_toks = sum(int((by_provider.get(p) or {}).get("tokens", 0)) for p in CLOUD_LLM_PROVIDERS)
+    pending_cloud = db.get_unrecorded_cloud_reservation_usage(breakdown.get("month_key"))
+    cloud_reqs += int(pending_cloud.get("requests", 0))
+    cloud_toks += int(pending_cloud.get("tokens", 0))
     local_reqs = sum(int((by_provider.get(p) or {}).get("requests", 0)) for p in LOCAL_LLM_PROVIDERS)
     local_toks = sum(int((by_provider.get(p) or {}).get("tokens", 0)) for p in LOCAL_LLM_PROVIDERS)
     mock_reqs = sum(int((by_provider.get(p) or {}).get("requests", 0)) for p in MOCK_LLM_PROVIDERS)

@@ -765,7 +765,7 @@ def test_migration_idempotency_conflict_safety_and_recovery_dry_run_api(tmp_path
         assert c.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         assert c.execute("PRAGMA foreign_key_check").fetchall() == []
         migs = [r[0] for r in c.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert migs == [1, 2, 3, 4, 5, 6]
+        assert migs == [1, 2, 3, 4, 5, 6, 7]
         assert db.get_post("p1")["user_note"] == "keep note"
         assert db.get_post("p1")["platform_post_id"] == "OLD1"
 
