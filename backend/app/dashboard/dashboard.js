@@ -436,6 +436,19 @@
       renderActivityFailures($("recent-failures-list"), summary.recent_failures || []);
     }
 
+    function formatUsageProvenanceLabel(value) {
+      switch (String(value || "").trim().toLowerCase()) {
+        case "provider_reported":
+          return "Provider reported";
+        case "partially_estimated":
+          return "Partially estimated";
+        case "estimated":
+          return "Estimated";
+        default:
+          return "Unknown";
+      }
+    }
+
     function renderProviderEventsTable(container, events, showPostColumn) {
       if (!container) return;
       container.textContent = "";
@@ -460,7 +473,7 @@
                 Utils.createEl(doc, "th", { text: "Operation" }),
                 Utils.createEl(doc, "th", { text: "Provider & Model" }),
                 Utils.createEl(doc, "th", { text: "Outcome" }),
-                Utils.createEl(doc, "th", { text: "Tokens (Actual / Est In)" }),
+                Utils.createEl(doc, "th", { text: "Tokens (Recorded Total / Est In)" }),
                 Utils.createEl(doc, "th", { text: "Latency / Cooldown / Error" }),
               ],
             }),
@@ -519,7 +532,7 @@
               ],
             }),
             Utils.createEl(doc, "td", {
-              text: `${ev.actual_tokens ?? 0} actual / ${ev.estimated_input_tokens ?? 0} est`,
+              text: `${ev.actual_tokens ?? 0} total (${formatUsageProvenanceLabel(ev.usage_provenance)}) / ${ev.estimated_input_tokens ?? 0} est in`,
             }),
             Utils.createEl(doc, "td", { children: errChildren }),
           ],
@@ -630,7 +643,7 @@
                     Utils.createEl(doc, "th", { text: "Provider / Model" }),
                     Utils.createEl(doc, "th", { text: "Calls" }),
                     Utils.createEl(doc, "th", { text: "OK / 429 / Deferred / Fail" }),
-                    Utils.createEl(doc, "th", { text: "Tokens (Actual / Est)" }),
+                    Utils.createEl(doc, "th", { text: "Tokens (Recorded Total / Est In)" }),
                   ],
                 }),
               ],
@@ -654,14 +667,14 @@
                     text: `${m.success_calls ?? 0} / ${m.rate_limited_calls ?? 0} / ${m.deferred_calls ?? 0} / ${m.failed_calls ?? 0}`,
                   }),
                   Utils.createEl(doc, "td", {
-                    text: `${m.actual_tokens ?? 0} / ${m.estimated_input_tokens ?? 0}`,
                     children: [
-                      (m.estimated_calls || m.partially_estimated_calls || m.unknown_provenance_calls)
-                        ? Utils.createEl(doc, "div", {
-                            className: "muted-meta",
-                            text: `rep:${m.provider_reported_calls ?? 0} part:${m.partially_estimated_calls ?? 0} est:${m.estimated_calls ?? 0} unk:${m.unknown_provenance_calls ?? 0}`,
-                          })
-                        : null,
+                      Utils.createEl(doc, "div", {
+                        text: `${m.actual_tokens ?? 0} total / ${m.estimated_input_tokens ?? 0} est in`,
+                      }),
+                      Utils.createEl(doc, "div", {
+                        className: "muted-meta",
+                        text: `Provider reported: ${m.provider_reported_calls ?? 0} · Partially estimated: ${m.partially_estimated_calls ?? 0} · Estimated: ${m.estimated_calls ?? 0} · Unknown: ${m.unknown_provenance_calls ?? 0}`,
+                      }),
                     ],
                   }),
                 ],

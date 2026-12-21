@@ -205,12 +205,25 @@ class GeminiProvider(LLMProvider):
                 if parsed_delay is not None:
                     retry_after = parsed_delay
             elif "QuotaFailure" in dtype:
-                for viol in detail.get("violations") or []:
-                    if isinstance(viol, dict):
-                        if viol.get("quotaId"):
-                            quota_ids.append(str(viol["quotaId"]))
-                        if viol.get("quotaMetric"):
-                            quota_metrics.append(str(viol["quotaMetric"]))
+                raw_violations = detail.get("violations")
+                if not isinstance(raw_violations, list) or len(raw_violations) == 0:
+                    quota_metrics.append("unknown_quota_violation")
+                    continue
+                for viol in raw_violations:
+                    if not isinstance(viol, dict):
+                        quota_metrics.append("unknown_quota_violation")
+                        continue
+                    q_id = str(viol.get("quotaId") or "").strip()
+                    q_met = str(viol.get("quotaMetric") or "").strip()
+                    if not q_id and not q_met:
+                        # Unidentified/description-only violation: preserve unknown-scope sentinel
+                        # without logging raw provider descriptions or request content.
+                        quota_metrics.append("unknown_quota_violation")
+                        continue
+                    if q_id:
+                        quota_ids.append(q_id)
+                    if q_met:
+                        quota_metrics.append(q_met)
             elif "ErrorInfo" in dtype:
                 if detail.get("reason"):
                     error_reasons.append(str(detail["reason"]).upper())
