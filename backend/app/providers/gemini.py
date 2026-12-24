@@ -213,8 +213,17 @@ class GeminiProvider(LLMProvider):
                     if not isinstance(viol, dict):
                         quota_metrics.append("unknown_quota_violation")
                         continue
-                    q_id = str(viol.get("quotaId") or "").strip()
-                    q_met = str(viol.get("quotaMetric") or "").strip()
+                    raw_qid = viol.get("quotaId")
+                    raw_qmet = viol.get("quotaMetric")
+                    invalid_type = (
+                        (raw_qid is not None and not isinstance(raw_qid, str))
+                        or (raw_qmet is not None and not isinstance(raw_qmet, str))
+                    )
+                    if invalid_type:
+                        quota_metrics.append("unknown_quota_violation")
+                        continue
+                    q_id = raw_qid.strip() if isinstance(raw_qid, str) else ""
+                    q_met = raw_qmet.strip() if isinstance(raw_qmet, str) else ""
                     if not q_id and not q_met:
                         # Unidentified/description-only violation: preserve unknown-scope sentinel
                         # without logging raw provider descriptions or request content.

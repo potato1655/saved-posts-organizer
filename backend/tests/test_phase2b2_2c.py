@@ -129,6 +129,24 @@ def test_unidentified_empty_malformed_and_multi_detail_quota_violations(tmp_path
                 },
             ],
         ),
+        (
+            "list_valued_quota_id_permodel",
+            [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{"quotaId": ["GenerateRequestsPerMinutePerModel"]}],
+                }
+            ],
+        ),
+        (
+            "object_valued_quota_metric_permodel",
+            [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{"quotaMetric": {"name": "GenerateRequestsPerMinutePerModel"}}],
+                }
+            ],
+        ),
     ]
 
     for label, details_payload in stop_cases:
