@@ -94,45 +94,119 @@ class GeminiProvider(LLMProvider):
 
         if resp.status_code >= 400:
             self._raise_for_gemini_error(resp)
+        if resp.status_code != 200:
+            raise ProviderError(
+                f"Gemini returned unexpected HTTP status {resp.status_code} (expected 200).",
+                status_code=resp.status_code,
+                error_category="unexpected_http_status",
+            )
 
-        data = resp.json()
-        candidates = data.get("candidates") or []
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise ProviderError(
+                "Gemini returned HTTP 200 with invalid JSON payload.",
+                status_code=resp.status_code,
+                error_category="invalid_response",
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise ProviderError(
+                "Gemini returned HTTP 200 with non-object JSON payload.",
+                status_code=resp.status_code,
+                error_category="invalid_response",
+            )
+
+        raw_mv = data.get("modelVersion")
+        returned_model = raw_mv.strip() if isinstance(raw_mv, str) and raw_mv.strip() else None
+
+        raw_candidates = data.get("candidates")
+        candidates = raw_candidates if isinstance(raw_candidates, list) else []
         text = ""
-        if candidates:
-            parts = candidates[0].get("content", {}).get("parts", [])
-            text = "".join(p.get("text", "") for p in parts)
+        if candidates and isinstance(candidates[0], dict):
+            content = candidates[0].get("content")
+            parts = content.get("parts") if isinstance(content, dict) and isinstance(content.get("parts"), list) else []
+            text = "".join(
+                p.get("text", "")
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            )
+
+        if not candidates or not text.strip():
+            raise ProviderError(
+                "Gemini returned HTTP 200 with empty candidates or empty text output.",
+                status_code=resp.status_code,
+                error_category="empty_response",
+            )
 
         usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
-        prompt_tokens = int(usage["promptTokenCount"]) if usage.get("promptTokenCount") is not None else None
-        cand_tokens = int(usage["candidatesTokenCount"]) if usage.get("candidatesTokenCount") is not None else None
-        total_raw = usage.get("totalTokenCount")
+        raw_prompt = usage.get("promptTokenCount")
+        raw_cand = usage.get("candidatesTokenCount")
+        raw_total = usage.get("totalTokenCount")
+        raw_thoughts = usage.get("thoughtsTokenCount")
+        raw_tool_use = usage.get("toolUsePromptTokenCount")
+
+        prompt_tokens = self._parse_nonneg_int(raw_prompt)
+        cand_tokens = self._parse_nonneg_int(raw_cand)
+        total_tokens = self._parse_nonneg_int(raw_total)
+        thoughts_tokens = self._parse_nonneg_int(raw_thoughts)
+        tool_use_tokens = self._parse_nonneg_int(raw_tool_use)
+        has_malformed_usage = (
+            (raw_prompt is not None and prompt_tokens is None)
+            or (raw_cand is not None and cand_tokens is None)
+            or (raw_total is not None and total_tokens is None)
+            or (raw_thoughts is not None and thoughts_tokens is None)
+            or (raw_tool_use is not None and tool_use_tokens is None)
+        )
+
+        extra_tokens = (thoughts_tokens or 0) + (tool_use_tokens or 0)
+        component_sum = (prompt_tokens or 0) + (cand_tokens or 0) + extra_tokens
+        has_inconsistent_total = (
+            total_tokens is not None
+            and (prompt_tokens is not None or cand_tokens is not None or extra_tokens > 0)
+            and total_tokens < component_sum
+        )
 
         est_in = estimate_input_tokens(prompt, system_prompt, image_paths)
         est_out = estimate_input_tokens(text) if text else 0
-        if total_raw is not None and int(total_raw) > 0:
-            tokens = int(total_raw)
+        if (
+            total_tokens is not None
+            and total_tokens > 0
+            and not has_malformed_usage
+            and not has_inconsistent_total
+        ):
+            tokens = total_tokens
             has_both = prompt_tokens is not None and cand_tokens is not None
             usage_estimated = not has_both
             usage_provenance = "provider_reported" if has_both else "partially_estimated"
             if prompt_tokens is None and cand_tokens is not None:
-                prompt_tokens = max(0, tokens - cand_tokens)
+                prompt_tokens = max(0, tokens - cand_tokens - extra_tokens)
             elif cand_tokens is None and prompt_tokens is not None:
-                cand_tokens = max(0, tokens - prompt_tokens)
+                cand_tokens = max(0, tokens - prompt_tokens - extra_tokens)
             elif prompt_tokens is None and cand_tokens is None:
                 prompt_tokens = est_in
-                cand_tokens = max(0, tokens - est_in)
-        elif prompt_tokens is not None and cand_tokens is not None and (prompt_tokens + cand_tokens) > 0:
-            tokens = prompt_tokens + cand_tokens
+                cand_tokens = max(0, tokens - est_in - extra_tokens)
+        elif (
+            prompt_tokens is not None
+            and cand_tokens is not None
+            and (prompt_tokens + cand_tokens + extra_tokens) > 0
+            and not has_malformed_usage
+            and not has_inconsistent_total
+        ):
+            tokens = prompt_tokens + cand_tokens + extra_tokens
             usage_estimated = False
             usage_provenance = "provider_reported"
         else:
-            # Missing/incomplete usageMetadata must NEVER silently become 0 tokens.
-            has_any_field = prompt_tokens is not None or cand_tokens is not None
+            # Missing, malformed, or inconsistent usageMetadata must NEVER raise ValueError,
+            # silently become 0 tokens, or claim provider_reported provenance.
+            has_any_valid_field = prompt_tokens is not None or cand_tokens is not None
             prompt_tokens = prompt_tokens if prompt_tokens is not None else est_in
             cand_tokens = cand_tokens if cand_tokens is not None else est_out
-            tokens = max(1, prompt_tokens + cand_tokens)
+            tokens = max(1, prompt_tokens + cand_tokens + extra_tokens)
+            if total_tokens is not None and total_tokens > tokens:
+                tokens = total_tokens
             usage_estimated = True
-            usage_provenance = "partially_estimated" if has_any_field else "estimated"
+            usage_provenance = "partially_estimated" if has_any_valid_field else "estimated"
 
         parsed = extract_json_from_text(text) if expect_json else None
 
@@ -145,9 +219,24 @@ class GeminiProvider(LLMProvider):
             output_tokens=cand_tokens,
             usage_is_estimated=usage_estimated,
             usage_provenance=usage_provenance,
+            returned_model=returned_model,
             parsed_json=parsed,
             raw=data,
         )
+
+    @staticmethod
+    def _parse_nonneg_int(val: Any) -> int | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        if isinstance(val, int):
+            return val if val >= 0 else None
+        if isinstance(val, float):
+            return int(val) if val.is_integer() and val >= 0 else None
+        if isinstance(val, str):
+            s = val.strip()
+            if s.isdigit():
+                return int(s)
+        return None
 
     @staticmethod
     def _parse_retry_delay_seconds(raw_delay: Any) -> float | None:

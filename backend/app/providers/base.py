@@ -232,6 +232,7 @@ class LLMResponse:
     output_tokens: int | None = None
     usage_is_estimated: bool = False
     usage_provenance: str = "unknown"
+    returned_model: str | None = None
     parsed_json: dict[str, Any] | list[Any] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
