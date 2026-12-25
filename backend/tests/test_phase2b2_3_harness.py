@@ -16,6 +16,7 @@ from scripts.live_probe_phase2b2_3 import (  # noqa: E402
     DEFAULT_TARGET_MODEL,
     SingleRequestLimitExceeded,
     SingleRequestTransportGate,
+    _evaluate_ledger_reconciliation,
     build_isolated_settings,
     run_probe,
 )
@@ -52,6 +53,8 @@ def test_probe_isolation_ignores_inherited_env_and_dotenv(tmp_path: Path, monkey
     monkeypatch.setenv("GEMINI_ADAPTIVE_ROUTING_ENABLED", "false")
     monkeypatch.setenv("GEMINI_ADAPTIVE_MAX_MODEL_ATTEMPTS", "5")
     monkeypatch.setenv("GEMINI_MODEL", "legacy-should-be-ignored")
+    monkeypatch.setenv("MONTHLY_REQUEST_BUDGET", "9999")
+    monkeypatch.setenv("MONTHLY_TOKEN_BUDGET", "9999999")
 
     settings = build_isolated_settings(tmp_path / "iso", api_key="TEST_KEY")
     assert settings.db_path.endswith("probe_isolated.db")
@@ -60,6 +63,8 @@ def test_probe_isolation_ignores_inherited_env_and_dotenv(tmp_path: Path, monkey
     assert settings.gemini_adaptive_routing_enabled is True
     assert settings.gemini_adaptive_max_model_attempts == 1
     assert settings.gemini_model == DEFAULT_TARGET_MODEL
+    assert settings.monthly_request_budget == 10
+    assert settings.monthly_token_budget == 20_000
 
 
 def test_probe_offline_valid_success():
@@ -261,6 +266,8 @@ def test_probe_offline_inconsistent_token_totals_rejected_and_extra_categories_s
         '{"summary": "Only summary, missing topic"}',
         '{"summary": "   ", "topic": "community"}',
         '["not", "an", "object"]',
+        '{"summary": "Library hours", "topic": "community"} trailing garbage',
+        '[{"summary": "Library hours", "topic": "community"}',
     ],
 )
 def test_probe_offline_invalid_structured_output_fails(bad_text: str):
@@ -287,6 +294,143 @@ def test_probe_offline_invalid_structured_output_fails(bad_text: str):
     assert res["error_category"] == "invalid_structured_output"
     assert res["transport_requests_sent"] == 1
     assert res["ledger"]["reservations"][0]["state"] == "settled"
+
+
+@pytest.mark.parametrize("finish_reason", ["MAX_TOKENS", "SAFETY", None])
+def test_probe_offline_abnormal_finish_reason_rejected_without_retry(finish_reason: str | None):
+    candidate: dict = {
+        "content": {
+            "role": "model",
+            "parts": [{"text": '{"summary":"Library hours","topic":"community"}'}],
+        }
+    }
+    if finish_reason is not None:
+        candidate["finishReason"] = finish_reason
+    res = run_probe(
+        mode="offline",
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200,
+                json=_ok_body(
+                    candidates=[candidate],
+                    usage_metadata={
+                        "promptTokenCount": 40,
+                        "candidatesTokenCount": 12,
+                        "totalTokenCount": 52,
+                    },
+                ),
+            )
+        ),
+    )
+    assert res["ok"] is False
+    assert res["provider_execution_ok"] is True
+    assert res["checks"]["normal_finish_reason"] is False
+    assert res["verification_status"] == "failed"
+    assert res["error_category"] == "abnormal_finish_reason"
+    assert res["transport_requests_sent"] == 1
+
+
+def test_ledger_reconciliation_rejects_inconsistent_token_snapshots():
+    base_snapshot = {
+        "reservations": [
+            {
+                "state": "settled",
+                "model_id": DEFAULT_TARGET_MODEL,
+                "usage_provenance": "provider_reported",
+                "actual_input_tokens": 42,
+                "actual_output_tokens": 14,
+                "actual_total_tokens": 56,
+            }
+        ],
+        "usage_ledger": [
+            {
+                "provider": "gemini",
+                "model": DEFAULT_TARGET_MODEL,
+                "tokens_used": 56,
+                "usage_provenance": "provider_reported",
+            }
+        ],
+        "provider_call_events": [
+            {
+                "provider": "gemini",
+                "model_id": DEFAULT_TARGET_MODEL,
+                "outcome": "success",
+                "http_status": 200,
+                "actual_tokens": 56,
+                "usage_provenance": "provider_reported",
+            }
+        ],
+    }
+
+    assert _evaluate_ledger_reconciliation(
+        base_snapshot,
+        target_model=DEFAULT_TARGET_MODEL,
+        tokens_used=56,
+        input_tokens=42,
+        output_tokens=14,
+    ) == (True, True, True)
+
+    bad_res_total = {
+        **base_snapshot,
+        "reservations": [{**base_snapshot["reservations"][0], "actual_total_tokens": 1}],
+    }
+    assert _evaluate_ledger_reconciliation(
+        bad_res_total,
+        target_model=DEFAULT_TARGET_MODEL,
+        tokens_used=56,
+        input_tokens=42,
+        output_tokens=14,
+    ) == (False, True, True)
+
+    bad_res_in = {
+        **base_snapshot,
+        "reservations": [{**base_snapshot["reservations"][0], "actual_input_tokens": 1}],
+    }
+    assert _evaluate_ledger_reconciliation(
+        bad_res_in,
+        target_model=DEFAULT_TARGET_MODEL,
+        tokens_used=56,
+        input_tokens=42,
+        output_tokens=14,
+    ) == (False, True, True)
+
+    bad_res_out = {
+        **base_snapshot,
+        "reservations": [{**base_snapshot["reservations"][0], "actual_output_tokens": 1}],
+    }
+    assert _evaluate_ledger_reconciliation(
+        bad_res_out,
+        target_model=DEFAULT_TARGET_MODEL,
+        tokens_used=56,
+        input_tokens=42,
+        output_tokens=14,
+    ) == (False, True, True)
+
+    bad_event_total = {
+        **base_snapshot,
+        "provider_call_events": [{**base_snapshot["provider_call_events"][0], "actual_tokens": 1}],
+    }
+    assert _evaluate_ledger_reconciliation(
+        bad_event_total,
+        target_model=DEFAULT_TARGET_MODEL,
+        tokens_used=56,
+        input_tokens=42,
+        output_tokens=14,
+    ) == (True, True, False)
+
+    # Extra provider token categories (e.g. thoughtsTokenCount=10 -> total=66) stay reconciled.
+    extra_snapshot = {
+        "reservations": [{**base_snapshot["reservations"][0], "actual_total_tokens": 66}],
+        "usage_ledger": [{**base_snapshot["usage_ledger"][0], "tokens_used": 66}],
+        "provider_call_events": [{**base_snapshot["provider_call_events"][0], "actual_tokens": 66}],
+    }
+    assert _evaluate_ledger_reconciliation(
+        extra_snapshot,
+        target_model=DEFAULT_TARGET_MODEL,
+        tokens_used=66,
+        input_tokens=42,
+        output_tokens=14,
+    ) == (True, True, True)
 
 
 @pytest.mark.parametrize(

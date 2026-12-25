@@ -114,17 +114,82 @@ def _parse_strict_nonneg_int(val: Any) -> int | None:
     return None
 
 
-def _validate_structured_output(parsed_json: Any) -> bool:
-    if not isinstance(parsed_json, dict):
+def _parse_strict_structured_output(raw_text: Any) -> bool:
+    if not isinstance(raw_text, str):
         return False
-    summary = parsed_json.get("summary")
-    topic = parsed_json.get("topic")
+    cleaned = raw_text.strip()
+    if not cleaned:
+        return False
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    summary = parsed.get("summary")
+    topic = parsed.get("topic")
     return (
         isinstance(summary, str)
         and bool(summary.strip())
         and isinstance(topic, str)
         and bool(topic.strip())
     )
+
+
+def _extract_finish_reason(raw: Any) -> str | None:
+    if not isinstance(raw, dict):
+        return None
+    candidates = raw.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        return None
+    fr = candidates[0].get("finishReason")
+    return fr.strip() if isinstance(fr, str) and fr.strip() else None
+
+
+def _evaluate_ledger_reconciliation(
+    ledger_snapshot: dict[str, Any],
+    *,
+    target_model: str,
+    tokens_used: int,
+    input_tokens: int | None,
+    output_tokens: int | None,
+) -> tuple[bool, bool, bool]:
+    reservations = ledger_snapshot.get("reservations", [])
+    usage_rows = ledger_snapshot.get("usage_ledger", [])
+    events = ledger_snapshot.get("provider_call_events", [])
+
+    res_settled = False
+    if len(reservations) == 1:
+        res0 = reservations[0]
+        input_matches = input_tokens is None or res0.get("actual_input_tokens") == input_tokens
+        output_matches = output_tokens is None or res0.get("actual_output_tokens") == output_tokens
+        res_settled = (
+            res0.get("state") == "settled"
+            and res0.get("model_id") == target_model
+            and res0.get("usage_provenance") == "provider_reported"
+            and res0.get("actual_total_tokens") == tokens_used
+            and input_matches
+            and output_matches
+        )
+
+    usage_ok = (
+        len(usage_rows) == 1
+        and usage_rows[0].get("provider") == "gemini"
+        and usage_rows[0].get("model") == target_model
+        and usage_rows[0].get("tokens_used") == tokens_used
+        and usage_rows[0].get("usage_provenance") == "provider_reported"
+    )
+
+    event_ok = (
+        len(events) == 1
+        and events[0].get("provider") == "gemini"
+        and events[0].get("model_id") == target_model
+        and events[0].get("outcome") == "success"
+        and events[0].get("http_status") == 200
+        and events[0].get("actual_tokens") == tokens_used
+        and events[0].get("usage_provenance") == "provider_reported"
+    )
+    return res_settled, usage_ok, event_ok
 
 
 def _validate_usage_metadata_consistency(raw: Any) -> bool:
@@ -199,8 +264,8 @@ def build_isolated_settings(
         ollama_enabled=False,
         ollama_fallback_enabled=False,
         enable_background_worker=True,  # In-memory ONLY; QueueWorker is never constructed or started.
-        max_monthly_requests=10,
-        max_monthly_tokens=20_000,
+        monthly_request_budget=10,
+        monthly_token_budget=20_000,
     )
 
 
@@ -410,7 +475,8 @@ def run_probe(
                 result["returned_model"] = returned_model
                 result["model_identity_match"] = _is_model_version_match(target_model, returned_model)
                 result["has_nonempty_output"] = bool(resp.text and resp.text.strip())
-                result["valid_structured_output"] = _validate_structured_output(resp.parsed_json)
+                result["finish_reason"] = _extract_finish_reason(resp.raw)
+                result["valid_structured_output"] = _parse_strict_structured_output(resp.text)
                 result["usage_metadata_consistent"] = _validate_usage_metadata_consistency(resp.raw)
                 result["usage_provenance"] = resp.usage_provenance
                 result["tokens_used"] = int(resp.tokens_used)
@@ -429,35 +495,18 @@ def run_probe(
             ledger_snapshot = _read_ledger_snapshot(db)
             result["ledger"] = ledger_snapshot
 
-            reservations = ledger_snapshot.get("reservations", [])
-            usage_rows = ledger_snapshot.get("usage_ledger", [])
-            events = ledger_snapshot.get("provider_call_events", [])
-
-            res_settled = (
-                len(reservations) == 1
-                and reservations[0]["state"] == "settled"
-                and reservations[0]["model_id"] == target_model
-                and reservations[0]["usage_provenance"] == "provider_reported"
-            )
-            usage_ok = (
-                len(usage_rows) == 1
-                and usage_rows[0]["provider"] == "gemini"
-                and usage_rows[0]["model"] == target_model
-                and usage_rows[0]["tokens_used"] == result["tokens_used"]
-                and usage_rows[0]["usage_provenance"] == "provider_reported"
-            )
-            event_ok = (
-                len(events) == 1
-                and events[0]["provider"] == "gemini"
-                and events[0]["model_id"] == target_model
-                and events[0]["outcome"] == "success"
-                and events[0]["http_status"] == 200
-                and events[0]["usage_provenance"] == "provider_reported"
+            res_settled, usage_ok, event_ok = _evaluate_ledger_reconciliation(
+                ledger_snapshot,
+                target_model=target_model,
+                tokens_used=result["tokens_used"],
+                input_tokens=result["input_tokens"],
+                output_tokens=result["output_tokens"],
             )
 
             checks = {
                 "http_status_200": result["http_status"] == 200,
                 "valid_response_structure": result["provider_execution_ok"],
+                "normal_finish_reason": result.get("finish_reason") == "STOP",
                 "nonempty_output": result["has_nonempty_output"],
                 "valid_structured_json": result["valid_structured_output"],
                 "model_identity_match": result["model_identity_match"],
@@ -493,6 +542,12 @@ def run_probe(
                         f"Requested model '{target_model}' but provider reported "
                         f"modelVersion='{result['returned_model']}'."
                     )
+                elif not checks["normal_finish_reason"]:
+                    result["verification_status"] = "failed"
+                    result["error_category"] = result["error_category"] or "abnormal_finish_reason"
+                    result["error_message"] = (
+                        f"Abnormal candidate finishReason={result.get('finish_reason')!r} (expected 'STOP')."
+                    )
                 elif not checks["nonempty_output"]:
                     result["verification_status"] = "failed"
                     result["error_category"] = result["error_category"] or "empty_response"
@@ -501,7 +556,7 @@ def run_probe(
                     result["verification_status"] = "failed"
                     result["error_category"] = result["error_category"] or "invalid_structured_output"
                     result["error_message"] = (
-                        "Provider output was not valid JSON with non-empty 'summary' and 'topic' fields."
+                        "Provider output was not a single strict JSON object with non-empty 'summary' and 'topic' fields."
                     )
                 elif (
                     not checks["usage_metadata_consistent"]
